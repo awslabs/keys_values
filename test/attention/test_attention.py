@@ -57,6 +57,7 @@ from keys_values.kvcache.test_utils import (
 )
 from keys_values.model import GPT, CausalSelfAttention
 from keys_values.distributed.clone_model import clone_model_shard_via_flat_vectors
+from keys_values.kvcache.test_shadow import use_new_kvcache_code
 from keys_values.pos_encoding import LinearPositionEncoding
 from keys_values.utils import repeat_interleave, randint_torch, index_to_3d
 
@@ -916,11 +917,15 @@ def test_mha_is_passed_on(device):
         return None
 
     accumulator = lc_model.accumulator
+    if use_new_kvcache_code(lc_model.gpt_model.get_kv_caches()[0]):
+        replay_logs_or_chunk_lens = lc_model.chunk_sizes
+    else:
+        replay_logs_or_chunk_lens = lc_model._replay_logs
     accumulator.run_head_model(
         gpt_model=lc_model.gpt_model,
         head_model=lc_model.head_model,
         scale_factor=1.0,
-        replay_logs=lc_model._replay_logs,
+        replay_logs_or_chunk_lens=replay_logs_or_chunk_lens,
         chunks_per_cell=lc_model.chunks_per_cell,
         get_inputs_slice=get_inputs_slice,
         write_head_gradients_slice=write_head_gradients_slice,

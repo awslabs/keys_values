@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Optional, Dict, Tuple, List, Iterable, Any
+from typing import Optional, Dict, Tuple, Iterable, Any
 
 import torch
 
@@ -22,6 +22,7 @@ from keys_values.kvcache.attn_weights import (
     AttnWeightsReplayLog,
 )
 from keys_values.kvcache.base import (
+    KVCache,
     DefaultKVCacheReplayLog,
     KVCacheReplayLog,
     DefaultKVCache,
@@ -32,13 +33,13 @@ from keys_values.kvcache.basics import (
     LastRecentlyInsertedKVCacheReplayLog,
     KVCacheWithBuffers,
 )
-from keys_values.kvcache.buffers import KVCacheBuffers, PositionsType
+from keys_values.kvcache.buffers import KVCacheBuffers
+from keys_values.kvcache.utils import PositionsType
 from keys_values.kvcache.smart_lastrec import (
     SmartInitialLastRecentlyInsertedKVCache,
     SmartInitialLastRecentlyInsertedKVCacheReplayLog,
 )
-
-from keys_values.model import GPT
+from keys_values.kvcache.test_shadow import get_primary_cache
 
 
 class InferenceReplayCacheMixin:
@@ -451,7 +452,7 @@ class InferenceSmartInitialLastRecentlyInsertedReplayCache(
 
 
 def inference_replay_cache_factory(
-    kv_cache: KVCacheWithBuffers,
+    kv_cache: KVCache,
     config: Config,
     buffers: KVCacheBuffers,
     block_idx: int,
@@ -465,6 +466,7 @@ def inference_replay_cache_factory(
         block_idx=block_idx,
         replay_log=replay_log,
     )
+    kv_cache = get_primary_cache(kv_cache)
     if isinstance(kv_cache, DenseKVCache):
         return InferenceDenseReplayCache(**kwargs)
     elif isinstance(kv_cache, LastRecentlyInsertedKVCache):
@@ -478,16 +480,3 @@ def inference_replay_cache_factory(
             f"type(kv_cache) = {type(kv_cache)}, does not have corresponding "
             "inference replay cache type"
         )
-
-
-def get_replay_logs(gpt_model: GPT) -> List[KVCacheReplayLog]:
-    kv_caches = gpt_model.get_kv_caches()
-    if any(c is None or not isinstance(c, KVCacheWithBuffers) for c in kv_caches):
-        raise IndexError(
-            "All blocks of GPT model must have KV caches of type KVCacheWithBuffers assigned"
-        )
-    if not all(c.do_replay_logging for c in kv_caches):
-        raise IndexError(
-            "All KV caches of GPT model must have replay logging activated"
-        )
-    return [c.get_replay_log() for c in kv_caches]

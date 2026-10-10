@@ -14,7 +14,7 @@
 from itertools import product
 import math
 import os
-from typing import Tuple, Optional, List, Dict, Callable
+from typing import Tuple, Optional, List, Dict, Callable, Literal
 
 import torch
 
@@ -26,27 +26,58 @@ from keys_values.attention.base import (
 )
 from keys_values.attention.attention_utils import build_mask_cache
 from keys_values.kvcache.base import KVCacheParams, KVCache
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.basics import KVCacheWithBuffers
+from keys_values.kvcache.factory import KVCacheFactory as KVCacheFactory_old
+from keys_values.kvcache.new.basics import GenericKVCache
+from keys_values.kvcache.new.factory import KVCacheFactory as KVCacheFactory_new
+from keys_values.kvcache.test_shadow import (
+    ShadowKVCacheFactory,
+    KVCacheReplayLog_oldornew,
+    use_new_kvcache_code,
+    get_primary_cache,
+)
+from keys_values.model import GPT
 
 # Tests run quite slowly for "mps". If this changes, switch this to True
 RUN_TESTS_FOR_MPS = False
 
 ENV_VAR_SKIP_CUDA_TESTS = "KEYSVALS_SKIP_CUDA_TESTS"
 
+ENV_VAR_KVCACHE_CODE_VARIANT = "KEYSVALS_KVCACHE_CODE_VARIANT"
+
+KVCACHE_SUPPORTED_CODE_VARIANT = ("old", "new", "shadow")
+
+
+def _get_code_variant(
+    code_variant: Optional[str],
+) -> str:
+    if code_variant is not None:
+        return code_variant
+    code_variant = os.environ.get(ENV_VAR_KVCACHE_CODE_VARIANT)
+    if code_variant is not None and code_variant not in KVCACHE_SUPPORTED_CODE_VARIANT:
+        raise ValueError(
+            f"Environment variable {ENV_VAR_KVCACHE_CODE_VARIANT}: Value "
+            f"'{code_variant}' not supported, must be in {KVCACHE_SUPPORTED_CODE_VARIANT}"
+        )
+    return "old" if code_variant is None else code_variant
+
 
 def create_kv_cache(
     name: str,
     params: KVCacheParams,
     block_idx: int = 0,
+    code_variant: Optional[Literal["old", "new", "shadow"]] = None,
+    return_from_old: bool = True,
     **kwargs,
 ) -> KVCache:
+    code_variant = _get_code_variant(code_variant)
     config = Config(
         n_embd=params.n_head * params.head_size,
         n_head=params.n_head,
         n_query_groups=params.n_query_groups,
         n_layer=1,
     )
-    return KVCacheFactory.create_single(
+    create_kwargs = dict(
         name=name,
         config=config,
         max_batch_size=params.max_batch_size,
@@ -55,6 +86,15 @@ def create_kv_cache(
         dtype=params.dtype,
         cache_kwargs=kwargs,
     )
+    if code_variant == "old":
+        return KVCacheFactory_old.create_single(**create_kwargs)
+    elif code_variant == "new":
+        return KVCacheFactory_new.create_single(**create_kwargs)
+    else:
+        return ShadowKVCacheFactory.create_single(
+            **create_kwargs,
+            return_from_old=return_from_old,
+        )
 
 
 def tensor_is_simple(x: torch.Tensor) -> bool:
@@ -282,7 +322,7 @@ def cache_names_and_devices(
         filter_name = lambda name: True
     result = []
     for name, device in product(
-        KVCacheFactory.supported_names(),
+        KVCacheFactory_old.supported_names(),
         available_backends(),
     ):
         if filter_name(name):
@@ -317,3 +357,29 @@ def debug_print_gradients(model: torch.nn.Module):
                 row = f"{name}: None"
             rows.append(row)
     print("\n".join(rows))
+
+
+def get_replay_logs(gpt_model: GPT) -> List[KVCacheReplayLog_oldornew]:
+    kv_caches = gpt_model.get_kv_caches()
+    if use_new_kvcache_code(kv_caches[0]):
+        if any(
+            c is None or not isinstance(get_primary_cache(c), GenericKVCache)
+            for c in kv_caches
+        ):
+            raise IndexError(
+                "All blocks of GPT model must have KV caches of type GenericKVCache assigned"
+            )
+        return [get_primary_cache(c).policy.get_replay_log() for c in kv_caches]
+    else:
+        if any(
+            c is None or not isinstance(get_primary_cache(c), KVCacheWithBuffers)
+            for c in kv_caches
+        ):
+            raise IndexError(
+                "All blocks of GPT model must have KV caches of type KVCacheWithBuffers assigned"
+            )
+        if not all(get_primary_cache(c).do_replay_logging for c in kv_caches):
+            raise IndexError(
+                "All KV caches of GPT model must have replay logging activated"
+            )
+        return [get_primary_cache(c).get_replay_log() for c in kv_caches]

@@ -29,9 +29,8 @@ from keys_values.kvcache.buffers import (
     DefaultKVCacheBuffers,
     KVCacheBuffers,
     KVCacheBuffersParams,
-    positions_wrap_around,
-    PositionsType,
 )
+from keys_values.kvcache.utils import PositionsType, positions_wrap_around
 from keys_values.utils import (
     index_to_3d,
     bits_for_torch_dtype,
@@ -257,6 +256,7 @@ def update_token_positions(
             token_positions[:batch_size, :, start:end] = new_tps.view(1, 1, -1)
     else:
         assert index is not None
+        index = index.to(device)
         shape = (batch_size, n_query_groups, num)
         assert index.shape == shape, (index.shape, shape)
         index_is_1d = is_index_1d(index)
@@ -925,9 +925,6 @@ class AttnWeightsKVCache(KVCacheWithBuffers):
             cache_length=params.cache_length,
             **kwargs,
         )
-        dtype = params.dtype
-        if dtype is None:
-            raise ValueError("params.dtype must be provided")
         sz_tp = (
             params.max_batch_size
             * params.n_query_groups
@@ -960,7 +957,7 @@ class AttnWeightsKVCache(KVCacheWithBuffers):
             and the slot positions
 
         """
-        if self._replay_log is None:
+        if self._replay_log is None or isinstance(self._replay_log, list):
             return None
         else:
             return self._replay_log.finalize(self.input_pos)

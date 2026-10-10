@@ -28,8 +28,8 @@ from keys_values.kvcache.buffers import (
     DefaultKVCacheBuffers,
     KVCacheBuffers,
     KVCacheBuffersParams,
-    positions_wrap_around,
 )
+from keys_values.kvcache.utils import positions_wrap_around
 from keys_values.config import Config
 from keys_values.utils import index_to_3d, bits_for_torch_dtype, bitsize_of
 
@@ -429,7 +429,10 @@ class DenseKVCache(KVCacheWithBuffers):
         return self._replay_log is not None
 
     def get_replay_log(self) -> Optional[KVCacheReplayLog]:
-        return copy.copy(self._replay_log)
+        if self._replay_log is None or isinstance(self._replay_log, list):
+            return None
+        else:
+            return copy.copy(self._replay_log)
 
     def clone(self) -> KVCache:
         return DenseKVCache(**self._base_kwargs_for_clone())
@@ -709,7 +712,10 @@ class LastRecentlyInsertedKVCache(KVCacheWithBuffers):
         return self._replay_log is not None
 
     def get_replay_log(self) -> Optional[KVCacheReplayLog]:
-        return copy.copy(self._replay_log)
+        if self._replay_log is None or isinstance(self._replay_log, list):
+            return None
+        else:
+            return copy.copy(self._replay_log)
 
     def _base_kwargs_for_clone(self) -> Dict[str, Any]:
         result = super()._base_kwargs_for_clone()
