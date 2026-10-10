@@ -32,10 +32,9 @@ from keys_values.kvcache.buffers import (
     DefaultKVCacheBuffers,
     KVCacheBuffers,
     KVCacheBuffersParams,
-    positions_wrap_around,
-    PositionsType,
 )
 from keys_values.kvcache.next_positions import NextPositionsMixin
+from keys_values.kvcache.utils import PositionsType, positions_wrap_around
 from keys_values.utils import (
     index_to_3d,
     bits_for_torch_dtype,
@@ -453,7 +452,6 @@ class AttnWeightsKVCache(KVCacheWithBuffers, NextPositionsMixin):
     If this is set, it must be a list. Then, `index` used in
     :meth:`_forward_internal` are appended there. In this case, we sort the
     index in :meth:`_update` if `max_chunk_size` is given.
-
     """
 
     def __init__(
@@ -994,9 +992,6 @@ class AttnWeightsKVCache(KVCacheWithBuffers, NextPositionsMixin):
             cache_length=params.cache_length,
             **kwargs,
         )
-        dtype = params.dtype
-        if dtype is None:
-            raise ValueError("params.dtype must be provided")
         sz_tp = (
             params.max_batch_size
             * params.n_query_groups
@@ -1029,7 +1024,7 @@ class AttnWeightsKVCache(KVCacheWithBuffers, NextPositionsMixin):
             and the slot positions
 
         """
-        if self._replay_log is None:
+        if self._replay_log is None or isinstance(self._replay_log, list):
             return None
         else:
             return self._replay_log.finalize(self.input_pos)

@@ -1,0 +1,612 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License").
+# You may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+from dataclasses import replace
+from typing import Optional, Tuple, Dict, Any
+
+import torch
+from pandas.core.dtypes.inference import is_re
+
+from keys_values.attention.base import (
+    MultiHeadSelfAttention,
+    KeysAndValues,
+    DefaultKeysAndValues,
+)
+from keys_values.attention.sdpa_op import (
+    scatter_on_buffers,
+    cat_on_buffers,
+)
+from keys_values.attention.sdpa_wrapper import ReorderAnnotationCallback
+from keys_values.config import Config
+from keys_values.kvcache.gradient.autograd_hooks import Annotations
+from keys_values.kvcache.gradient.annotation import (
+    NodeAnnotation,
+    create_random_index,
+    MAX_DELTA_TRANS_LENGTH,
+    create_ext_annotations,
+)
+from keys_values.kvcache.new.basics import PositionsNewEntriesType
+from keys_values.kvcache.new.driver import DefaultKVCacheDriver
+from keys_values.tools.debug_utils import for_debug
+from keys_values.utils import expand_index, shape_to_tuple, check_index_1d
+
+
+class TrainingReplayKVCacheDriver(DefaultKVCacheDriver):
+    """
+    Specialized driver for training replay. Instead of using buffers which
+    are overwritten, the subsequent buffer states are nodes in a computation
+    graph. The main task is to create all necessary annotations for
+    :class:`CellComputationAutogradHooks` to work.
+
+    Potential gradient errors if `positions` arg of :meth:`forward` is a list
+
+    Recall from the :class:`KVCacheDriver` header comments that `positions`
+    can be a list of multiple indexes and consecutive ranges. While a correct
+    implementation of :class:`KVCacheDriver` implements :meth:`forward` by
+    iterating over the entries of `positions`, processing the buffer updates
+    sequentially, this is not done here. Instead, in order to avoid extra
+    difficulties with annotations, we simply concatenate the index entries
+    in `positions`. Since the concatenation produces indexes which can be
+    non-unique, `torch.scatter` could have non-deterministic behaviour
+    (the correct behaviour for us would be processing the indexes from left
+    to right).
+
+    Since `positions` lists are very rarely used, such approximation errors
+    can be tolerated.
+
+    TODO: Should this ever become a problem (i.e., cache policies need to
+    use `positions` lists frequently): The right way to deal with this is
+    to split the update into several parts, so that a chunk is processed
+    in parts for which eviction indexes are unique. If these parts are
+    written to the replay log separately, there'd be no errors here.
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        batch_size: int,
+        cache_length: int,
+        start_input_pos: int,
+        layer_idx: int,
+        first_chunk_idx: int,
+        num_chunks: int,
+        node_annotations: Optional[Annotations] = None,
+        dtype: Optional[torch.dtype] = None,
+        head_size: Optional[int] = None,
+        mha: Optional[MultiHeadSelfAttention] = None,
+        debug_tensors: Optional[Dict[str, torch.Tensor]] = None,
+        debug_print_annotations: bool = False,
+        debug_full_args: bool = False,
+        debug_intermediates: Optional[Tuple[Dict[str, torch.Tensor], str]] = None,
+        **mha_kwargs,
+    ):
+        if start_input_pos < 0:
+            raise ValueError(
+                f"start_input_pos = {start_input_pos}, must be nonnegative"
+            )
+        if layer_idx < 0:
+            raise ValueError(f"layer_idx {layer_idx}, must be nonnegative")
+        if num_chunks <= 0:
+            raise ValueError(f"num_chunks {num_chunks}, must be positive")
+        super().__init__(
+            config=config,
+            max_batch_size=batch_size,
+            cache_length=cache_length,
+            block_idx=layer_idx,
+            dtype=dtype,
+            head_size=head_size,
+            mha=mha,
+            **mha_kwargs,
+        )
+
+        if self.mha.use_eager_sdpa_always:
+            raise ValueError(
+                "This replay cache does not support mha.use_eager_sdpa_always = True"
+            )
+        if (
+            config.attention_logit_softcapping is not None
+            and not self.mha.has_flex_attention
+        ):
+            raise ValueError(
+                "This replay cache does not support "
+                "config.attention_logit_softcapping being used, unless together "
+                "with FlexAttention. Choose a model without attention logit "
+                "softcapping, or use FlexAttention by passing flexatt_args "
+                "when creating the MultiHeadSelfAttention object."
+            )
+        self.kv_buffers = None
+        self.layer_idx = layer_idx
+        self.first_chunk_idx = first_chunk_idx
+        self._chunk_idx = first_chunk_idx
+        self._last_chunk_idx = first_chunk_idx + num_chunks - 1
+        self._node_annotations = node_annotations
+        self._input_pos = start_input_pos
+        self._current_length = min(start_input_pos, cache_length)
+        self._annotation_callback = None
+        # For debugging
+        self._debug_tensors = debug_tensors
+        self.debug_print_annotations = debug_print_annotations
+        self._debug_full_args = debug_full_args
+        if debug_intermediates is not None:
+            self._debug_intermediates = debug_intermediates[0]
+            self._debug_prefix = debug_intermediates[1]
+        else:
+            self._debug_intermediates = None
+            self._debug_prefix = None
+
+    @property
+    def current_length(self) -> int:
+        return self._current_length
+
+    @property
+    def batch_size(self) -> Optional[int]:
+        return self.max_batch_size
+
+    def initialize_buffers(self, kv_buffers: KeysAndValues):
+        shape = (
+            self.batch_size,
+            self.n_query_groups,
+            self.current_length,
+            self.head_size,
+        )
+        keys = kv_buffers.keys()
+        if keys.shape != shape:
+            raise ValueError(
+                f"kv_buffers.keys().shape = {kv_buffers.keys().shape}, must be {shape}"
+            )
+        # If `self._device` not yet set, it is set here. Otherwise, must be equal
+        # to `keys.device`
+        self.set_or_check_device(keys.device)
+        self.kv_buffers = kv_buffers
+
+    def deallocate_buffers(self):
+        if self.kv_buffers is not None:
+            self.kv_buffers.clear()
+            self.kv_buffers = None
+
+    def extra_mha_kwargs(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        token_idx: torch.Tensor,
+        positions: Optional[PositionsNewEntriesType],
+        token_positions: Optional[torch.Tensor],
+        return_attn_weights: bool,
+        is_prefill: bool,
+    ) -> Dict[str, Any]:
+        """
+        This is called just before `self.mha(...)` in the superclass
+        :meth:`forward` method. Two things are done:
+
+        - If `self._annotation_callback`, this is returned here, so passed as
+          extra argument to `self.mha(...)`
+        - Calling `self._padded_query_annotation(query)`
+
+        """
+        if self._node_annotations is not None and not is_prefill:
+            self._padded_query_annotation(query)
+        if self._annotation_callback is not None:
+            result = {"annotation_callback": self._annotation_callback}
+            # Reset: To be used only once
+            self._annotation_callback = None
+        else:
+            result = dict()
+        return result
+
+    def _append_debug_intermediates(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        token_idx: torch.Tensor,
+        attn_outputs: torch.Tensor,
+    ):
+        if self._debug_intermediates is not None:
+            prefix = self._debug_prefix + f"_inputpos{self.input_pos}_"
+            for name, x in (
+                ("query", query),
+                ("key", key),
+                ("value", value),
+                ("token_idx", token_idx),
+                ("attn_outputs", attn_outputs),
+            ):
+                self._debug_intermediates[prefix + name] = for_debug(x)
+
+    def prefill(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        token_idx: torch.Tensor,
+    ) -> torch.Tensor:
+        if query.shape[0] != self.batch_size:
+            raise ValueError(
+                f"query.shape[0] = {query.shape[0]}, batch_size = {self.batch_size}, must be equal"
+            )
+        attn_outputs = super().prefill(query, key, value, token_idx)
+        self._append_debug_intermediates(query, key, value, token_idx, attn_outputs)
+        self._chunk_idx = 1
+        return attn_outputs
+
+    def _prefill(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        token_idx: torch.Tensor,
+    ):
+        if self.input_pos != 0:
+            raise IndexError(
+                f"input_pos = {self.input_pos}, can only be called if this is 0"
+            )
+        # Sanity checks
+        assert self.first_chunk_idx == 0
+        assert self._chunk_idx == 0
+        assert self.current_length == 0
+        assert key.shape == value.shape
+        init_length = token_idx.shape[-1]
+        assert key.shape[2] == init_length
+        self.kv_buffers = DefaultKeysAndValues(keys=key, values=value)
+        self._current_length = init_length
+        if self._debug_tensors is not None:
+            prefix = f"c0-l{self.layer_idx}-prefill-"
+            for name, node in [
+                (prefix + "key", key),
+                (prefix + "value", value),
+            ]:
+                if name in self._debug_tensors:
+                    raise IndexError(f"Entry {name} already in debug_tensor!")
+                self._debug_tensors[name] = node.detach().clone()
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        token_idx: torch.Tensor,
+        positions: PositionsNewEntriesType,
+        token_positions: torch.Tensor,
+        return_attn_weights: bool,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if query.shape[0] != self.batch_size:
+            raise ValueError(
+                f"query.shape[0] = {query.shape[0]}, batch_size = {self.batch_size}, must be equal"
+            )
+        attn_outputs, attn_weights = super().forward(
+            query,
+            key,
+            value,
+            token_idx,
+            positions,
+            token_positions,
+            return_attn_weights,
+        )
+        self._append_debug_intermediates(query, key, value, token_idx, attn_outputs)
+        self._chunk_idx += 1
+        return attn_outputs, attn_weights
+
+    def _forward(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        positions: PositionsNewEntriesType,
+    ) -> KeysAndValues:
+        assert self.input_pos > 0  # Not to be used for prefill
+        assert self._chunk_idx > 0
+        if isinstance(positions, list):
+            # Note: `index` may be non-unique, see header comment
+            index = torch.cat([x[0] for x in positions], dim=-1)
+        else:
+            index = positions
+        num = key.shape[2]
+        index_sz = index.shape[-1]
+        if index_sz < num:
+            raise ValueError(
+                f"index.shape = {index.shape}, num = {num}: Index is too short"
+            )
+        if index_sz > num:
+            # Special case
+            extra_positions = index[..., num:]
+            index = index[..., :num]
+        else:
+            extra_positions = None
+        # Cache full: Single scatter
+        do_scatter = self.current_length >= self.cache_length
+        if do_scatter:
+            index_e = expand_index(index, head_size=self.head_size)
+            if extra_positions is not None:
+                assert check_index_1d(extra_positions)
+                extra_positions = extra_positions[0, 0, :]
+            # Annotations of inputs, before new nodes are created
+            self._create_node_before_creator(
+                kind="scatter-key",
+                index=index_e,
+                positions=extra_positions,
+                debug_msg="scatter-before",
+            )
+            self._create_node_before_creator(
+                kind="scatter-value",
+                index=index_e,
+                positions=extra_positions,
+                debug_msg="scatter-before",
+            )
+            # "scatter" update of KV cache buffers
+            key_buffer_new, value_buffer_new = scatter_on_buffers(
+                key,
+                value,
+                self.kv_buffers.keys(),
+                self.kv_buffers.values(),
+                index,
+                extra_positions,
+            )
+            # Post-processing w.r.t. annotations
+            self._annotation_callback = self._create_callback_after_creator(
+                key=key_buffer_new,
+                value=value_buffer_new,
+                kind="scatter",
+            )
+            self.kv_buffers = DefaultKeysAndValues(
+                key_buffer_new,
+                value_buffer_new,
+            )
+        else:
+            assert extra_positions is None  # Sanity check
+            # Annotations of inputs, before new nodes are created
+            debug_msg = f"cat-before (clen={self.current_length})"
+            self._create_node_before_creator(
+                kind="cat-key",
+                index=None,
+                debug_msg=debug_msg,
+            )
+            self._create_node_before_creator(
+                kind="cat-value",
+                index=None,
+                debug_msg=debug_msg,
+            )
+            # "cat" update of KV cache buffers
+            key_buffer_new, value_buffer_new, _, _ = cat_on_buffers(
+                key,
+                value,
+                self.kv_buffers.keys(),
+                self.kv_buffers.values(),
+            )
+            # Post-processing w.r.t. annotations
+            self._annotation_callback = self._create_callback_after_creator(
+                key=key_buffer_new,
+                value=value_buffer_new,
+                kind="cat",
+            )
+            self.kv_buffers = DefaultKeysAndValues(
+                key_buffer_new,
+                value_buffer_new,
+            )
+            self._current_length += num
+
+        return self.kv_buffers
+
+    def _padded_query_annotation(self, query: torch.Tensor):
+        sliding_window_size = self.mha._get_sliding_window_size(self.layer_idx)
+        if not self.mha.has_flex_attention and sliding_window_size is None:
+            # Create annotation for padded query
+            _, _, q_len, head_size = query.shape
+            kv_len = self.kv_buffers.keys().shape[2]
+            shape = tuple(query.shape[:2]) + (kv_len, head_size)
+            # Pick a delta which includes zeros and non-zeros
+            delta_len = min(MAX_DELTA_TRANS_LENGTH, kv_len - q_len)
+            if delta_len <= 2:
+                return  # No padding in this case (e.g., prefill)
+            num_nonzeros = min(delta_len - 2, q_len)
+            num_zeros = delta_len - num_nonzeros
+            delta = torch.cat(
+                (
+                    torch.zeros(
+                        (1, 1, 1, 1),
+                        dtype=query.dtype,
+                        device=query.device,
+                    ).expand(*shape[:2], num_zeros, head_size),
+                    query[:, :, :num_nonzeros, :],
+                ),
+                dim=2,
+            )
+            start = kv_len - q_len - num_zeros
+            end = start + delta_len
+            index = (
+                torch.arange(
+                    start,
+                    end,
+                    dtype=torch.int32,
+                    device=query.device,
+                )
+                .view(1, 1, -1, 1)
+                .expand(*shape[:2], -1, head_size)
+            )
+            self._append_annotation(
+                NodeAnnotation(
+                    kind="padded-query",
+                    layer_idx=self.layer_idx,
+                    chunk_idx=self._chunk_idx,
+                    shape=shape,
+                    index=index,
+                    delta=delta,
+                    extra_info={"q_len": q_len},
+                )
+            )
+
+    def _append_annotation(self, annotation: NodeAnnotation):
+        self._node_annotations.append_safe(annotation)
+        if self.debug_print_annotations:
+            print(f"Create {str(annotation)}")
+
+    def _random_index(self, num: int) -> torch.Tensor:
+        shape = (
+            self.batch_size,
+            self.n_query_groups,
+            min(num, self.current_length),
+            self.head_size,
+        )
+        return create_random_index(
+            shape=shape,
+            length=self.current_length,
+            device=self._device,
+            dtype=torch.int32,
+        )
+
+    def _append_random_index(self, index: torch.Tensor) -> torch.Tensor:
+        num = MAX_DELTA_TRANS_LENGTH - index.shape[2]
+        if num > 0:
+            index2 = self._random_index(num)
+            index = torch.cat((index, index2), dim=2)
+        return index
+
+    def _index_for_before(
+        self,
+        kind: str,
+        index: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]]]:
+        if NodeAnnotation.kind_is_scatter(kind):
+            assert index is not None
+            assert index.ndim == 4  # Sanity check
+            index = index.detach()
+            # If index is too small, we extend it by random entries. This
+            # lowers the probability of false matches
+            extra_info = {"index_len": index.shape[2]}
+            index = self._append_random_index(index)
+        else:
+            index = self._random_index(MAX_DELTA_TRANS_LENGTH)
+            extra_info = None
+        return index, extra_info
+
+    def _create_node_before_creator(
+        self,
+        kind: str,
+        index: Optional[torch.Tensor],
+        positions: Optional[torch.Tensor] = None,
+        debug_msg: Optional[str] = None,
+    ):
+        chunk_idx = self._chunk_idx
+        # If this is the first cell and `chunk_idx == 1`, we do not have to create
+        # an annotation, because the corresponding "ext" annotation does not need
+        # to be supported.
+        thres_idx = max(self.first_chunk_idx, 1)
+        if self._node_annotations is not None and chunk_idx > thres_idx:
+            # This annotation is for `x` before the node is created, so the
+            # chunk index is `chunk_idx - 1`.
+            is_keys = NodeAnnotation.kind_is_keys(kind)
+            x = self.kv_buffers.keys() if is_keys else self.kv_buffers.values()
+            x = x.detach()[:, :, : self.current_length, :]
+            index, extra_info = self._index_for_before(kind, index)
+            delta = x.gather(2, index)
+            if positions is not None:
+                positions = positions.detach().to(self._device)
+            annotation = NodeAnnotation(
+                kind=kind,
+                layer_idx=self.layer_idx,
+                chunk_idx=chunk_idx - 1,
+                shape=shape_to_tuple(x),
+                index=index,
+                delta=delta,
+                positions=positions,
+                extra_info=extra_info,
+                debug_msg=debug_msg,
+            )
+            if self._debug_full_args:
+                annotation = replace(
+                    annotation,
+                    debug_full_arg=x.clone(),
+                )
+            self._append_annotation(annotation)
+
+    def _create_callback_after_creator(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kind: str,
+    ) -> Optional[ReorderAnnotationCallback]:
+        chunk_idx = self._chunk_idx
+        annotation_callback = None
+        if self._node_annotations is not None:
+            if chunk_idx == self._last_chunk_idx:
+                # We need to store the final node in order to start the
+                # reconstruction of all earlier ones.
+                self._node_annotations.set_final(
+                    x=key.detach(),
+                    layer_idx=self.layer_idx,
+                    chunk_idx=chunk_idx,
+                    kind=kind + "-key",
+                )
+                self._node_annotations.set_final(
+                    x=value.detach(),
+                    layer_idx=self.layer_idx,
+                    chunk_idx=chunk_idx,
+                    kind=kind + "-value",
+                )
+            annot_kwargs = dict(
+                layer_idx=self.layer_idx,
+                chunk_idx=chunk_idx,
+            )
+            node_annotations = self._node_annotations.nodes
+            verbose = self.debug_print_annotations
+            # Capture pre-extension buffers. When extend_kv=True,
+            # `reorder_buffer_given_extra_info` calls `torch.gather(buffer, ...)`
+            # which saves the pre-extension buffer as a pack argument. We need a
+            # matching annotation for it.
+            pre_ext_key = key.detach()
+            pre_ext_value = value.detach()
+
+            def _callback(
+                key_ext: torch.Tensor,
+                value_ext: torch.Tensor,
+                extra_info: Dict[str, Any],
+                extend_kv: bool,
+            ):
+                create_ext_annotations(
+                    key=key_ext,
+                    value=value_ext,
+                    extra_info=extra_info,
+                    extend_kv=extend_kv,
+                    node_annotations=node_annotations,
+                    annot_kwargs=annot_kwargs,
+                    verbose=verbose,
+                )
+                if extend_kv:
+                    # `torch.gather(buffer, -2, index)` in
+                    # `reorder_buffer_given_extra_info` saves the pre-extension
+                    # buffer as a pack arg when a multi-dimensional sort_index
+                    # is used (3D argsort path). Create matching annotations.
+                    # Condition: sort_index is present and multi-dimensional.
+                    # extra_info=None: chain walk reaches the right buffer
+                    # state; no reorder in apply_ext_annotation needed since
+                    # the pack arg is the pre-reorder (not post-reorder) buffer.
+                    sort_index = (extra_info or {}).get("sort_index")
+                    if sort_index is not None and sort_index.ndim > 1:
+                        create_ext_annotations(
+                            key=pre_ext_key,
+                            value=pre_ext_value,
+                            extra_info=None,
+                            extend_kv=False,
+                            node_annotations=node_annotations,
+                            annot_kwargs=annot_kwargs,
+                            verbose=verbose,
+                        )
+
+            annotation_callback = _callback
+        if self._debug_tensors is not None:
+            name = f"c{chunk_idx}-l{self.layer_idx}-{kind}"
+            if name in self._debug_tensors:
+                raise IndexError(f"Entry {name} already in debug_tensor!")
+            self._debug_tensors[name + "-key"] = key.clone()
+            self._debug_tensors[name + "-value"] = value.clone()
+        return annotation_callback
+
+    def _reset(self):
+        raise NotImplementedError("This type of cache is not meant to be reset")

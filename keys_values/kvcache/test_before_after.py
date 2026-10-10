@@ -16,11 +16,20 @@ from typing import Dict, Any, Optional, Tuple, List
 
 import torch
 
-from keys_values.config import Config
+from keys_values.kvcache.new.basics import (
+    GenericKVCache,
+    KVCacheDriver,
+    KVCachePolicy,
+)
+from keys_values.kvcache.new.attn_weights import AttnWeightsKVCachePolicy
+from keys_values.kvcache.new.factory import extract_buffers
 
-from keys_values.kvcache.attn_weights import AttnWeightsKVCache
-from keys_values.kvcache.buffers import KVCacheBuffers
-from keys_values.kvcache.h2o import H2OKVCache
+
+def extract_token_pos(cache: GenericKVCache) -> torch.Tensor:
+    policy = cache.policy
+    if not isinstance(policy, AttnWeightsKVCachePolicy):
+        raise NotImplementedError("Only for caches with AttnWeightsKVCachePolicy policy")
+    return policy.token_pos
 
 
 @dataclass(frozen=True)
@@ -45,14 +54,17 @@ class ForwardInput:
         value: torch.Tensor,
         token_idx: torch.Tensor,
         input_pos: int,
-        cache: AttnWeightsKVCache,
+        cache: GenericKVCache,
     ):
+        kv_buffers = extract_buffers(cache)
+        assert kv_buffers is not None
+
         if input_pos > 0:
-            k_and_v = cache.kv_buffers.get_keys_values()
+            k_and_v = kv_buffers.get_keys_values()
             kwargs = dict(
-                cache_keys=k_and_v.keys(),
-                cache_values=k_and_v.values(),
-                cache_token_pos=cache.token_pos.clone(),
+                cache_keys=k_and_v.keys().clone(),
+                cache_values=k_and_v.values().clone(),
+                cache_token_pos=extract_token_pos(cache).clone(),
             )
         else:
             kwargs = dict(
@@ -65,7 +77,7 @@ class ForwardInput:
             key=key,
             value=value,
             token_idx=token_idx,
-            next_positions=cache._next_positions,
+            next_positions=cache.policy.next_positions(num=token_idx.shape[-1]),
             attn_outputs_shape=(1,),
             cache_keys_after_shape=(1,),
             cache_values_after_shape=(1,),
@@ -142,7 +154,7 @@ class ForwardInputOutput:
 class TestLogInputsKVCacheMixin:
     """
     Enables logging the inputs to :meth:`forward` calls with subclasses of
-    :class:`AttnWeightsKVCache`.
+    :class:`GenericKVCache`.
 
     """
 
@@ -152,16 +164,16 @@ class TestLogInputsKVCacheMixin:
     ):
         self._inputs = inputs
 
-    def _get_self(self) -> AttnWeightsKVCache:
+    def _get_self(self) -> GenericKVCache:
         raise NotImplementedError
 
     def _get_cache_content(self) -> Dict[str, torch.Tensor]:
         cache = self._get_self()
-        k_and_v = cache.kv_buffers.get_keys_values()
+        k_and_v = extract_buffers(cache).get_keys_values()
         return {
             "cache_keys": k_and_v.keys(),
             "cache_values": k_and_v.values(),
-            "cache_token_pos": cache.token_pos.clone(),
+            "cache_token_pos": extract_token_pos(cache).clone(),
         }
 
     def call_before_forward(
@@ -188,7 +200,7 @@ class TestLogInputsKVCacheMixin:
 
     def call_after_forward(self, attn_outputs: torch.Tensor):
         if hasattr(self, "_inputs"):
-            k_and_v = self._get_self().kv_buffers.get_keys_values()  # just for shape
+            k_and_v = extract_buffers(self._get_self()).get_keys_values()  # just for shape
             entry = replace(
                 self._entry,
                 attn_outputs_shape=tuple(attn_outputs.shape),
@@ -198,9 +210,62 @@ class TestLogInputsKVCacheMixin:
             self._inputs.append(entry)
 
 
+class TestLogInputsKVCache(GenericKVCache, TestLogInputsKVCacheMixin):
+    """
+    For before/after testing, use this instead of :class:`GenericKVCache`.
+
+    Run "before" with old code:
+    - Use this instead of :class:`GenericKVCache`
+    - Call :meth:`start_storing` when you want to start recording.
+        The next `num_steps` calls of :meth:`forward` with
+        `input_pos > 0` (not prefill) will be recorded. Then, the
+        program exists.
+
+    Run "after" with new code:
+    - Use this instead of :class:`GenericKVCache`
+    - Call :meth:`start_comparing` at the same place as in the old code for
+        recording, with the same arguments
+    - For the next `num_steps` calls of :meth:`forward` with
+        `input_pos > 0`, outputs will be compared to what was recorded with the
+        old code. As in a unit test, this stops when differences are too large.
+        Otherwise, the program exits after `num_steps` calls.
+    """
+
+    def __init__(
+        self,
+        policy: KVCachePolicy,
+        driver: KVCacheDriver,
+    ):
+        super().__init__(policy, driver)
+
+    def _get_self(self) -> GenericKVCache:
+        return self
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        token_idx: torch.Tensor,
+    ) -> torch.Tensor:
+        _kwargs = dict(
+            query=query,
+            key=key,
+            value=value,
+            token_idx=token_idx,
+        )
+        forward_kwargs = self.call_before_forward(
+            **_kwargs,
+            input_pos=self.input_pos,
+        )
+        attn_outputs = super().forward(**forward_kwargs)
+        self.call_after_forward(attn_outputs)
+        return attn_outputs
+
+
 class TestBeforeAfterKVCacheMixin:
     """
-    Enables before/after tests with subclasses of :class:`AttnWeightsKVCache`.
+    Enables before/after tests with subclasses of :class:`GenericKVCache`.
     We can (1) take snapshots of :meth:`forward` calls for the old code, then
     (2) compare snapshot outputs for the new code with stored ones. Here, for
     (2), we replace inputs with those from the snapshot. There may still be
@@ -236,16 +301,16 @@ class TestBeforeAfterKVCacheMixin:
             tol_kwargs = dict()
         self._tol_kwargs = tol_kwargs
 
-    def _get_self(self) -> AttnWeightsKVCache:
+    def _get_self(self) -> GenericKVCache:
         raise NotImplementedError
 
     def _get_cache_content(self) -> Dict[str, torch.Tensor]:
         cache = self._get_self()
-        k_and_v = cache.kv_buffers.get_keys_values()
+        k_and_v = extract_buffers(cache).get_keys_values()
         return {
             "cache_keys": k_and_v.keys(),
             "cache_values": k_and_v.values(),
-            "cache_token_pos": cache.token_pos.clone(),
+            "cache_token_pos": extract_token_pos(cache).clone(),
         }
 
     def _set_cache_content(
@@ -256,8 +321,8 @@ class TestBeforeAfterKVCacheMixin:
         **kwargs,
     ):
         cache = self._get_self()
-        cache.token_pos.copy_(cache_token_pos)
-        cache.kv_buffers.prefill(cache_keys, cache_values)
+        extract_token_pos(cache).copy_(cache_token_pos)
+        extract_buffers(cache).prefill(cache_keys, cache_values)
 
     def call_before_forward(
         self,
@@ -273,7 +338,7 @@ class TestBeforeAfterKVCacheMixin:
             token_idx=token_idx,
         )
         if self._debug_mode is not None:
-            next_positions = self._get_self()._next_positions
+            next_positions = self._get_self().policy.next_positions(num=token_idx.shape[-1])
             if self._debug_mode == "store":
                 # Collect inputs for record to be written
                 self._current_record = {
@@ -291,7 +356,7 @@ class TestBeforeAfterKVCacheMixin:
                     prefix=f"Debug step {self._next_ind}",
                 )
                 if next_positions is not None:
-                    self._get_self()._next_positions = next_positions
+                    self._get_self().policy._next_positions = next_positions
                 self._current_record = asdict(state)
                 self._set_cache_content(**self._current_record)
         return forward_kwargs
@@ -340,9 +405,18 @@ class TestBeforeAfterKVCacheMixin:
                 exit(0)
 
 
-class TestH2OKVCache(H2OKVCache, TestBeforeAfterKVCacheMixin):
+def _new_pass_attn_weights(
+    self: AttnWeightsKVCachePolicy,
+    attn_weights: torch.Tensor,
+    query_length: int,
+):
+    self._current_attn_weights = attn_weights.detach()
+    self.pass_attn_weights(attn_weights, query_length)
+
+
+class TestBeforeAfterKVCache(GenericKVCache, TestBeforeAfterKVCacheMixin):
     """
-    For before/after testing, use this instead of :class:`H2OKVCache`.
+    For before/after testing, use this instead of :class:`GenericKVCache`.
 
     Run "before" with old code:
     - Use this instead of :class:`H2OKVCache`
@@ -359,32 +433,19 @@ class TestH2OKVCache(H2OKVCache, TestBeforeAfterKVCacheMixin):
         `input_pos > 0`, outputs will be compared to what was recorded with the
         old code. As in a unit test, this stops when differences are too large.
         Otherwise, the program exits after `num_steps` calls.
-
     """
 
     def __init__(
         self,
-        config: Config,
-        buffers: KVCacheBuffers,
-        block_idx: int,
-        grace_period: int = 0,
-        replay_log_blocksize: Optional[int] = None,
-        detach_attn_weights: bool = False,
-        normalize_scores: bool = False,
-        **base_kwargs,
+        policy: AttnWeightsKVCachePolicy,
+        driver: KVCacheDriver,
     ):
-        super().__init__(
-            config=config,
-            buffers=buffers,
-            block_idx=block_idx,
-            grace_period=grace_period,
-            replay_log_blocksize=replay_log_blocksize,
-            detach_attn_weights=detach_attn_weights,
-            normalize_scores=normalize_scores,
-            **base_kwargs,
-        )
+        # Taken from https://stackoverflow.com/questions/394770/override-a-method-at-instance-level
+        methType = type(policy.pass_attn_weights)
+        policy.pass_attn_weights = methType(_new_pass_attn_weights, policy, AttnWeightsKVCachePolicy)
+        super().__init__(policy, driver)
 
-    def _get_self(self) -> AttnWeightsKVCache:
+    def _get_self(self) -> GenericKVCache:
         return self
 
     def forward(
@@ -403,17 +464,9 @@ class TestH2OKVCache(H2OKVCache, TestBeforeAfterKVCacheMixin):
         if self.input_pos > 0:
             forward_kwargs = self.call_before_forward(**_kwargs)
             attn_outputs = super().forward(**forward_kwargs)
+            self._debug_attn_weights = self.policy._current_attn_weights
             self.call_after_forward(attn_outputs)
         else:
             attn_outputs = super().forward(**_kwargs)
+            self._debug_attn_weights = None
         return attn_outputs
-
-    def _update(self, *args, **kwargs):
-        if len(args) >= 1:
-            attn_weights = args[0]
-        else:
-            attn_weights = kwargs.get("attn_weights")
-            if attn_weights is None:
-                raise ValueError("Need to pass 'attn_weights' argument")
-        self._debug_attn_weights = attn_weights.detach()
-        super()._update(*args, **kwargs)

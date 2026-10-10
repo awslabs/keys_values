@@ -33,9 +33,9 @@ from keys_values.kvcache.buffers import (
     DefaultKVCacheBuffers,
     KVCacheBuffers,
     KVCacheBuffersParams,
-    positions_wrap_around,
 )
 from keys_values.kvcache.next_positions import NextPositionsMixin
+from keys_values.kvcache.utils import positions_wrap_around
 from keys_values.utils import bits_for_torch_dtype, bitsize_of, encode, index_to_3d
 
 
@@ -131,6 +131,7 @@ def positions_outside_protected_range(
     remainder = num
     while remainder > 0:
         diff = protected_start - current
+        part = None
         if diff > 0:
             # Left of `protected_start`
             diff = min(diff, remainder)
@@ -146,7 +147,8 @@ def positions_outside_protected_range(
             remainder -= diff
             # Only used again if `remainder > 0`
             current = 0 if protected_start > 0 else protected_end
-        parts.append(part)
+        if part is not None:
+            parts.append(part)
     return torch.cat(parts, dim=0)
 
 
@@ -616,6 +618,7 @@ class SmartInitialLastRecentlyInsertedKVCache(
                     match = re.search(self.end_initial_regex, decoded)
                 else:
                     match = None
+                    decoded = None
                 if match is not None:
                     raw_length = (
                         match.end(0) if self.include_end_string else match.start(0)
@@ -761,7 +764,10 @@ class SmartInitialLastRecentlyInsertedKVCache(
         return self._replay_log is not None
 
     def get_replay_log(self) -> Optional[KVCacheReplayLog]:
-        return copy.copy(self._replay_log)
+        if self._replay_log is None or isinstance(self._replay_log, list):
+            return None
+        else:
+            return copy.copy(self._replay_log)
 
     def _base_kwargs_for_clone(self) -> Dict[str, Any]:
         return dict(

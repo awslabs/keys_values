@@ -40,7 +40,7 @@ import torch.nn.functional as F
 
 from keys_values.config import Config
 from keys_values.head_model import HeadModel
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 from keys_values.utils import VerbosityLevels
@@ -222,7 +222,7 @@ def compute_logprobs(
     logps, entropies = head.get_results()
 
     if caches_created:
-        from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
+        from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 
         deallocate_kv_cache_buffers_of_model(gpt_model)
         gpt_model.assign_kv_caches([None] * config.n_layer)

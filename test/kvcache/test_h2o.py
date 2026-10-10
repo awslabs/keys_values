@@ -18,10 +18,9 @@ import torch
 from torch.linalg import vector_norm
 import pytest
 
-from keys_values.long_context import LongContextInferenceModel
-from keys_values.config import Config
 
 from keys_values.attention import DefaultKeysAndValues
+from keys_values.config import Config
 from keys_values.head_model import CrossEntropyOnLogits
 from keys_values.head_model_factory import HeadModelFactory
 from keys_values.kvcache.base import KVCacheParams
@@ -35,6 +34,7 @@ from keys_values.kvcache.test_utils import (
     random_args_cache_forward,
     range_from_args,
 )
+from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 from keys_values.utils import expand_index, copy_parameters, randint_torch
 
@@ -242,7 +242,6 @@ def test_token_pos_and_pos_log(device, dtype):
     cache_length = params.cache_length
     shape = (params.max_batch_size, params.n_query_groups)
     kv_cache = create_kv_cache(name, params, replay_log_blocksize=replay_log_blocksize)
-    kv_cache.switch_replay_logging(True)
     num_insert = cache_length + 5
     num_prefill = cache_length - 2
     data = random_args_cache_forward(
@@ -268,7 +267,8 @@ def test_token_pos_and_pos_log(device, dtype):
         .view(1, 1, -1)
         .expand(*shape, -1)
     )
-    torch.testing.assert_close(kv_cache.token_pos[:, :, :num_prefill], other)
+    _token_pos = kv_cache.policy.token_pos
+    torch.testing.assert_close(_token_pos[:, :, :num_prefill], other)
     # Try to insert too large of a piece
     assert kv_cache.max_forward_length() <= cache_length - num_prefill
     pos = num_prefill
@@ -295,7 +295,7 @@ def test_token_pos_and_pos_log(device, dtype):
         .view(1, 1, -1)
         .expand(*shape, -1)
     )
-    torch.testing.assert_close(kv_cache.token_pos[:, :, :pos], other)
+    torch.testing.assert_close(_token_pos[:, :, :pos], other)
     torch.testing.assert_close(k_and_v.keys(), data["key"][:, :, :pos, :])
     torch.testing.assert_close(k_and_v.values(), data["value"][:, :, :pos, :])
     # Test eviction decisions based on scores
@@ -338,16 +338,18 @@ def test_token_pos_and_pos_log(device, dtype):
     torch.testing.assert_close(k_and_v.keys(), keys_expected)
     torch.testing.assert_close(k_and_v.values(), values_expected)
     # Check slot position log
-    replay_log = kv_cache.get_replay_log()
+    replay_log = kv_cache.policy.get_replay_log()
     assert len(replay_log) == kv_cache.input_pos
-    assert len(replay_log.token_chunks) == len(token_chunks)
-    for c1, c2 in zip(token_chunks, replay_log.token_chunks):
-        torch.testing.assert_close(c1, c2)
-    assert len(replay_log.slot_positions) == 1
-    dtype = replay_log.slot_positions[0].dtype
-    block = next_positions[:, :, :num].to(dtype=dtype)
+    new_token_chunks = [e.token_idx for e in replay_log.entries]
+    assert len(new_token_chunks) == len(token_chunks)
+    for c1, c2 in zip(token_chunks, new_token_chunks):
+        torch.testing.assert_close(c1, c2.to(device=device))
+    # In new code, eviction positions are in the last entry (after fill-up entries)
+    eviction_positions = replay_log.entries[-1].positions
+    assert eviction_positions is not None
+    block = next_positions[:, :, :num].to(dtype=eviction_positions.dtype)
     torch.testing.assert_close(
-        replay_log.slot_positions[0].to(device=device),
+        eviction_positions.to(device=device),
         block,
     )
 
@@ -410,7 +412,14 @@ def test_max_chunk_size():
                 block_idx=0,
                 **cache_kwargs,
             )
-            kv_cache.debug_next_positions = []
+            # debug_next_positions forces sorted topk so eviction positions
+            # match between the two models. Must be set on the underlying cache,
+            # not on a shadow wrapper.
+            kv_cache.policy.debug_next_positions = []
+            # For shadow testing: also set on the secondary cache so that the
+            # old/new comparison inside the shadow wrapper still passes.
+            if hasattr(kv_cache, "new_cache"):
+                kv_cache.new_cache.policy.debug_next_positions = []
             gpt_model.assign_kv_caches([kv_cache])
             gpt_models.append(gpt_model)
         head_model_name = CrossEntropyOnLogits.NAME
@@ -443,7 +452,8 @@ def test_max_chunk_size():
         torch.testing.assert_close(loss_values[0], loss_values[1])
         print("next_positions used per chunk")
         kv_caches = [model.gpt_model.get_kv_caches()[0] for model in models]
-        next_pos = [c.debug_next_positions for c in kv_caches]
+        # For new code, debug_next_positions is on the policy
+        next_pos = [c.policy.debug_next_positions for c in kv_caches]
         assert len(next_pos[0]) == len(next_pos[1])
         for i, (np0, np1) in enumerate(zip(next_pos[0], next_pos[1])):
             print(f"Chunk {i}")

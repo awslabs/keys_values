@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from dataclasses import replace
 from typing import List, Dict, Any, Optional, Union, Tuple
 
 import torch
@@ -19,7 +18,6 @@ import torch
 from keys_values.config import Config
 from keys_values.kvcache.base import KVCache, KVCacheParams
 from keys_values.kvcache.basics import (
-    KVCacheWithBuffers,
     DenseKVCache,
     LastRecentlyInsertedKVCache,
 )
@@ -33,6 +31,11 @@ from keys_values.kvcache.h2o import (
     VLengthH2OKVCache,
     H2OOriginalKVCache,
 )
+from keys_values.kvcache.new.factory import (
+    create_single_quantized_buffer,
+    create_multiple_quantized_buffers,
+    KVCacheFactory as KVCacheFactory_new,
+)
 from keys_values.kvcache.offloading import KVCacheOffloader
 from keys_values.kvcache.qh2o import (
     QuantizedH2OKVCache,
@@ -40,9 +43,7 @@ from keys_values.kvcache.qh2o import (
 )
 from keys_values.kvcache.quant_buffers import (
     QuantizedKVCacheBuffers,
-    create_testing_kv_buffers,
     DequantizedKVCacheBuffers,
-    create_quantized_kv_buffers,
     get_quant_kwargs,
 )
 from keys_values.kvcache.smart_lastrec import SmartInitialLastRecentlyInsertedKVCache
@@ -99,7 +100,6 @@ class KVCacheFactory:
       publication. Not recommended, only for comparisons
 
     """
-
     @staticmethod
     def create_single(
         name: str,
@@ -158,38 +158,19 @@ class KVCacheFactory:
                 )
                 result = cache_type.from_config(**from_config_kwargs)
             else:
-                cache_params = KVCacheBuffersParams.from_params(params)
-                if dtype is None:
-                    raise ValueError(
-                        f"dtype must be given for quantized cache buffers ({qname})"
-                    )
-                if device is not None:
-                    cache_params = replace(cache_params, device=device)
-                allocate_buffers = cache_kwargs.get("allocate_buffers")
-                if allocate_buffers is not None:
-                    cache_kwargs.pop("allocate_buffers")
-                else:
-                    allocate_buffers = False
-                dequant_buffers = DequantizedKVCacheBuffers(
-                    params=cache_params,
-                    cache_length=cache_length,
-                    max_num_ranges=max_num_ranges,
-                )
-                quant_kwargs, quantizer_type, cache_kwargs = get_quant_kwargs(
+                buffers, cache_kwargs = create_single_quantized_buffer(
                     params,
+                    cache_length,
+                    max_num_ranges,
+                    block_idx,
                     qname,
+                    device,
+                    dtype,
                     cache_kwargs,
                 )
-                quant_kwargs["allocate_buffers"] = allocate_buffers
-                quant_kwargs["device"] = device
                 result = cache_type(
                     config=config,
-                    buffers=QuantizedKVCacheBuffers(
-                        quantizer_k=quantizer_type(**quant_kwargs),
-                        quantizer_v=quantizer_type(**quant_kwargs),
-                        dequant_buffers=dequant_buffers,
-                        debug_label=f"block{block_idx}",
-                    ),
+                    buffers=buffers,
                     block_idx=block_idx,
                     **cache_kwargs,
                 )
@@ -286,44 +267,17 @@ class KVCacheFactory:
                     for i, c_len in enumerate(cache_length)
                 ]
             else:
-                if dtype is None:
-                    raise ValueError(
-                        f"dtype must be given for quantized cache buffers ({qname})"
-                    )
-                cache_params = KVCacheParams(
-                    max_batch_size=max_batch_size,
-                    n_query_groups=config.n_query_groups,
-                    cache_length=42,  # will be replaced
-                    head_size=config.head_size,
-                    n_head=config.n_head,
-                    dtype=dtype,
+                quant_buffers, cache_kwargs = create_multiple_quantized_buffers(
+                    config,
+                    qname,
+                    max_batch_size,
+                    cache_length,
+                    max_num_ranges,
+                    start,
+                    device,
+                    dtype,
+                    cache_kwargs,
                 )
-                allocate_buffers = cache_kwargs.get("allocate_buffers")
-                if allocate_buffers is not None:
-                    cache_kwargs.pop("allocate_buffers")
-                else:
-                    allocate_buffers = False
-                dequant_kwargs = dict(max_num_ranges=max_num_ranges)
-                if not for_testing:
-                    quant_buffers = create_quantized_kv_buffers(
-                        qname=qname,
-                        cache_lengths=cache_length,
-                        cache_params=cache_params,
-                        cache_kwargs=cache_kwargs,
-                        dequant_kwargs=dequant_kwargs,
-                        allocate_buffers=allocate_buffers,
-                        device=device,
-                        first_block_idx=start,
-                    )
-                else:
-                    quant_buffers = create_testing_kv_buffers(
-                        cache_lengths=cache_length,
-                        cache_params=cache_params,
-                        dequant_kwargs=dequant_kwargs,
-                        allocate_buffers=allocate_buffers,
-                        device=device,
-                        first_block_idx=start,
-                    )
                 kv_caches = [
                     cache_type(
                         config=config,
@@ -425,31 +379,9 @@ class KVCacheFactory:
     def size_estimate(
         model_or_caches: Union[GPT, List[KVCache]],
     ) -> Tuple[int, Dict[str, int]]:
-        """
-        Args:
-            model_or_caches: GPT model or list of KV caches (one per layer).
-                For a model, we use its KV caches
+        return KVCacheFactory_new.size_estimate(model_or_caches)
 
-        Returns:
-            num_bits_total, bits_by_part (unit is bit)
-
-        """
-        caches = KVCacheFactory._get_caches(model_or_caches)
-        num_bits_total = 0
-        bits_by_part = dict()
-        for layer_no, cache in enumerate(caches):
-            total_sz, dct_sz = cache.size_estimate()
-            num_bits_total += total_sz
-            for k, v in dct_sz.items():
-                bits_by_part[f"layer{layer_no}_{k}"] = v
-        buffers_first = caches[0].kv_buffers
-        if isinstance(buffers_first, QuantizedKVCacheBuffers):
-            total_sz, dct_sz = buffers_first.dequant_buffers.size_estimate()
-            num_bits_total += total_sz
-            for k, v in dct_sz.items():
-                bits_by_part[f"dequant_" + k] = v
-        return num_bits_total, bits_by_part
-
+    # TODO: Move to new KVCacheFactory!
     @staticmethod
     def size_estimate_apriori(
         name: str,
@@ -474,11 +406,10 @@ class KVCacheFactory:
             cache_kwargs = dict()
 
         cache_type = SUPPORTED_CACHES.get(name)
-        cname, _ = split_name(name)
+        cname, qname = split_name(name)
         if cache_type is not None:
             kwargs = dict()
             quantized_buffer = False
-            cname, qname = split_name(name)
             if qname == "default":
                 kwargs["buffer_type"] = DefaultKVCacheBuffers
             else:
@@ -509,107 +440,4 @@ class KVCacheFactory:
 
     @staticmethod
     def needs_attn_weights(name: str) -> bool:
-        return name.startswith("h2o") or name.startswith("qh2o")
-
-    @staticmethod
-    def _get_caches(model_or_caches: Union[GPT, List[KVCache]]) -> List[KVCache]:
-        if isinstance(model_or_caches, GPT):
-            caches = model_or_caches.get_kv_caches()
-            if any(cache is None for cache in caches):
-                raise IndexError(
-                    "Some layers of model do not have a cache. Run 'assign_kv_cache' or 'set_kv_cache' first."
-                )
-        else:
-            caches = model_or_caches
-        return caches
-
-
-def deallocate_kv_cache_buffers(caches: List[KVCache]):
-    """
-    Deallocates buffers of KV caches in `caches`. Use this to free up GPU memory
-    once the caches are not needed for the moment (buffers are reallocated on
-    first usage), but also in preparation of cloning the caches on a different
-    device (this works only if buffers are deallocated).
-
-    """
-    for cache in caches:
-        if cache is not None and isinstance(cache, KVCacheWithBuffers):
-            buffers = cache.kv_buffers
-            buffers.deallocate()
-            # Deallocate associated :class:`DequantizedKVCacheBuffers` buffers
-            # as well. They may be shared by several entries in `caches`, but
-            # calling :meth:`deallocate` multiple times is fine.
-            if isinstance(buffers, QuantizedKVCacheBuffers):
-                buffers.dequant_buffers.deallocate()
-
-
-def deallocate_kv_cache_buffers_of_model(gpt_model: GPT):
-    """
-    Deallocates buffers of KV caches associated with `model`. Use this to free
-    up GPU memory once the caches are not needed for the moment (buffers are
-    reallocated on first usage), but also in preparation of cloning the caches
-    on a different device (this works only if buffers are deallocated).
-
-    """
-    deallocate_kv_cache_buffers(gpt_model.get_kv_caches())
-
-
-LASTREC_REMKEYS = ("init_grace_tokens",)
-
-SMART_LASTREC_REMKEYS = (
-    "end_initial_regex",
-    "include_end_string",
-    "max_initial_fraction",
-    "tokenizer",
-    "range_is_prefix",
-)
-
-ATTN_WEIGHTS_REMKEYS = (
-    "detach_attn_weights",
-    "grace_period",
-    "keep_initial_fraction",
-    "max_chunk_size",
-    "replay_log_blocksize",
-)
-
-H2O_REMKEYS = ("normalize_scores",)
-
-QH2O_REMKEYS = (
-    "combination_constant",
-    "scratch_blocksize",
-)
-
-REMOVE_KEYS = {
-    "dense": LASTREC_REMKEYS
-    + SMART_LASTREC_REMKEYS
-    + ATTN_WEIGHTS_REMKEYS
-    + H2O_REMKEYS
-    + QH2O_REMKEYS,
-    "lastrec": SMART_LASTREC_REMKEYS
-    + ATTN_WEIGHTS_REMKEYS
-    + H2O_REMKEYS
-    + QH2O_REMKEYS,
-    "smart-lastrec": LASTREC_REMKEYS
-    + ATTN_WEIGHTS_REMKEYS
-    + H2O_REMKEYS
-    + QH2O_REMKEYS,
-    "h2o": LASTREC_REMKEYS + SMART_LASTREC_REMKEYS + QH2O_REMKEYS,
-    "h2o-vlen": LASTREC_REMKEYS + SMART_LASTREC_REMKEYS + QH2O_REMKEYS,
-    "qh2o": LASTREC_REMKEYS + SMART_LASTREC_REMKEYS,
-    "qh2o-vlen": LASTREC_REMKEYS + SMART_LASTREC_REMKEYS,
-    "h2o-orig": LASTREC_REMKEYS
-    + SMART_LASTREC_REMKEYS
-    + ATTN_WEIGHTS_REMKEYS
-    + H2O_REMKEYS
-    + QH2O_REMKEYS,
-}
-
-
-def cleanup_cache_kwargs(
-    cname: str,
-    cache_kwargs: Optional[Dict[str, Any]],
-) -> Dict[str, Any]:
-    if cache_kwargs is None:
-        return dict()
-    rem_keys = REMOVE_KEYS[cname]
-    return {k: v for k, v in cache_kwargs.items() if k not in rem_keys}
+        return KVCacheFactory_new.needs_attn_weights(name)

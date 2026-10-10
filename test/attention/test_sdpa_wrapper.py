@@ -29,7 +29,7 @@ from keys_values.attention.sdpa_wrapper import (
     reorder_key_value,
 )
 from keys_values.kvcache.base import KVCacheParams
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.kvcache.test_utils import (
     product_with_devices,
     random_args_cache_forward,

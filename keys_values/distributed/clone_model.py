@@ -16,9 +16,6 @@ from typing import Union, Optional
 import torch
 
 from keys_values.adapter import GPT as GPTAdapter
-from keys_values.kvcache.basics import KVCacheWithBuffers
-from keys_values.lora import GPT as GPTLoRA
-from keys_values.model import GPT as GPTFull
 from keys_values.distributed.model_factory import (
     BlockComponentName,
     GPTFullWrapper,
@@ -28,6 +25,9 @@ from keys_values.distributed.model_factory import (
     names_and_modules_for_shard,
 )
 from keys_values.distributed.module_wrapper import AccessWeightsGradients
+from keys_values.kvcache.new.factory import has_allocated_kv_cache_buffers
+from keys_values.lora import GPT as GPTLoRA
+from keys_values.model import GPT as GPTFull
 
 
 def clone_model_shard_via_flat_vectors(
@@ -63,8 +63,7 @@ def clone_model_shard_via_flat_vectors(
     start, end = ret2
     kv_caches = model.get_kv_caches()
     if any(
-        c is not None and isinstance(c, KVCacheWithBuffers) and c.buffers_are_allocated
-        for c in kv_caches
+        c is not None and has_allocated_kv_cache_buffers(c) for c in kv_caches
     ):
         raise ValueError(
             "KV caches must have buffers deallocated. Use `deallocate_kv_cache_buffers_of_model`"

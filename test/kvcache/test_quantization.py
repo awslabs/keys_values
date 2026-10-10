@@ -22,10 +22,9 @@ import pytest
 from keys_values.config import Config
 from litgpt.utils import _RunIf
 
-from keys_values.kvcache.base import KVCacheParams
+from keys_values.kvcache.base import KVCacheParams, KVCache
 from keys_values.kvcache.buffers import KVCacheBuffersParams
-from keys_values.kvcache.basics import KVCacheWithBuffers
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory, extract_buffers
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
 from keys_values.kvcache.quantize.pytorch import TorchBasicQuantizer
 from keys_values.kvcache.quantize.bitsandbytes import (
@@ -196,7 +195,7 @@ def test_concatenation(dtype, blocks_over_heads, name, device):
         vocab_size=vocab_size,
         device=device,
     )
-    kv_cache._prefill(data["key"], data["value"], data["token_idx"])
+    kv_cache(data["query"], data["key"], data["value"], data["token_idx"])
     positions = random_index(
         params,
         0,
@@ -237,7 +236,7 @@ def test_quantizer_states(dtype, blocks_over_heads, name, device):
         vocab_size=vocab_size,
         device=device,
     )
-    kv_cache._prefill(data["key"], data["value"], data["token_idx"])
+    kv_cache(data["query"], data["key"], data["value"], data["token_idx"])
     kv_buffers = kv_cache.kv_buffers
     quantizer_k = kv_buffers.quantizer_k
     quantizer_v = kv_buffers.quantizer_v
@@ -612,19 +611,19 @@ def test_bitsandbytes_blocks_over_heads_layout(
     assert size_apriori == quantizer.size_estimate()
 
 
-def write_back_all(caches: List[KVCacheWithBuffers]):
+def write_back_all(caches: List[KVCache]):
     for cache in caches:
-        cache.kv_buffers.write_back()
+        extract_buffers(cache).write_back()
 
 
 def compare_buffers(
-    caches1: List[KVCacheWithBuffers],
-    caches2: List[KVCacheWithBuffers],
+    caches1: List[KVCache],
+    caches2: List[KVCache],
 ):
     assert len(caches1) == len(caches2)
     for block_idx, (cache1, cache2) in enumerate(zip(caches1, caches2)):
-        buffer1 = cache1.kv_buffers
-        buffer2 = cache2.kv_buffers
+        buffer1 = extract_buffers(cache1)
+        buffer2 = extract_buffers(cache2)
         assert isinstance(buffer1, QuantizedKVCacheBuffers)
         assert isinstance(buffer2, QuantizedKVCacheBuffers)
         if isinstance(buffer1.quantizer_k, TorchBasicQuantizer):
@@ -689,10 +688,9 @@ def compare_buffers(
 
 
 def check_same_events(
-    cache1: KVCacheWithBuffers,
-    caches2: List[KVCacheWithBuffers],
+    cache1: KVCache, caches2: List[KVCache],
 ):
-    events_all = [str(x) for x in cache1.kv_buffers.dequant_buffers.debug_events]
+    events_all = [str(x) for x in extract_buffers(cache1).dequant_buffers.debug_events]
     _events_all = set(events_all)
     events_sep = [
         [str(x) for x in cache.kv_buffers.dequant_buffers.debug_events]

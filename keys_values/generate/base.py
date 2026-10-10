@@ -26,8 +26,8 @@ from keys_values.generate.single_token import (
     SingleTokenLongContextInference,
     DefaultSingleTokenInference,
 )
+from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.long_context import LongContextInferenceModel
-from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.model import GPT
 from keys_values.tools.simple_timer import SimpleTimer
 
@@ -284,7 +284,7 @@ def _batched_generate_impl(
     return_logprobs: bool = False,
     input_pos: Optional[int] = None,
     generate_timer: Optional[SimpleTimer] = None,
-) -> Iterator[torch.Tensor]:
+) -> Union[Iterator[torch.Tensor], Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
     """
     Generates tokens for a batch of prompts. The prompts are given in one of
     two ways:
@@ -425,6 +425,8 @@ def _batched_generate_impl(
             from keys_values.rl.grpo.rollout import sampled_token_logprobs
 
             step_logps = sampled_token_logprobs(logits_stack, tokens, sample_args)
+        else:
+            step_logps = None
 
         # Check for stop sequences
         stop_dims = []

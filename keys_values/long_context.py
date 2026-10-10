@@ -22,8 +22,8 @@ from keys_values.attention import MultiHeadSelfAttention
 from keys_values.attention.base import do_softcapping
 from keys_values.tools.intermediates import DebugIntermediates
 from keys_values.head_model import HeadModel
-from keys_values.kvcache.base import DefaultKVCache
-from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
+from keys_values.kvcache.new.driver import extract_mha
+from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.kvcache.offloading import KVCacheOffloader
 from keys_values.gpu_memory import RecordGPUMemory
 from keys_values.kvcache.stack_layers import DefaultCellBlocks
@@ -666,8 +666,8 @@ class LongContextInferenceModel(GPTAndHeadModel):
                 raise ValueError(
                     prefix + "No KV cache assigned. Use 'model.assign_kv_caches'"
                 )
-            if tmp_array_limit_gb is not None and isinstance(kv_cache, DefaultKVCache):
-                mha = kv_cache.mha
+            mha = extract_mha(kv_cache)
+            if tmp_array_limit_gb is not None and mha is not None:
                 if mha.tmp_array_limit_gb is None:
                     mha.set_tmp_array_limit_gb(tmp_array_limit_gb)
                 elif not (mha.tmp_array_limit_gb is tmp_array_limit_gb):
@@ -1221,7 +1221,8 @@ class LongContextInferenceModel(GPTAndHeadModel):
     ) -> torch.Tensor:
         # Ensure that all KV caches do not record replay logs
         for cache in self.gpt_model.get_kv_caches():
-            cache.switch_replay_logging(False)
+            if hasattr(cache, "switch_replay_logging"):
+                cache.switch_replay_logging(False)
         if self.verbose is not VerbosityLevels.NONE:
             print(
                 f"\nForward pass over {len(self.chunk_sizes)} chunks, grouped into {len(self.chunks_per_cell)} cells (inference mode)"

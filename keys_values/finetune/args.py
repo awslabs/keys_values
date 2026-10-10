@@ -17,8 +17,8 @@ from typing import Optional, Tuple, Dict, Any, List, Literal
 
 from litgpt.args import EvalArgs as _EvalArgs
 
-from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.kvcache.consts import split_name, SUPPORTED_QUANTIZERS
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.utils import VerbosityLevels
 
 

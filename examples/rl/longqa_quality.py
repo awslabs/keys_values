@@ -49,8 +49,8 @@ from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.evaluation.metrics import sub_exact_match
 from keys_values.kvcache.factory import (
     KVCacheFactory,
-    deallocate_kv_cache_buffers_of_model,
 )
+from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.model import GPT
 from keys_values.rl.grpo.loop import create_rollout_inference
 from keys_values.rl.grpo.rollout import generate_completions
