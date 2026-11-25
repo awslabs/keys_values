@@ -22,6 +22,7 @@ import pytest
 import torch
 
 from keys_values.config import Config
+from keys_values.generate.single_token import DefaultSingleTokenInference
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
@@ -60,7 +61,7 @@ def test_generate_completions_shape(batch_size, prompt_len, max_new):
 
     prompt_ids = torch.randint(0, config.vocab_size, (batch_size, prompt_len))
     completions = generate_completions(
-        model=model,
+        inference=DefaultSingleTokenInference(model),
         prompt_ids=prompt_ids,
         max_new_tokens=max_new,
         top_k=1,
@@ -79,14 +80,20 @@ def test_generate_completions_deterministic_greedy():
     prompt_ids = torch.randint(0, config.vocab_size, (1, 10))
 
     out1 = generate_completions(
-        model=model, prompt_ids=prompt_ids, max_new_tokens=10, top_k=1
+        inference=DefaultSingleTokenInference(model),
+        prompt_ids=prompt_ids,
+        max_new_tokens=10,
+        top_k=1,
     )
 
     # Rebuild fresh model with same seed and weights would be needed for exact
     # match; here we just check the second call on the same model is consistent
     # in shape and validity.
     out2 = generate_completions(
-        model=model, prompt_ids=prompt_ids, max_new_tokens=10, top_k=1
+        inference=DefaultSingleTokenInference(model),
+        prompt_ids=prompt_ids,
+        max_new_tokens=10,
+        top_k=1,
     )
     assert out1.shape == out2.shape
 
@@ -98,6 +105,9 @@ def test_generate_completions_1d_prompt():
     prompt_ids = torch.randint(0, config.vocab_size, (10,))
 
     completions = generate_completions(
-        model=model, prompt_ids=prompt_ids, max_new_tokens=5, top_k=1
+        inference=DefaultSingleTokenInference(model),
+        prompt_ids=prompt_ids,
+        max_new_tokens=5,
+        top_k=1,
     )
     assert completions.shape[0] == 1

@@ -12,36 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Union
 
 import torch
 
-from litgpt.model import build_rope_cache, apply_rope as apply_rope_litgpt
-
+from keys_values.attention.attention_utils import (
+    InputPosType,
+    range_from_input_pos,
+)
 from keys_values.config import Config
+from keys_values.rope_utils import (
+    apply_rope,
+    get_cos_sin_for_rope,
+    ContextWidthType,
+)
 
-# Opt-in fused Triton RoPE. Toggled via `set_fused_rope_enabled(True)` during
-# model setup (see `SDPAArgs.fused_rope`). Falls back to eager apply_rope if
-# Triton is unavailable or the input doesn't satisfy the kernel's requirements.
-_USE_FUSED_ROPE = False
-
-
-def set_fused_rope_enabled(enabled: bool):
-    global _USE_FUSED_ROPE
-    _USE_FUSED_ROPE = enabled
-
-
-def apply_rope(
-    x: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> torch.Tensor:
-    if _USE_FUSED_ROPE:
-        from keys_values.fused.fused_rope import fused_apply_rope, can_use_fused_rope
-
-        if can_use_fused_rope(x, cos, sin):
-            return fused_apply_rope(x, cos, sin)
-    return apply_rope_litgpt(x=x, cos=cos, sin=sin)
+ConstantOrVector = Union[float, torch.Tensor]
 
 
 class PositionEncoding:
@@ -54,13 +40,17 @@ class PositionEncoding:
     def __call__(
         self,
         x: torch.Tensor,
-        input_pos: int,
+        input_pos: InputPosType,
         block_idx: int,
         **kwargs,
     ) -> torch.Tensor:
         """
         Encodes `x` (queries, keys) corresponding to token positions
         `range(input_pos, input_pos + x_len)`, where `x_len = x.shape[2]`.
+
+        Note: If to be used inside a compiled graph where `input_pos` is an
+        input tensor, `input_pos` has type `Tuple[torch.Tensor, bool]`, see
+        comments for `InputPosType`.
 
         Args:
             x (torch.Tensor): Input tensor, shape
@@ -76,7 +66,7 @@ class PositionEncoding:
         """
         raise NotImplementedError
 
-    def sdpa_scale_factor(self) -> float:
+    def sdpa_scale_factor(self) -> ConstantOrVector:
         """
         Returns:
             Scale factor to be used in scaled dot product attention. Inner
@@ -87,7 +77,7 @@ class PositionEncoding:
         raise NotImplementedError
 
     @property
-    def context_width(self) -> int:
+    def context_width(self) -> ContextWidthType:
         """
         Returns:
             Current context width
@@ -95,10 +85,10 @@ class PositionEncoding:
         """
         raise NotImplementedError
 
-    def set_context_width(self, width: int):
+    def set_context_width(self, width: ContextWidthType):
         """
         Args:
-            width (int): Context width to which position encoding should be
+            width: Context width to which position encoding should be
                 adapted to.
 
         """
@@ -145,8 +135,6 @@ class LinearPositionEncoding(PositionEncoding):
         if device is None:
             device = torch.get_default_device()
         self._device = device
-        self._cos = None
-        self._sin = None
         if config.attention_scores_scalar is not None:
             temp = config.attention_scores_scalar
         else:
@@ -157,51 +145,42 @@ class LinearPositionEncoding(PositionEncoding):
             self.set_context_width(self._context_width)
 
     @property
-    def context_width(self) -> int:
+    def context_width(self) -> ContextWidthType:
         return self._context_width
 
-    def set_context_width(self, width: int):
-        if width <= 0:
-            raise ValueError(f"width = {width}: Must be positive")
+    def set_context_width(self, width: ContextWidthType):
+        if not isinstance(width, torch.Tensor):
+            if width <= 0:
+                raise ValueError(f"width = {width}: Must be positive")
+        elif width.shape != (1,):
+            raise ValueError(f"width.shape = {width.shape}: Must be (1,)")
         self._context_width = width
-        self._precompute()
 
-    def sdpa_scale_factor(self) -> float:
+    def sdpa_scale_factor(self) -> ConstantOrVector:
         return self._sdpa_scale_factor
 
     @property
     def device(self) -> Optional[torch.device]:
         return self._device
 
-    def _factor(self) -> float:
-        if self._fixed_factor is None:
+    def _factor(self) -> ConstantOrVector:
+        if self._fixed_factor is not None:
+            return self._fixed_factor
+        elif not isinstance(self.context_width, torch.Tensor):
             return max(1.0, self.context_width / self.train_context_width)
         else:
-            return self._fixed_factor
+            return torch.maximum(
+                self.context_width / self.train_context_width,
+                torch.ones_like(self.context_width),
+            )
 
-    def _precompute_extra_args(self) -> Dict[str, Any]:
+    def _cos_sin_extra_config(self) -> Dict[str, Any]:
         return {"factor": self._factor()}
-
-    def _precompute(self):
-        """
-        The state consists of `_cos`, `_sin`, with shapes
-        `(context_width, n_elem)` or `(context_width, n_elem, 2)`,
-        the latter if `rope_indices` is given.
-
-        """
-        self._cos, self._sin = build_rope_cache(
-            seq_len=self.context_width,
-            n_elem=self.n_elem,
-            device=self.device,
-            base=self.rope_base,
-            extra_config=self._precompute_extra_args(),
-            rope_local_base_freq=self.rope_local_base_freq,
-        )
 
     def __call__(
         self,
         x: torch.Tensor,
-        input_pos: int,
+        input_pos: InputPosType,
         block_idx: int,
         **kwargs,
     ) -> torch.Tensor:
@@ -210,21 +189,44 @@ class LinearPositionEncoding(PositionEncoding):
                 f"x.shape = {x.shape}, must be at least 2D, and last dimension must be {self.n_elem}"
             )
         x_len = x.shape[-2]
-        if input_pos < 0 or input_pos + x_len > self.context_width:
+        input_pos_explicit = not isinstance(input_pos, tuple)
+        if input_pos_explicit and (
+            input_pos < 0 or input_pos + x_len > self.context_width
+        ):
             raise ValueError(
                 f"input_pos = {input_pos}, x_len = {x_len} (x.shape = {x.shape}), must have 0 <= input_pos, input_pos + x_len <= {self.context_width}"
             )
-        if x.device != self._cos.device:
-            self._device = x.device
-            self._cos = self._cos.to(device=self._device)
-            self._sin = self._sin.to(device=self._device)
-        if self.rope_local_base_freq is None:
-            cos = self._cos[input_pos : (input_pos + x_len), :].unsqueeze(0)
-            sin = self._sin[input_pos : (input_pos + x_len), :].unsqueeze(0)
+        self._device = x.device
+        if not input_pos_explicit:
+            input_pos = input_pos[0]
+            indices = range_from_input_pos(
+                input_pos,
+                a=0,
+                b=x_len,
+                device=self._device,
+                dtype=input_pos.dtype,
+            )
         else:
+            indices = torch.arange(
+                input_pos,
+                input_pos + x_len,
+                device=self._device,
+                dtype=torch.int32,
+            )
+        cos, sin = get_cos_sin_for_rope(
+            indices,
+            n_elem=self.n_elem,
+            device=self._device,
+            base=self.rope_base,
+            extra_config=self._cos_sin_extra_config(),
+            rope_local_base_freq=self.rope_local_base_freq,
+        )
+        if self.rope_local_base_freq is not None:
             ind = self.rope_indices[block_idx]
-            cos = self._cos[input_pos : (input_pos + x_len), :, ind].unsqueeze(0)
-            sin = self._sin[input_pos : (input_pos + x_len), :, ind].unsqueeze(0)
+            cos = cos[:, :, ind]
+            sin = sin[:, :, ind]
+        cos = cos.unsqueeze(0)
+        sin = sin.unsqueeze(0)
         debug_intermediates = kwargs.get("debug_intermediates")
         if debug_intermediates is not None:
             debug_intermediates(
@@ -294,9 +296,9 @@ class AdjustedPositionEncoding(LinearPositionEncoding):
         self._context_width = int(self._fixed_factor * self.train_context_width)
         self.set_context_width(self._context_width)
 
-    def _precompute_extra_args(self) -> Dict[str, Any]:
+    def _cos_sin_extra_config(self) -> Dict[str, Any]:
         return {
-            **super()._precompute_extra_args(),
+            **super()._cos_sin_extra_config(),
             "original_max_seq_len": self.train_context_width,
             "low_freq_factor": self.alpha,
             "high_freq_factor": self.beta,
@@ -385,18 +387,21 @@ class YaRNPositionEncoding(LinearPositionEncoding):
         self._fixed_factor = None
         self.set_context_width(self._context_width)
 
-    def _precompute_extra_args(self) -> Dict[str, Any]:
+    def _cos_sin_extra_config(self) -> Dict[str, Any]:
         return {
-            **super()._precompute_extra_args(),
+            **super()._cos_sin_extra_config(),
             "original_max_seq_len": self.train_context_width,
             "low_freq_factor": self.alpha,
             "high_freq_factor": self.beta,
         }
 
-    def _precompute(self):
-        super()._precompute()
-        sqrt_inv_t = 0.1 * math.log(self._factor()) + 1.0
-        self._sdpa_scale_factor = sqrt_inv_t * sqrt_inv_t / math.sqrt(self.head_size)
+    def sdpa_scale_factor(self) -> ConstantOrVector:
+        factor = self._factor()
+        if not isinstance(factor, torch.Tensor):
+            sqrt_inv_t = 0.1 * math.log(factor) + 1.0
+        else:
+            sqrt_inv_t = 0.1 * factor.log() + 1.0
+        return sqrt_inv_t * sqrt_inv_t / math.sqrt(self.head_size)
 
 
 def position_encoding_factory(

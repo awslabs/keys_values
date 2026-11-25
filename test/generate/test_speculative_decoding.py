@@ -13,7 +13,7 @@
 # limitations under the License.
 import itertools
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import pytest
 import torch
@@ -21,7 +21,6 @@ from scipy.stats import chi2
 
 from litgpt.generate.base import sample_top_p
 
-from keys_values.config import Config
 from keys_values.generate.base import generate, generate_fn
 import keys_values.generate.speculative_decoding as spec
 from keys_values.generate.speculative_decoding import (
@@ -31,75 +30,14 @@ from keys_values.generate.speculative_decoding import (
     speculative_generate,
     speculative_generate_fn,
 )
+from keys_values.generate.test_utils import _gpt, _inference_model, _prompt
 from keys_values.kvcache.buffers import DefaultKVCacheBuffers
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
+from keys_values.kvcache.test_utils import product_with_devices
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 from keys_values.utils import VerbosityLevels
-
-
-def _config(vocab_size: int) -> Config:
-    return Config(
-        block_size=128,
-        vocab_size=vocab_size,
-        padded_vocab_size=vocab_size,
-        n_layer=2,
-        n_head=4,
-        n_embd=32,
-        rotary_percentage=1.0,
-    )
-
-
-def _gpt(seed: int, vocab_size: int, noise: float = 0.0) -> GPT:
-    """
-    Random model in double precision, so that greedy decisions do not depend
-    on how tokens are chunked. If `noise > 0`, parameters are perturbed,
-    which is used to create draft models agreeing partially with the target.
-
-    """
-    torch.random.manual_seed(seed)
-    gpt_model = GPT(_config(vocab_size)).to(dtype=torch.float64).eval()
-    if noise > 0:
-        gen = torch.Generator().manual_seed(seed + 9999)
-        with torch.no_grad():
-            for param in gpt_model.parameters():
-                scale = noise * param.std().clamp_min(1e-3)
-                param.add_(scale * torch.randn(param.shape, generator=gen).to(param))
-    return gpt_model
-
-
-def _inference_model(
-    gpt_model: GPT,
-    max_seq_length: int,
-    cache_name: str = "dense",
-    cache_length: Optional[int] = None,
-) -> LongContextInferenceModel:
-    gpt_model.max_seq_length = max_seq_length
-    if cache_name == "dense":
-        gpt_model.set_kv_caches(batch_size=1, dtype=torch.float64)
-    else:
-        gpt_model.assign_kv_caches(
-            KVCacheFactory.create(
-                gpt_model=gpt_model,
-                name=cache_name,
-                max_batch_size=1,
-                cache_length=max_seq_length if cache_length is None else cache_length,
-                dtype=torch.float64,
-                cache_kwargs=(
-                    dict(init_grace_tokens=2)
-                    if cache_name.startswith("lastrec")
-                    else None
-                ),
-            )
-        )
-    return LongContextInferenceModel(
-        gpt_model=gpt_model,
-        head_model=None,
-        chunk_size=4,
-        verbose=VerbosityLevels.NONE,
-    )
-
 
 # Draft models: identical weights, partially agreeing, unrelated
 DRAFT_KINDS = {
@@ -109,17 +47,10 @@ DRAFT_KINDS = {
     "unrelated": dict(seed=2, noise=0.0),
 }
 
-
 # Greedy decoding with plain generation, for all LitGPT versions. Up to LitGPT
 # 0.5.12, `sample` with `temperature=0` and `top_p > 0` does not pick the most
 # probable token, but samples from `softmax(logits)`, see `is_greedy`.
 GREEDY_REFERENCE = dict(temperature=1.0, top_k=1)
-
-
-def _prompt(seed: int, length: int, vocab_size: int) -> torch.Tensor:
-    return torch.randint(
-        0, vocab_size, (length,), generator=torch.Generator().manual_seed(seed)
-    )
 
 
 @pytest.mark.parametrize(
@@ -263,18 +194,22 @@ def test_accept_or_reject_greedy():
 
 
 @pytest.mark.parametrize(
-    "cache_name, draft_kind, speculative_k, sample_kwargs",
-    [
-        (cache_name, draft_kind, speculative_k, sample_kwargs)
-        for cache_name, draft_kind, speculative_k, sample_kwargs in itertools.product(
-            ["dense", "lastrec-default"],
-            list(DRAFT_KINDS.keys()),
-            [1, 4],
-            [dict(temperature=0.0), dict(temperature=1.0, top_k=1)],
-        )
-    ],
+    *product_with_devices(
+        [
+            (cache_name, draft_kind, speculative_k, sample_kwargs)
+            for cache_name, draft_kind, speculative_k, sample_kwargs in itertools.product(
+                ["dense-default", "lastrec-default"],
+                list(DRAFT_KINDS.keys()),
+                [1, 4],
+                [dict(temperature=0.0), dict(temperature=1.0, top_k=1)],
+            )
+        ],
+        "cache_name, draft_kind, speculative_k, sample_kwargs",
+    )
 )
-def test_greedy_matches_generate(cache_name, draft_kind, speculative_k, sample_kwargs):
+def test_greedy_matches_generate(
+    device, cache_name, draft_kind, speculative_k, sample_kwargs
+):
     """
     Greedy speculative decoding must produce the greedy output of the target
     model, whatever the draft model. For `lastrec`, the cache is large enough
@@ -283,9 +218,11 @@ def test_greedy_matches_generate(cache_name, draft_kind, speculative_k, sample_k
     """
     vocab_size, prompt_len, max_returned_tokens = 32, 6, 32
     for prompt_seed in range(2):
-        prompt = _prompt(100 + prompt_seed, prompt_len, vocab_size)
+        prompt = _prompt(100 + prompt_seed, prompt_len, vocab_size, device=device)
         expected = generate(
-            _inference_model(_gpt(1, vocab_size), max_returned_tokens),
+            _inference_model(
+                _gpt(1, vocab_size, device=device), max_returned_tokens, device=device
+            ),
             prompt,
             max_returned_tokens,
             **GREEDY_REFERENCE,
@@ -293,7 +230,10 @@ def test_greedy_matches_generate(cache_name, draft_kind, speculative_k, sample_k
         stats = SpeculativeDecodingStats()
         output = speculative_generate(
             target_model=_inference_model(
-                _gpt(1, vocab_size), max_returned_tokens, cache_name
+                _gpt(1, vocab_size, device=device),
+                max_returned_tokens,
+                cache_name,
+                device=device,
             ),
             draft_model=_inference_model(
                 _gpt(vocab_size=vocab_size, **DRAFT_KINDS[draft_kind]),
@@ -370,7 +310,8 @@ def _exact_joint_distribution(
     """
     vocab_size = gpt_model.config.padded_vocab_size
     continuations = torch.tensor(
-        list(itertools.product(range(vocab_size), repeat=num_new))
+        list(itertools.product(range(vocab_size), repeat=num_new)),
+        device=prompt.device,
     )
     inputs = torch.cat(
         [prompt.unsqueeze(0).expand(continuations.shape[0], -1), continuations],
@@ -387,13 +328,15 @@ def _exact_joint_distribution(
 
 
 @pytest.mark.parametrize(
-    "cache_name, sample_kwargs, draft_noise",
-    [
-        ("dense", dict(temperature=0.7, top_k=2, top_p=0.95), 1.5),
-        ("lastrec-default", dict(temperature=1.2), 0.5),
-    ],
+    *product_with_devices(
+        [
+            ("dense-default", dict(temperature=0.7, top_k=2, top_p=0.95), 1.5),
+            ("lastrec-default", dict(temperature=1.2), 0.5),
+        ],
+        "cache_name, sample_kwargs, draft_noise",
+    )
 )
-def test_sampling_is_lossless(cache_name, sample_kwargs, draft_noise):
+def test_sampling_is_lossless(device, cache_name, sample_kwargs, draft_noise):
     """
     End-to-end Monte Carlo test: The joint distribution of the first four
     generated tokens must be the one of the target model. With
@@ -403,14 +346,18 @@ def test_sampling_is_lossless(cache_name, sample_kwargs, draft_noise):
 
     """
     vocab_size, num_new, num_samples = 3, 4, 1500
-    prompt = _prompt(7, 5, vocab_size)
+    prompt = _prompt(7, 5, vocab_size, device=device)
     max_returned_tokens = prompt.numel() + num_new
-    target_gpt = _gpt(1, vocab_size)
-    draft_gpt = _gpt(1, vocab_size, noise=draft_noise)
+    target_gpt = _gpt(1, vocab_size, device=device)
+    draft_gpt = _gpt(1, vocab_size, noise=draft_noise, device=device)
     exact = _exact_joint_distribution(target_gpt, prompt, num_new, sample_kwargs)
     exact_draft = _exact_joint_distribution(draft_gpt, prompt, num_new, sample_kwargs)
-    target_model = _inference_model(target_gpt, max_returned_tokens, cache_name)
-    draft_model = _inference_model(draft_gpt, max_returned_tokens, cache_name)
+    target_model = _inference_model(
+        target_gpt, max_returned_tokens, cache_name, device=device
+    )
+    draft_model = _inference_model(
+        draft_gpt, max_returned_tokens, cache_name, device=device
+    )
     torch.random.manual_seed(12345)
     counts = torch.zeros_like(exact)
     stats = SpeculativeDecodingStats()
@@ -467,7 +414,7 @@ def test_lastrec_with_eviction(draft_kind, sample_kwargs):
         _gpt(vocab_size=vocab_size, **DRAFT_KINDS[draft_kind]),
         max_returned_tokens,
         "lastrec-default",
-        cache_length,
+        cache_length=cache_length,
     )
     stats = SpeculativeDecodingStats()
     output = speculative_generate(
@@ -709,7 +656,11 @@ def test_errors():
     vocab_size, max_returned_tokens = 32, 20
     prompt = _prompt(5, 5, vocab_size)
 
-    def models(target_cache="dense", draft_cache="dense", draft_vocab=vocab_size):
+    def models(
+        target_cache="dense-default",
+        draft_cache="dense-default",
+        draft_vocab=vocab_size,
+    ):
         return (
             _inference_model(_gpt(1, vocab_size), max_returned_tokens, target_cache),
             _inference_model(_gpt(2, draft_vocab), max_returned_tokens, draft_cache),
@@ -754,7 +705,7 @@ def _num_cuda_devices() -> int:
 
 
 @pytest.mark.skipif(_num_cuda_devices() < 1, reason="Needs a CUDA device")
-@pytest.mark.parametrize("cache_name", ["dense", "lastrec-default"])
+@pytest.mark.parametrize("cache_name", ["dense-default", "lastrec-default"])
 def test_prompt_on_cpu_models_on_cuda(cache_name):
     vocab_size, prompt_len, max_returned_tokens = 32, 6, 32
     device = torch.device("cuda:0")
@@ -772,15 +723,19 @@ def test_prompt_on_cpu_models_on_cuda(cache_name):
             ),
         )
 
+    # Important to use `**GREEDY_REFERENCE` instead of `temperature=0`. This is
+    # because up to LitGPT 0.5.12, `sample` with `temperature=0, top_p > 0` does
+    # not pick the most probably token, but samples from `softmax(logits)`. This
+    # leads to the test failing on GPU.
     expected = generate(
         _inference_model(_gpt(1, vocab_size).to(device), max_returned_tokens),
         prompt.to(device),
         max_returned_tokens,
-        temperature=0.0,
+        **GREEDY_REFERENCE,
     )
     target, draft = models()
     output = speculative_generate(
-        target, draft, prompt, max_returned_tokens, speculative_k=4, temperature=0.0
+        target, draft, prompt, max_returned_tokens, speculative_k=4, **GREEDY_REFERENCE
     )
     assert output.device == prompt.device
     assert output.tolist() == expected.tolist()
@@ -791,11 +746,15 @@ def test_draft_on_other_cuda_device():
     vocab_size, prompt_len, max_returned_tokens = 32, 6, 32
     prompt = _prompt(12, prompt_len, vocab_size)
     target_device, draft_device = torch.device("cuda:0"), torch.device("cuda:1")
+    # Important to use `**GREEDY_REFERENCE` instead of `temperature=0`. This is
+    # because up to LitGPT 0.5.12, `sample` with `temperature=0, top_p > 0` does
+    # not pick the most probably token, but samples from `softmax(logits)`. This
+    # leads to the test failing on GPU.
     expected = generate(
         _inference_model(_gpt(1, vocab_size).to(target_device), max_returned_tokens),
         prompt.to(target_device),
         max_returned_tokens,
-        temperature=0.0,
+        **GREEDY_REFERENCE,
     )
     output = speculative_generate(
         _inference_model(_gpt(1, vocab_size).to(target_device), max_returned_tokens),
@@ -806,6 +765,6 @@ def test_draft_on_other_cuda_device():
         prompt,
         max_returned_tokens,
         speculative_k=4,
-        temperature=0.0,
+        **GREEDY_REFERENCE,
     )
     assert output.tolist() == expected.tolist()

@@ -22,17 +22,32 @@ import torch._inductor.config
 from litgpt.generate.base import sample
 
 from keys_values.constants import DEFAULT_IGNORE_INDEX
-from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
+from keys_values.generate.single_token import (
+    SingleTokenLongContextInference,
+    DefaultSingleTokenInference,
+)
 from keys_values.long_context import LongContextInferenceModel
+from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.model import GPT
+from keys_values.tools.simple_timer import SimpleTimer
+
+
+def _single_token_logits(
+    model_or_inference: Union[GPT, SingleTokenLongContextInference],
+    x: torch.Tensor,
+) -> torch.Tensor:
+    if isinstance(model_or_inference, GPT):
+        return model_or_inference.model(x)
+    else:
+        return model_or_inference.inference_for_token(x)
 
 
 def next_token(
-    gpt_model: GPT,
+    model_or_inference: Union[GPT, SingleTokenLongContextInference],
     x: torch.Tensor,
     **sample_kwargs: Dict[str, Any],
 ) -> torch.Tensor:
-    logits = gpt_model(x)
+    logits = _single_token_logits(model_or_inference, x)
     _next = sample(logits, **sample_kwargs).to(dtype=torch.int64)
     return _next
 
@@ -56,7 +71,7 @@ def batched_sample(
 
 
 def batched_next_token(
-    gpt_model: GPT,
+    model_or_inference: Union[GPT, SingleTokenLongContextInference],
     x: torch.Tensor,
     kwargs: Union[dict, list[dict]],
 ) -> torch.Tensor:
@@ -73,15 +88,29 @@ def batched_next_token(
 
     """
     # Run the model on the batch.
-    logits_stack = gpt_model(x)
+    logits_stack = _single_token_logits(model_or_inference, x)
 
     # Return the next token for each sample in the batch.
     return batched_sample(logits_stack, kwargs=kwargs)
 
 
+ModelOrSingleTokenInference = Union[
+    LongContextInferenceModel, SingleTokenLongContextInference
+]
+
+
+def _get_inference(
+    inference_or_model: ModelOrSingleTokenInference,
+) -> SingleTokenLongContextInference:
+    if isinstance(inference_or_model, LongContextInferenceModel):
+        return DefaultSingleTokenInference(inference_or_model)
+    else:
+        return inference_or_model
+
+
 @torch.inference_mode()
 def generate_fn(
-    model: LongContextInferenceModel,
+    inference_or_model: ModelOrSingleTokenInference,
     prompt: torch.Tensor,
     max_returned_tokens: int,
     *,
@@ -97,8 +126,9 @@ def generate_fn(
     Generates tokens for a single prompt.
 
     Args:
-        model: The model to use. Must be :class:`LongContextInferenceModel`,
-            defining the chunking to be used.
+        inference_or_model: Driver for prompt processing and single token
+            inference. Wraps model as `inference.model`. If a model is passed,
+            it is wrapped with `DefaultSingleTokenInference`.
         prompt: The tokenized prompt to generate from.
         max_returned_tokens: The maximum number of new tokens to return. Does not include the prompt tokens.
         temperature: The temp to pass to sample().
@@ -120,11 +150,13 @@ def generate_fn(
         top_k=top_k,
         top_p=top_p,
     )
+    inference = _get_inference(inference_or_model)
 
     assert (
         max_returned_tokens > prompt_size
     ), f"Not enough space for {prompt_size} prompt tokens in a context length of {max_returned_tokens}."
-    model.gpt_model.max_seq_length = max_returned_tokens
+    gpt_model = inference.model.gpt_model
+    gpt_model.max_seq_length = max_returned_tokens
 
     # Yield the prompt if include_prompt is True
     if include_prompt:
@@ -135,8 +167,7 @@ def generate_fn(
     # KV caches permit, subsequent ones (if any) chosen by the model.
     # We need the logits for the final position in order to generate the
     # first token below.
-    gpt_model = model.gpt_model
-    logits_final_position = model(prompt.unsqueeze(0), targets=None)
+    logits_final_position = inference.process_prompt(prompt.unsqueeze(0))
     assert logits_final_position.ndim == 3 and logits_final_position.shape[1] == 1, (
         logits_final_position.shape,
     )
@@ -155,7 +186,7 @@ def generate_fn(
             logits_final_position = None
         else:
             token = next_token(
-                gpt_model=gpt_model,
+                model_or_inference=inference,
                 x=token.view(1, -1),
                 **sample_kwargs,
             )
@@ -193,11 +224,11 @@ def generate_fn(
         yield from tokens[yielded_idx:]
 
     if deallocate_cache_buffers:
-        deallocate_kv_cache_buffers_of_model(model.gpt_model)
+        deallocate_kv_cache_buffers_of_model(gpt_model)
 
 
 def batched_generate_fn(
-    model: LongContextInferenceModel,
+    inference_or_model: ModelOrSingleTokenInference,
     prompts: torch.Tensor,
     max_returned_tokens: int,
     *,
@@ -208,6 +239,7 @@ def batched_generate_fn(
     return_logprobs: bool = False,
     no_inference_mode: bool = False,
     input_pos: Optional[int] = None,
+    generate_timer: Optional[SimpleTimer] = None,
 ) -> Iterator[torch.Tensor]:
     """Generate tokens for a batch of prompts. The prompts are given as token
     IDs, or, if they have been processed already, as the logits for their final
@@ -223,10 +255,11 @@ def batched_generate_fn(
     forward/backward. Eval and generation-only callers keep the default (faster)
     inference mode.
     """
+    inference = _get_inference(inference_or_model)
     ctx = torch.no_grad() if no_inference_mode else torch.inference_mode()
     with ctx:
         yield from _batched_generate_impl(
-            model,
+            inference,
             prompts,
             max_returned_tokens,
             ignore_index=ignore_index,
@@ -235,11 +268,12 @@ def batched_generate_fn(
             deallocate_cache_buffers=deallocate_cache_buffers,
             return_logprobs=return_logprobs,
             input_pos=input_pos,
+            generate_timer=generate_timer,
         )
 
 
 def _batched_generate_impl(
-    model: LongContextInferenceModel,
+    inference: SingleTokenLongContextInference,
     prompts: torch.Tensor,
     max_returned_tokens: int,
     *,
@@ -249,6 +283,7 @@ def _batched_generate_impl(
     deallocate_cache_buffers: bool = True,
     return_logprobs: bool = False,
     input_pos: Optional[int] = None,
+    generate_timer: Optional[SimpleTimer] = None,
 ) -> Iterator[torch.Tensor]:
     """
     Generates tokens for a batch of prompts. The prompts are given in one of
@@ -268,8 +303,8 @@ def _batched_generate_impl(
     Note: Semantics have changed from `LitGPT` code!
 
     Args:
-        model: The model to use. Must be :class:`LongContextInferenceModel`,
-            defining the chunking to be used.
+        inference: The single token inference driver to be used. Wraps
+            class:`LongContextInferenceModel` as `inference.model`.
         prompts: Token IDs or logits for the final prompt position, see above
         max_returned_tokens: The maximum number of tokens returned
         ignore_index: Token index returned for batch dimensions where generation
@@ -344,13 +379,13 @@ def _batched_generate_impl(
     # KV caches permit, subsequent ones (if any) chosen by the model.
     # We need the logits for the final chunk in order to generate the
     # first token below. Chunk size does not matter, just must be nonzero.
-    gpt_model = model.gpt_model
+    gpt_model = inference.model.gpt_model
     if is_logits:
         gpt_model.max_seq_length = input_pos + max_returned_tokens
         logits_final_position = prompts
     else:
         gpt_model.max_seq_length = prompt_len + max_returned_tokens
-        logits_final_position = model(prompts, targets=None)
+        logits_final_position = inference.process_prompt(prompts)
     assert logits_final_position.ndim == 3 and logits_final_position.shape[1] == 1, (
         logits_final_position.shape,
     )
@@ -372,13 +407,15 @@ def _batched_generate_impl(
     )
 
     # Generation loop: One token per iteration
+    if generate_timer is not None:
+        generate_timer.start()
     tokens = None
     for current_idx in range(max_returned_tokens):
         if current_idx == 0:
             logits_stack = logits_final_position
             logits_final_position = None
         else:
-            logits_stack = gpt_model(tokens)
+            logits_stack = inference.inference_for_token(tokens)
         tokens = batched_sample(logits_stack, kwargs=sample_args)
         int_tokens = [token.item() for token in tokens]
 
@@ -420,22 +457,30 @@ def _batched_generate_impl(
             logp_out = torch.where(
                 stopped_mask, torch.zeros_like(step_logps), step_logps
             ).view(-1, 1)
+            if generate_timer is not None:
+                generate_timer.stop()
             yield token_out, logp_out, active.view(-1, 1)
         else:
+            if generate_timer is not None:
+                generate_timer.stop()
             yield token_out
         for batch_idx in stop_dims:
             has_stopped[batch_idx] = True
             stopped_mask[batch_idx] = True
         if all(has_stopped):
             break
+        if generate_timer is not None:
+            generate_timer.start()
 
+    if generate_timer is not None and generate_timer.is_running():
+        generate_timer.stop()
     if deallocate_cache_buffers:
-        deallocate_kv_cache_buffers_of_model(model.gpt_model)
+        deallocate_kv_cache_buffers_of_model(gpt_model)
 
 
 @torch.inference_mode()
 def generate(
-    model: LongContextInferenceModel,
+    inference_or_model: ModelOrSingleTokenInference,
     prompt: torch.Tensor,
     max_returned_tokens: int,
     *,
@@ -451,25 +496,15 @@ def generate(
     as many tokens as requested. The implementation of this function is
     modified from A. Karpathy's nanoGPT.
 
-    `model` must be of type :class:`LongContextInferenceModel`, which
-    deals with chunking `prompt` into parts if it is too long. For example:
-
-    ```python
-    model = LongContextInferenceModel(
-        gpt_model=gpt_model,
-        head_model=None,
-        chunk_size=chunk_size,
-    )
-    ```
-
-    creates the `model` argument from a :class:`GPT` `gpt_model` and
-    chunk size `chunk_size`. The first chunk will be as long as KV
-    caches support, subsequent chunks will be of length `chunk_size`.
-    Here, `gpt_model` must have KV caches assigned.
+    `inference_or_model` must be of type :class:`SingleTokenLongContextInference`,
+    which deals with chunking `prompt` into parts if it is too long. If a
+    `LongContextInferenceModel` object is passed, it is wrapped into
+    `DefaultSingleTokenInference`.
 
     Args:
-        model: The model to use. Must be :class:`LongContextInferenceModel`,
-            defining the chunking to be used.
+        inference_or_model: Driver for prompt processing and single token
+            inference. Wraps model as `inference.model`. If a model is passed,
+            it is wrapped with `DefaultSingleTokenInference`.
         prompt: Tensor of shape (T) with indices of the prompt sequence.
         max_returned_tokens: The maximum number of tokens to return (given plus generated).
         temperature: Scales the predicted logits by 1 / temperature.
@@ -498,7 +533,7 @@ def generate(
         generate_fn(
             include_prompt=include_prompt,
             include_eos=True,
-            model=model,
+            inference_or_model=inference_or_model,
             prompt=prompt,
             max_returned_tokens=max_returned_tokens,
             temperature=temperature,

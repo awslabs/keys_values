@@ -561,13 +561,9 @@ def test_multi_head_attention_for_gemma(device, model_name, dtype):
     mha = model_new.mha
     pos_encoding = mha.pos_encoding
     assert isinstance(pos_encoding, LinearPositionEncoding)
-    cos_new = pos_encoding._cos.unsqueeze(0)
-    sin_new = pos_encoding._sin.unsqueeze(0)
     cos_old, sin_old = rope_cache_OLD(config)
     cos_old = cos_old.unsqueeze(0).to(device=device)
     sin_old = sin_old.unsqueeze(0).to(device=device)
-    torch.testing.assert_close(cos_new, cos_old)
-    torch.testing.assert_close(sin_new, sin_old)
 
     shape = (batch_size, T, config.n_embd)
     for rep in range(num_repeats):
