@@ -28,9 +28,8 @@ from keys_values.attention.base import (
     SDPA_IMPL_EAGER_BLOCKS,
     SDPA_IMPL_FLEXATTENTION,
 )
-from keys_values.attention.sdpa_op import scatter_on_buffers
+from keys_values.attention.sdpa_op import scatter_on_buffers, cat_on_buffers
 from keys_values.generate.single_token import SingleTokenLongContextInference
-from keys_values.kvcache.attn_weights import AttnWeightsKVCache
 from keys_values.kvcache.base import DefaultKVCache
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.long_context import LongContextInferenceModel
@@ -44,7 +43,8 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
     token inference graph in :class:`SingleTokenFastInferenceDriver`. What is
     special here:
 
-    - `input_pos >= cache_length`, KV buffers must be full
+    - `input_pos > 0`: Some prompt must have been processed. However, the cache
+      must not be full (we support both scatter and cat updates)
     - :meth:`forward` can be called once only, with the chunk size given by
       `next_positions` (for single token inference, this is 1)
     - KV buffers represented by specific tensors: `_orig_keys`, `_orig_values`
@@ -60,6 +60,7 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         token_positions: torch.Tensor,
         next_positions: torch.Tensor,
         input_pos: torch.Tensor,
+        cache_length: int,
         layer_idx: int,
         mha: MultiHeadSelfAttention,
     ):
@@ -67,12 +68,14 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         assert keys.shape == values.shape
         assert token_positions.shape == keys.shape[:-1]
         assert next_positions.shape[:-1] == token_positions.shape[:-1]
-        batch_size, n_query_groups, cache_length, head_size = keys.shape
+        batch_size, n_query_groups, current_length, head_size = keys.shape
         assert n_query_groups == config.n_query_groups
         assert head_size == config.head_size
-        if not torch.compiler.is_compiling() and input_pos.item() < cache_length:
+        if not (0 < current_length <= cache_length):
+            raise ValueError(f"current_length {current_length}, must be in (0, {cache_length}]")
+        if not torch.compiler.is_compiling() and input_pos.item() < current_length:
             raise ValueError(
-                f"input_pos = {input_pos.item()}, must be >= cache_length = {cache_length}"
+                f"input_pos = {input_pos.item()}, must be >= current_length = {current_length}"
             )
         assert input_pos.ndim == 1 and input_pos.numel() == 1
         super().__init__(
@@ -88,6 +91,7 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         self._next_positions = next_positions
         self._orig_token_positions = token_positions
         self._input_pos = input_pos
+        self._do_scatter = current_length == cache_length
         self._new_keys = None
         self._new_values = None
         self._new_token_positions = None
@@ -149,26 +153,38 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
             raise IndexError("'forward' can be called only once")
         self._forward_check_args(query, key, value, token_idx)
         num = token_idx.shape[-1]
-        # "scatter" update of KV cache buffers
         index = self._next_positions
-        if index.shape[-1] > num:
-            assert index.shape[-1] == num + 1, (index.shape, num)
-            positions = index[..., num:]
-            index = index[..., :num]
+        if self._do_scatter:
+            # "scatter" update of KV cache buffers
+            if index.shape[-1] > num:
+                assert index.shape[-1] == num + 1, (index.shape, num)
+                positions = index[..., num:]
+                index = index[..., :num]
+            else:
+                if index.shape[-1] < num:
+                    raise ValueError(
+                        f"Number of tokens {num} != {index.shape[-1]} = next_positions.shape[-1]"
+                    )
+                positions = None
+            self._new_keys, self._new_values = scatter_on_buffers(
+                key,
+                value,
+                self._orig_keys,
+                self._orig_values,
+                index,
+                positions=positions,
+            )
         else:
-            if index.shape[-1] < num:
-                raise ValueError(
-                    f"Number of tokens {num} != {index.shape[-1]} = next_positions.shape[-1]"
-                )
+            # "cat" update of KV cache buffers
+            assert index.shape[-1] == num, (index.shape, num)
+            self._new_keys, self._new_values, _, _ = cat_on_buffers(
+                key,
+                value,
+                self._orig_keys,
+                self._orig_values,
+            )
             positions = None
-        self._new_keys, self._new_values = scatter_on_buffers(
-            key,
-            value,
-            self._orig_keys,
-            self._orig_values,
-            index,
-            positions=positions,
-        )
+
         # Update `token_positions`
         new_tps = index_to_3d(
             range_from_input_pos(
@@ -180,20 +196,30 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
             ),
             *self._orig_token_positions.shape[:2],
         )
-        if positions is not None:
-            new_tps = torch.cat(
+        if self._do_scatter:
+            if positions is not None:
+                new_tps = torch.cat(
+                    (
+                        self._orig_token_positions.gather(-1, positions),
+                        new_tps,
+                    ),
+                    dim=-1,
+                )
+                index = self._next_positions
+            self._new_token_positions = self._orig_token_positions.scatter(
+                -1,
+                index,
+                new_tps,
+            )
+        else:
+            self._new_token_positions = torch.cat(
                 (
-                    self._orig_token_positions.gather(-1, positions),
+                    self._orig_token_positions,
                     new_tps,
                 ),
                 dim=-1,
             )
-            index = self._next_positions
-        self._new_token_positions = self._orig_token_positions.scatter(
-            -1,
-            index,
-            new_tps,
-        )
+
         attn_outputs, _ = self.mha.scaled_dot_product_attention(
             query=query,
             k_and_v=DefaultKeysAndValues(self._new_keys, self._new_values),
@@ -220,11 +246,11 @@ def single_token_forward(
     Args:
         token_idx: New input tokens, `(batch_size, num)`
         keys: Keys buffers for all layers,
-            `(n_layer, batch_size, n_query_groups, cache_length, head_size)`
+            `(n_layer, batch_size, n_query_groups, current_length, head_size)`
         values: Values buffers for all layers,
-            `(n_layer, batch_size, n_query_groups, cache_length, head_size)`
+            `(n_layer, batch_size, n_query_groups, current_length, head_size)`
         token_positions: Indexes for all layers,
-            `(n_layer, batch_size, n_query_groups, cache_length)`
+            `(n_layer, batch_size, n_query_groups, current_length)`
         next_positions: Indexes for all layers,
             `(n_layer, batch_size, n_query_groups, num)`
         input_pos: Current input position as tensor, `(1,)`
@@ -246,6 +272,7 @@ def single_token_forward(
     assert config.n_layer == n_layer
     # Create replacement KV caches
     orig_kv_caches = model.get_kv_caches()
+    cache_length = orig_kv_caches[0].cache_length
     kv_caches = [
         SingleTokenInferenceKVCache(
             config=config,
@@ -254,6 +281,7 @@ def single_token_forward(
             token_positions=token_positions[layer_idx],
             next_positions=next_positions[layer_idx],
             input_pos=input_pos,
+            cache_length=cache_length,
             layer_idx=layer_idx,
             mha=cache.mha,
         )
@@ -332,6 +360,7 @@ class SingleTokenFastInferenceDriver:
     ):
         self.model = model
         self.chunk_size = chunk_size
+        self.cache_length = None
         self._check_init_args()
         self.batch_size = None
         self._next_positions = None
@@ -345,10 +374,10 @@ class SingleTokenFastInferenceDriver:
             # If KV caches are already initialized and allocated, we can compile
             # the graph here. Otherwise, it is compiled with the first call of
             # :meth:`initialize`
-            self._init_buffers_and_compile_graph()
+            self._compile_graph()
 
     def _check_init_args(self):
-        cache_length = None
+        self.cache_length = None
         for block_idx, cache in enumerate(self.model.get_kv_caches()):
             if not isinstance(cache, NextPositionsMixin):
                 raise TypeError(
@@ -358,17 +387,16 @@ class SingleTokenFastInferenceDriver:
                 raise TypeError(
                     f"Block {block_idx}: type(cache) = {type(cache)}, must inherit from DefaultKVCache"
                 )
-            if cache_length is None:
-                cache_length = cache.cache_length
-            elif cache.cache_length != cache_length:
+            if self.cache_length is None:
+                self.cache_length = cache.cache_length
+            elif cache.cache_length != self.cache_length:
                 raise ValueError(
-                    f"Block {block_idx}: cache_length = {cache.cache_length}, must all be the same (but also {cache_length})"
+                    f"Block {block_idx}: cache_length = {cache.cache_length}, must all be the same (but also {self.cache_length})"
                 )
 
-    def _init_buffers_and_compile_graph(self, recreate_graph: bool = True):
+    def _compile_graph(self, recreate_graph: bool = True):
         fst_cache = self.model.get_kv_caches()[0]
         batch_size = fst_cache.batch_size
-        cache_length = fst_cache.cache_length
         device = fst_cache.device
         dtype = fst_cache.dtype
         tp_dtype = fst_cache.token_positions().dtype
@@ -381,23 +409,11 @@ class SingleTokenFastInferenceDriver:
                 or self.batch_size != batch_size
             )
         ):
-            # Create buffers
-            self.batch_size = batch_size
-            config = self.model.config
-            shape = (
-                config.n_layer,
-                batch_size,
-                config.n_query_groups,
-                cache_length,
-                config.head_size,
-            )
-            kwargs = dict(device=device, dtype=dtype)
-            self._keys_buffers = torch.zeros(shape, **kwargs)
-            self._values_buffers = torch.zeros(shape, **kwargs)
-            kwargs["dtype"] = tp_dtype
-            self._token_positions = torch.zeros(shape[:-1], **kwargs)
-            self._input_pos = torch.zeros((1,), **kwargs)
             # Compile the graph
+            # Note: The real compilation takes place when the graph is used for
+            # the first time, since only then the shapes of input arguments are
+            # determined. This is why we don't have to create buffers here.
+            self.batch_size = batch_size
             torch._dynamo.reset()
             torch.compiler.reset()
             self._inference_graph = torch.compile(
@@ -412,11 +428,21 @@ class SingleTokenFastInferenceDriver:
 
     def _copy_from_caches(self):
         kv_caches = self.model.get_kv_caches()
-        for block_idx, cache in enumerate(kv_caches):
-            self._token_positions[block_idx] = cache.token_positions()
+        tp_parts = []
+        k_parts = []
+        v_parts = []
+        for cache in kv_caches:
+            tp_parts.append(cache.token_positions().unsqueeze(0))
             k_and_v = cache.get_keys_values()
-            self._keys_buffers[block_idx] = k_and_v.keys()
-            self._values_buffers[block_idx] = k_and_v.values()
+            k_parts.append(k_and_v.keys().unsqueeze(0))
+            v_parts.append(k_and_v.values().unsqueeze(0))
+        self._token_positions = torch.cat(tp_parts, dim=0)
+        self._keys_buffers = torch.cat(k_parts, dim=0)
+        self._values_buffers = torch.cat(v_parts, dim=0)
+        if self._input_pos is None:
+            tp1 = tp_parts[0]
+            self._input_pos = torch.zeros((1,), dtype=tp1.dtype, device=tp1.device)
+        self._input_pos[0] = kv_caches[0].input_pos
 
     def _set_next_positions(self):
         """
@@ -433,7 +459,6 @@ class SingleTokenFastInferenceDriver:
                 f"next_positions: Shapes must be the same for all layers, but: {shapes}"
             )
         self._next_positions = torch.cat(parts, dim=0)
-        self._input_pos[0] = self.model.get_kv_caches()[0].input_pos
 
     def initialize(self, recreate_graph: bool = True):
         """
@@ -457,8 +482,8 @@ class SingleTokenFastInferenceDriver:
         fst_cache = self.model.get_kv_caches()[0]
         self.batch_size = fst_cache.batch_size
         input_pos = fst_cache.input_pos
-        if input_pos < fst_cache.cache_length:
-            raise IndexError("Can only initialize when all caches are full")
+        if input_pos <= 0:
+            raise IndexError("Must have input_pos > 0")
         for cache in self.model.get_kv_caches():
             assert cache.input_pos == input_pos, (
                 cache.input_pos,
@@ -470,9 +495,8 @@ class SingleTokenFastInferenceDriver:
             )
             assert cache.device is not None
             assert cache.dtype is not None
-        # Allocate buffers and compile graph if not yet done before, or if
-        # batch size has changed
-        self._init_buffers_and_compile_graph(recreate_graph)
+        # Compile graph if not yet done before, or if batch size has changed
+        self._compile_graph(recreate_graph)
         # Copy buffers/indexes from current caches and set `next_positions`
         self._copy_from_caches()
         self._set_next_positions()
@@ -516,7 +540,12 @@ class SingleTokenFastInferenceDriver:
 
     @property
     def num_tokens_left_in_chunk(self) -> int:
-        return self.chunk_size - self._pos_in_chunk
+        assert self._token_positions is not None
+        current_length = self._token_positions.shape[-1]
+        result = self.chunk_size - self._pos_in_chunk
+        if current_length < self.cache_length:
+            result = min(result, self.cache_length - current_length)
+        return result
 
     def update(self, token_idx: torch.Tensor):
         """

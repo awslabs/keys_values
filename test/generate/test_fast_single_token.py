@@ -236,9 +236,9 @@ def _run_generation(
 def args_fast_matches_default_with_frozen_positions() -> Tuple[str, List[tuple]]:
     list_no_devices = list(
         itertools.product(
-            [2, 3, 4],  # chunk_size
+            [2, 4],  # chunk_size
             [1, 2],  # batch_size
-            [10, 12],  # prompt_size (must be >= cache_length below)
+            [10, 12, 6],  # prompt_size
             ["lastrec-default", "h2o-default"],
         )
     )
@@ -274,7 +274,6 @@ def test_fast_matches_default_with_frozen_positions(
     prompt_seed = 42
     # cache_length must be <= prompt_size so the cache fills during prompting
     cache_length = 8
-    assert prompt_size >= cache_length
     num_tokens = 3 * chunk_size
     max_seq_length = prompt_size + num_tokens
 

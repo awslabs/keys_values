@@ -49,7 +49,7 @@ def _gpt(
     torch.random.manual_seed(seed)
     gpt_model = GPT(_config(vocab_size)).to(dtype=torch.float64, device=device).eval()
     if noise > 0:
-        gen = torch.Generator().manual_seed(seed + 9999)
+        gen = torch.Generator(device=device).manual_seed(seed + 9999)
         with torch.no_grad():
             for param in gpt_model.parameters():
                 scale = noise * param.std().clamp_min(1e-3)
@@ -100,6 +100,6 @@ def _prompt(
         0,
         vocab_size,
         (length,),
-        generator=torch.Generator().manual_seed(seed),
+        generator=torch.Generator(device=device).manual_seed(seed),
         device=device,
     )

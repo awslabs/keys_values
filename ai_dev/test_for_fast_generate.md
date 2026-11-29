@@ -183,3 +183,16 @@ Here's what changed:
 - `_freeze_h2o_positions(pos_in_chunk)` pins `cache._next_positions` to the single column for the current step before each sequential call. For lastrec it's a no-op.
 
 **Why this works for `h2o-default`:** After `process_prompt()`, `_use_initial_rule` is `False` (the initial-rule eviction was already consumed on the first post-prefill prompt token), so the frozen `_next_positions` from after prompt processing are the same values the driver's compiled graph uses. At each chunk boundary the reference runs the same real-model joint pass as `update()`, producing identical KV state and updated `_next_positions` for the next chunk.
+
+
+## Follow-up
+
+I extended the code so that in `SingleTokenFastInferenceDriver`, the length of
+buffers when calling `initialize` (called `current_length` there) can be
+`< cache_length` as well. In this case, new KV information is simply appended
+to the buffers (called "cat" instead of "scatter" mode). One restriction is that
+the effective chunk size (i.e., the number of times `forward` can be called
+before `num_tokens_left_in_chunk == 0`) is now also limited by `cache_length`.
+
+The test `test/generate/test_fast_single_token.py` does not work anymore when
+`prompt_size < cache_length`. Can you please fix the test?
