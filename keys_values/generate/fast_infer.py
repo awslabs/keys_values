@@ -29,7 +29,10 @@ from keys_values.attention.base import (
     SDPA_IMPL_FLEXATTENTION,
 )
 from keys_values.attention.sdpa_op import scatter_on_buffers, cat_on_buffers
-from keys_values.generate.single_token import SingleTokenLongContextInference
+from keys_values.generate.single_token import (
+    SingleTokenLongContextInference,
+    DefaultSingleTokenInference,
+)
 from keys_values.kvcache.base import DefaultKVCache
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.long_context import LongContextInferenceModel
@@ -642,3 +645,18 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
             )
             self._driver.update(token_idx_since_last_update)
             self._token_idx_since_last_update = []
+
+
+def create_single_token_inference(
+    model: LongContextInferenceModel,
+    chunk_size: Optional[int] = None,
+    recreate_graph: bool = True,
+) -> SingleTokenLongContextInference:
+    if chunk_size is not None and chunk_size > 0:
+        return FastSingleTokenInference(
+            model=model,
+            chunk_size=chunk_size,
+            recreate_graph=recreate_graph,
+        )
+    else:
+        return DefaultSingleTokenInference(model)

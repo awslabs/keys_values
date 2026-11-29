@@ -30,7 +30,7 @@ from typing import Optional
 import torch
 
 from keys_values.generate.base import batched_generate_fn
-from keys_values.long_context import LongContextInferenceModel
+from keys_values.generate.single_token import SingleTokenLongContextInference
 
 
 def sampled_token_logprobs(
@@ -68,7 +68,7 @@ def sampled_token_logprobs(
 
 
 def generate_completions(
-    model: LongContextInferenceModel,
+    inference: SingleTokenLongContextInference,
     prompt_ids: torch.Tensor,
     max_new_tokens: int,
     temperature: float = 1.0,
@@ -86,8 +86,8 @@ def generate_completions(
 
     Parameters
     ----------
-    model : LongContextInferenceModel
-        Model with KV caches assigned, providing chunked prefill + decoding.
+    inference : Driver for long context prompt processing and single token
+        inference. Wraps model as `inference.model`.
     prompt_ids : torch.Tensor
         Prompt token IDs, shape ``(batch_size, prompt_len)``. All prompts
         must share the same length (use left padding).
@@ -120,7 +120,7 @@ def generate_completions(
 
     chunks = []
     for token_batch in batched_generate_fn(
-        inference_or_model=model,
+        inference_or_model=inference,
         prompts=prompt_ids,
         max_returned_tokens=max_new_tokens,
         sample_args=sample_args,
@@ -142,7 +142,7 @@ def generate_completions(
 
 
 def generate_completions_with_logprobs(
-    model: LongContextInferenceModel,
+    inference: SingleTokenLongContextInference,
     prompt_ids: torch.Tensor,
     max_new_tokens: int,
     temperature: float = 1.0,
@@ -166,8 +166,8 @@ def generate_completions_with_logprobs(
 
     Parameters
     ----------
-    model : LongContextInferenceModel
-        Model with KV caches assigned.
+    inference : Driver for long context prompt processing and single token
+        inference. Wraps model as `inference.model`.
     prompt_ids : torch.Tensor
         Left-padded prompts, shape ``(batch_size, prompt_len)``.
     max_new_tokens : int
@@ -198,7 +198,7 @@ def generate_completions_with_logprobs(
     logp_chunks = []
     mask_chunks = []
     for tokens, logps, active in batched_generate_fn(
-        inference_or_model=model,
+        inference_or_model=inference,
         prompts=prompt_ids,
         max_returned_tokens=max_new_tokens,
         sample_args=sample_args,

@@ -74,6 +74,8 @@ from keys_values.fused import (
     set_fused_swiglu_enabled,
     set_fused_rmsnorm_enabled,
 )
+from keys_values.generate.fast_infer import create_single_token_inference
+from keys_values.generate.single_token import SingleTokenLongContextInference
 from keys_values.head_model_factory import HeadModelFactory
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.lora import Config as ConfigLoRA
@@ -138,6 +140,7 @@ def setup(
     num_store_generated_samples: Optional[int] = None,
     skip_eval: bool = False,
     use_old_metrics: Optional[bool] = None,
+    fast_generate_chunk_size: Optional[int] = None,
 ) -> None:
     """Evaluate a range of checkpoints for several models on a test set
 
@@ -193,6 +196,8 @@ def setup(
         use_old_metrics: If given, this overrides `data.use_old_metrics`. If
             `True` for Helmet datasets, we use the old setup with
             "sub_exact_match" for the QA datasets (deprecated).
+        fast_generate_chunk_size: Parameter for token generation. Overrides
+            what comes with the checkpoint.
 
     """
     devices = parse_devices(devices)
@@ -233,6 +238,7 @@ def setup(
         num_store_generated_samples,
         skip_eval,
         use_old_metrics,
+        fast_generate_chunk_size,
     )
 
 
@@ -252,6 +258,7 @@ def setup_internal(
     num_store_generated_samples: Optional[int],
     skip_eval: bool,
     use_old_metrics: Optional[bool],
+    fast_generate_chunk_size: Optional[int],
 ) -> None:
     if num_store_generated_samples is None and skip_eval:
         raise ValueError(
@@ -310,6 +317,7 @@ def setup_internal(
         num_store_generated_samples=num_store_generated_samples,
         skip_eval=skip_eval,
         use_old_metrics=use_old_metrics,
+        fast_generate_chunk_size=fast_generate_chunk_size,
     )
 
     if Fabric.cuda_is_available():
@@ -339,6 +347,7 @@ def main(
     num_store_generated_samples: Optional[int],
     skip_eval: bool,
     use_old_metrics: Optional[bool],
+    fast_generate_chunk_size: Optional[int]
 ) -> None:
     seed_everything(seed)
 
@@ -347,6 +356,7 @@ def main(
     data_class_path = None
     data_init_args = None
     data = None
+    _fast_generate_chunk_size = fast_generate_chunk_size
     for setup_no, _setup in enumerate(setups):
         prefix = f"Setup {setup_no}: "
         out_dir = Path(_setup["out_dir"])
@@ -459,6 +469,9 @@ def main(
                 **eval_args.sample_metric_kwargs,
                 **sample_metric_kwargs,
             }
+        fast_generate_chunk_size = _fast_generate_chunk_size
+        if fast_generate_chunk_size is None and eval_args.fast_generate_chunk_size is not None:
+            fast_generate_chunk_size = eval_args.fast_generate_chunk_size
         print(
             "Token generation parameters:\n"
             f"temperature: {sample_metric_kwargs['temperature']}\n"
@@ -604,6 +617,7 @@ def main(
             model_name,
             checkpoint_dir if eval_tasks is None else None,
             use_old_metrics,
+            fast_generate_chunk_size,
         )
 
 
@@ -626,6 +640,7 @@ def eval_for_setup(
     model_name: str,
     checkpoint_dir: Optional[Path],
     use_old_metrics: Optional[bool],
+    fast_generate_chunk_size: Optional[int],
 ) -> None:
     # Test dataloader is over cross product of test dataset batches and
     # evaluation tasks
@@ -649,8 +664,13 @@ def eval_for_setup(
             sample_kwargs=sample_metric_kwargs,
         )
         print(f"Evaluation metric: {evaluator.metrics[0]}")
+        single_token_inference = create_single_token_inference(
+            model=model,
+            chunk_size=fast_generate_chunk_size,
+        )
     else:
         evaluator = None
+        single_token_inference = None
 
     # Loop over test set batches
     eval_for_setup_internal(
@@ -658,6 +678,7 @@ def eval_for_setup(
         data,
         test_dataloader,
         evaluator,
+        single_token_inference,
         eval_dir,
         tokenizer,
         out_dir,
@@ -676,6 +697,7 @@ def eval_for_setup_internal(
     data: DataModule,
     test_dataloader: EvaluationDataLoader,
     evaluator: Optional[SampleBasedMetricsEvaluator],
+    single_token_inference: Optional[SingleTokenLongContextInference],
     eval_dir: str,
     tokenizer: Tokenizer,
     out_dir: Path,
@@ -789,7 +811,7 @@ def eval_for_setup_internal(
                 prompts = input_ids[:, :prompt_len]
                 raw_targets = batch[TARGETS_STRINGS_NAME]
                 metric_values, generated_samples = evaluator(
-                    model,
+                    single_token_inference,
                     prompts,
                     raw_targets,
                     return_samples=store_generated_batch,
