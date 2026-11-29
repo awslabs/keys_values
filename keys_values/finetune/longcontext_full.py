@@ -146,8 +146,8 @@ from keys_values.parser_config import (
 )
 from keys_values.pos_encoding import (
     position_encoding_factory,
-    set_fused_rope_enabled,
 )
+from keys_values.rope_utils import set_fused_rope_enabled
 from keys_values.tools.size_log import (
     SizeWeightsGradientsLog,
     SizeLogMapper,

@@ -43,6 +43,7 @@ from keys_values.attention.sdpa_wrapper import (
 )
 from keys_values.config import Config
 from keys_values.pos_encoding import position_encoding_factory, PositionEncoding
+from keys_values.rope_utils import ContextWidthType
 
 
 class KeysAndValues:
@@ -284,7 +285,7 @@ class MultiHeadSelfAttention:
 
     def set_seq_length(
         self,
-        value: int,
+        value: ContextWidthType,
     ) -> None:
         self.pos_encoding.set_context_width(value)
 

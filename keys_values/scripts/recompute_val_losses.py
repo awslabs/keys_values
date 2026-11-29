@@ -75,7 +75,7 @@ from keys_values.fused import (
 )
 from keys_values.head_model_factory import HeadModelFactory
 from keys_values.long_context import LongContextInferenceModel
-from keys_values.pos_encoding import set_fused_rope_enabled
+from keys_values.rope_utils import set_fused_rope_enabled
 from keys_values.utils import (
     flush_io_streams,
     VerbosityLevels,

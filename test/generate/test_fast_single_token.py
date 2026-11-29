@@ -260,7 +260,7 @@ def args_fast_matches_default_with_frozen_positions() -> Tuple[str, List[tuple]]
         itertools.product(
             [2, 4],  # chunk_size
             [1, 2],  # batch_size
-            [10, 12, 6],  # prompt_size
+            [10, 12, 8],  # prompt_size
             ["lastrec-default", "h2o-default"],
         )
     )

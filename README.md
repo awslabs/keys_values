@@ -37,6 +37,8 @@ of a production system will require substantial extra efforts.
 * [Getting Started](#getting-started)
 * [Example: Long Context Fine-tuning on Helmet](#example-long-context-fine-tuning-on-helmet)
 * [Long Context Inference](#long-context-inference)
+  - [Speculative Decoding](#speculative-decoding)
+  - [Fast Single-Token Inference](#fast-single-token-inference)
 * [Long Context Fine-tuning](#long-context-fine-tuning)
 * [Evaluation of Fine-tuned Models](#evaluation-of-fine-tuned-models)
 * [Implementing New KV Cache Policies](#implementing-new-kv-cache-policies)
@@ -374,6 +376,18 @@ The phases of each step (draft, verify, accept, keep) are annotated for
 compares generation with and without speculative decoding on a set of prompts
 (for example, from a Hugging Face dataset), and with `--profile` breaks down
 where time is spent.
+
+### Fast Single-Token Inference
+
+Say we run inference with an advanced cache policy such as H2O. Prompt processing
+may run fast, but token generation is typically quite slow. For each token, we
+need a forward pass through the entire model. Worse, the score values of the policy
+need to be updated in all layers, using an SDPA kernel returning attention weights.
+
+Single-token inference for token generation can be sped up by a lot by setting
+`--eval.fast_generate_chunk_size 128` (say). In this case:
+
+* HIER!
 
 
 ## Long Context Fine-tuning
