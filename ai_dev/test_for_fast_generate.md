@@ -384,3 +384,37 @@ FAILED test/generate/test_speculative_decoding.py::test_draft_on_other_cuda_devi
 ```
 
 Can you tell me what is going wrong?
+
+
+## Answer:
+
+The root cause is now clear. Here's the diagnosis:
+
+The installed version of LitGPT's `sample` function has a subtle behavior: `sample(logits, temperature=0.0, top_p=1.0)` does **not** return the argmax. It enters the stochastic branch because `top_p > 0.0` is True:
+
+```python
+if temperature > 0.0 or top_p > 0.0:  # True! (top_p=1.0 > 0)
+    # temperature=0 so no scaling, top_p=1.0 so no filtering
+    probs = softmax(logits)
+    return multinomial(probs)   # ← random, not argmax!
+return torch.argmax(...)         # only reached when top_p=0
+```
+
+This is exactly the LitGPT ≤0.5.12 behavior that the codebase already documents:
+
+> *"Up to LitGPT 0.5.12, `sample` with `temperature=0` and `top_p > 0` does not pick the most probable token, but samples from `softmax(logits)`"*
+
+Now look at what the two failing tests do:
+
+```python
+expected = generate(..., temperature=0.0)        # stochastic! (LitGPT multinomial)
+output   = speculative_generate(..., temperature=0.0)  # greedy! (is_greedy(0,1)=True)
+```
+
+`speculative_generate_fn` checks `is_greedy(temperature=0.0, top_p=1.0) = not(False and True) = True`, so it uses argmax throughout. But `generate` delegates to LitGPT's `sample`, which samples randomly from softmax(logits). They use different strategies — they're not expected to match.
+
+The tokens happen to agree for indices 0–6 by coincidence (with float64, the dominant logit usually has very high softmax mass, so multinomial often picks the argmax), and diverge at index 7 where the top-two tokens are closer.
+
+**Why does `test_greedy_matches_generate` pass?** It uses `GREEDY_REFERENCE = dict(temperature=1.0, top_k=1)` for `expected`, which forces `sample` to apply `top_k=1` filtering first → the softmax becomes one-hot → multinomial is forced to pick the argmax. That's LitGPT-version-agnostic greedy.
+
+**The fix:** Both `test_prompt_on_cpu_models_on_cuda` and `test_draft_on_other_cuda_device` should use `**GREEDY_REFERENCE` (i.e., `temperature=1.0, top_k=1`) instead of `temperature=0.0` for their `expected` baseline, exactly like `test_greedy_matches_generate` does.

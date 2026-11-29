@@ -72,7 +72,9 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         assert n_query_groups == config.n_query_groups
         assert head_size == config.head_size
         if not (0 < current_length <= cache_length):
-            raise ValueError(f"current_length {current_length}, must be in (0, {cache_length}]")
+            raise ValueError(
+                f"current_length {current_length}, must be in (0, {cache_length}]"
+            )
         if not torch.compiler.is_compiling() and input_pos.item() < current_length:
             raise ValueError(
                 f"input_pos = {input_pos.item()}, must be >= current_length = {current_length}"

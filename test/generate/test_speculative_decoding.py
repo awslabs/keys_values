@@ -207,7 +207,9 @@ def test_accept_or_reject_greedy():
         "cache_name, draft_kind, speculative_k, sample_kwargs",
     )
 )
-def test_greedy_matches_generate(device, cache_name, draft_kind, speculative_k, sample_kwargs):
+def test_greedy_matches_generate(
+    device, cache_name, draft_kind, speculative_k, sample_kwargs
+):
     """
     Greedy speculative decoding must produce the greedy output of the target
     model, whatever the draft model. For `lastrec`, the cache is large enough
@@ -218,7 +220,9 @@ def test_greedy_matches_generate(device, cache_name, draft_kind, speculative_k, 
     for prompt_seed in range(2):
         prompt = _prompt(100 + prompt_seed, prompt_len, vocab_size, device=device)
         expected = generate(
-            _inference_model(_gpt(1, vocab_size, device=device), max_returned_tokens, device=device),
+            _inference_model(
+                _gpt(1, vocab_size, device=device), max_returned_tokens, device=device
+            ),
             prompt,
             max_returned_tokens,
             **GREEDY_REFERENCE,
@@ -226,7 +230,10 @@ def test_greedy_matches_generate(device, cache_name, draft_kind, speculative_k, 
         stats = SpeculativeDecodingStats()
         output = speculative_generate(
             target_model=_inference_model(
-                _gpt(1, vocab_size, device=device), max_returned_tokens, cache_name, device=device,
+                _gpt(1, vocab_size, device=device),
+                max_returned_tokens,
+                cache_name,
+                device=device,
             ),
             draft_model=_inference_model(
                 _gpt(vocab_size=vocab_size, **DRAFT_KINDS[draft_kind]),
@@ -345,8 +352,12 @@ def test_sampling_is_lossless(device, cache_name, sample_kwargs, draft_noise):
     draft_gpt = _gpt(1, vocab_size, noise=draft_noise, device=device)
     exact = _exact_joint_distribution(target_gpt, prompt, num_new, sample_kwargs)
     exact_draft = _exact_joint_distribution(draft_gpt, prompt, num_new, sample_kwargs)
-    target_model = _inference_model(target_gpt, max_returned_tokens, cache_name, device=device)
-    draft_model = _inference_model(draft_gpt, max_returned_tokens, cache_name, device=device)
+    target_model = _inference_model(
+        target_gpt, max_returned_tokens, cache_name, device=device
+    )
+    draft_model = _inference_model(
+        draft_gpt, max_returned_tokens, cache_name, device=device
+    )
     torch.random.manual_seed(12345)
     counts = torch.zeros_like(exact)
     stats = SpeculativeDecodingStats()
@@ -712,15 +723,19 @@ def test_prompt_on_cpu_models_on_cuda(cache_name):
             ),
         )
 
+    # Important to use `**GREEDY_REFERENCE` instead of `temperature=0`. This is
+    # because up to LitGPT 0.5.12, `sample` with `temperature=0, top_p > 0` does
+    # not pick the most probably token, but samples from `softmax(logits)`. This
+    # leads to the test failing on GPU.
     expected = generate(
         _inference_model(_gpt(1, vocab_size).to(device), max_returned_tokens),
         prompt.to(device),
         max_returned_tokens,
-        temperature=0.0,
+        **GREEDY_REFERENCE,
     )
     target, draft = models()
     output = speculative_generate(
-        target, draft, prompt, max_returned_tokens, speculative_k=4, temperature=0.0
+        target, draft, prompt, max_returned_tokens, speculative_k=4, **GREEDY_REFERENCE
     )
     assert output.device == prompt.device
     assert output.tolist() == expected.tolist()
@@ -731,11 +746,15 @@ def test_draft_on_other_cuda_device():
     vocab_size, prompt_len, max_returned_tokens = 32, 6, 32
     prompt = _prompt(12, prompt_len, vocab_size)
     target_device, draft_device = torch.device("cuda:0"), torch.device("cuda:1")
+    # Important to use `**GREEDY_REFERENCE` instead of `temperature=0`. This is
+    # because up to LitGPT 0.5.12, `sample` with `temperature=0, top_p > 0` does
+    # not pick the most probably token, but samples from `softmax(logits)`. This
+    # leads to the test failing on GPU.
     expected = generate(
         _inference_model(_gpt(1, vocab_size).to(target_device), max_returned_tokens),
         prompt.to(target_device),
         max_returned_tokens,
-        temperature=0.0,
+        **GREEDY_REFERENCE,
     )
     output = speculative_generate(
         _inference_model(_gpt(1, vocab_size).to(target_device), max_returned_tokens),
@@ -746,6 +765,6 @@ def test_draft_on_other_cuda_device():
         prompt,
         max_returned_tokens,
         speculative_k=4,
-        temperature=0.0,
+        **GREEDY_REFERENCE,
     )
     assert output.tolist() == expected.tolist()

@@ -93,7 +93,9 @@ def batched_next_token(
     return batched_sample(logits_stack, kwargs=kwargs)
 
 
-ModelOrSingleTokenInference = Union[LongContextInferenceModel, SingleTokenLongContextInference]
+ModelOrSingleTokenInference = Union[
+    LongContextInferenceModel, SingleTokenLongContextInference
+]
 
 
 def _get_inference(
