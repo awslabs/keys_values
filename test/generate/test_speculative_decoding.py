@@ -322,7 +322,7 @@ def _exact_joint_distribution(
 @pytest.mark.parametrize(
     *product_with_devices(
         [
-            ("dense", dict(temperature=0.7, top_k=2, top_p=0.95), 1.5),
+            ("dense-default", dict(temperature=0.7, top_k=2, top_p=0.95), 1.5),
             ("lastrec-default", dict(temperature=1.2), 0.5),
         ],
         "cache_name, sample_kwargs, draft_noise",
@@ -693,7 +693,7 @@ def _num_cuda_devices() -> int:
 
 
 @pytest.mark.skipif(_num_cuda_devices() < 1, reason="Needs a CUDA device")
-@pytest.mark.parametrize("cache_name", ["dense", "lastrec-default"])
+@pytest.mark.parametrize("cache_name", ["dense-default", "lastrec-default"])
 def test_prompt_on_cpu_models_on_cuda(cache_name):
     vocab_size, prompt_len, max_returned_tokens = 32, 6, 32
     device = torch.device("cuda:0")

@@ -266,7 +266,7 @@ class SampleBasedMetricsEvaluator:
         generated_tokens = torch.cat(
             list(
                 batched_generate_fn(
-                    inference=inference,
+                    inference_or_model=inference,
                     prompts=prompts,
                     max_returned_tokens=self.max_generated_tokens,
                     ignore_index=self._eos_id,

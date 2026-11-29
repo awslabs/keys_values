@@ -219,7 +219,7 @@ def _run_generation(
         prompts = prompt.unsqueeze(0).expand(batch_size, -1).contiguous()
     tokens_list = []
     for token_out in batched_generate_fn(
-        inference=recorder,
+        inference_or_model=recorder,
         prompts=prompts,
         max_returned_tokens=num_tokens,
         sample_args=sample_kwargs,
