@@ -303,7 +303,8 @@ def _exact_joint_distribution(
     """
     vocab_size = gpt_model.config.padded_vocab_size
     continuations = torch.tensor(
-        list(itertools.product(range(vocab_size), repeat=num_new))
+        list(itertools.product(range(vocab_size), repeat=num_new)),
+        device=prompt.device,
     )
     inputs = torch.cat(
         [prompt.unsqueeze(0).expand(continuations.shape[0], -1), continuations],

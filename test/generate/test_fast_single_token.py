@@ -65,6 +65,7 @@ def _save_cache_state(gpt: GPT) -> List[dict]:
     for cache in gpt.get_kv_caches():
         kv = cache.get_keys_values()
         entry: dict = {
+            "current_length": cache.kv_buffers.current_length,
             "keys": kv.keys().clone(),
             "values": kv.values().clone(),
             "input_pos": cache._input_pos,
@@ -91,6 +92,9 @@ def _save_cache_state(gpt: GPT) -> List[dict]:
 def _restore_cache_state(gpt: GPT, state: List[dict]) -> None:
     """Restore KV state saved by ``_save_cache_state``."""
     for cache, s in zip(gpt.get_kv_caches(), state):
+        # Restore current_length first so that get_keys_values() returns a view
+        # of the correct size before we copy into it.
+        cache.kv_buffers.current_length = s["current_length"]
         kv = cache.get_keys_values()
         kv.keys().copy_(s["keys"])
         kv.values().copy_(s["values"])
@@ -141,19 +145,30 @@ class _ChunkJointReference(SingleTokenLongContextInference):
         self._chunk_completed: bool = False
         self._chunk_start_state: Optional[List[dict]] = None
         self._gpt: GPT = inner.model.gpt_model
-        self._frozen_positions: dict = {}  # id(cache) -> Tensor[B, G, chunk_size]
+        self._frozen_positions: dict = {}  # id(cache) -> Tensor[B, G, <=chunk_size]
+        self._chunk_start_current_length: int = 0
+        self._cache_length: int = 0
 
     @property
     def model(self) -> LongContextInferenceModel:
         return self._inner.model
 
+    def _effective_chunk_size(self) -> int:
+        """Chunk size for the current chunk (may be smaller in cat mode)."""
+        if self._chunk_start_current_length < self._cache_length:
+            return min(
+                self._chunk_size,
+                self._cache_length - self._chunk_start_current_length,
+            )
+        return self._chunk_size
+
     def _capture_frozen_h2o_positions(self) -> None:
-        """Capture chunk-sized _next_positions from H2O caches after a joint pass."""
+        """Capture positions from H2O caches after a joint pass."""
         self._frozen_positions = {}
         for cache in self._gpt.get_kv_caches():
             if isinstance(cache, H2OKVCache):
                 self._frozen_positions[id(cache)] = cache.next_positions_ext(
-                    self._chunk_size
+                    self._effective_chunk_size()
                 ).clone()
 
     def _freeze_h2o_positions(self, pos_in_chunk: int) -> None:
@@ -168,6 +183,10 @@ class _ChunkJointReference(SingleTokenLongContextInference):
 
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
         logits = self._inner.process_prompt(prompt)
+        for cache in self._gpt.get_kv_caches():
+            self._cache_length = cache.kv_buffers.cache_length
+            self._chunk_start_current_length = cache.kv_buffers.current_length
+            break
         self._chunk_start_state = _save_cache_state(self._gpt)
         self._capture_frozen_h2o_positions()
         return logits
@@ -178,6 +197,9 @@ class _ChunkJointReference(SingleTokenLongContextInference):
             _restore_cache_state(self._gpt, self._chunk_start_state)
             token_batch = torch.cat([t.view(-1, 1) for t in self._pending], dim=-1)
             self._gpt(token_batch)
+            for cache in self._gpt.get_kv_caches():
+                self._chunk_start_current_length = cache.kv_buffers.current_length
+                break
             self._chunk_start_state = _save_cache_state(self._gpt)
             self._capture_frozen_h2o_positions()
             self._pending = []
@@ -188,7 +210,7 @@ class _ChunkJointReference(SingleTokenLongContextInference):
         logits = self._inner.inference_for_token(token_idx)
         self._pending.append(token_idx)
         self._pos_in_chunk += 1
-        if self._pos_in_chunk == self._chunk_size:
+        if self._pos_in_chunk == self._effective_chunk_size():
             self._pos_in_chunk = 0
             self._chunk_completed = True
         return logits
@@ -272,7 +294,6 @@ def test_fast_matches_default_with_frozen_positions(
     vocab_size = 32
     model_seed = 7
     prompt_seed = 42
-    # cache_length must be <= prompt_size so the cache fills during prompting
     cache_length = 8
     num_tokens = 3 * chunk_size
     max_seq_length = prompt_size + num_tokens

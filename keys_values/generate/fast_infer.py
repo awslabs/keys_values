@@ -449,8 +449,13 @@ class SingleTokenFastInferenceDriver:
         Sets `_next_positions` and `_input_pos` from current caches
 
         """
+        # Must not extend beyond cache length:
+        num = self.chunk_size
+        current_length = self._token_positions.shape[-1]
+        if current_length < self.cache_length:
+            num = min(num, self.cache_length - current_length)
         parts = [
-            cache.next_positions_ext(self.chunk_size).clone().unsqueeze(0)
+            cache.next_positions_ext(num).clone().unsqueeze(0)
             for cache in self.model.get_kv_caches()
         ]
         shapes = {tuple(p.shape) for p in parts}
