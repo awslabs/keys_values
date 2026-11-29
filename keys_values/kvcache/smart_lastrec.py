@@ -775,25 +775,27 @@ class SmartInitialLastRecentlyInsertedKVCache(
     def clone(self) -> KVCache:
         return SmartInitialLastRecentlyInsertedKVCache(**self._base_kwargs_for_clone())
 
-    # TODO!
     def next_positions_ext(self, num: int) -> torch.Tensor:
-        # Cannot call this:
-        use_range = self._update_protected_ranges(token_idx)
+        """
+        This method works only if all protected ranges have been set, in that
+        `self.protected_start` is a list with all entries `!= None`.
+        If this is not the case, then the real `next_positions` may not only
+        depend on `num`, but also on the token indexes.
 
-        # If a protected range has just been set in `_update_protected_ranges`,
-        # it must not be used in `extract_index`
-        pstart_copy = [
-            ps if ur else None for ps, ur in zip(self.protected_start, use_range)
-        ]
-        pend_copy = [
-            pe if ur else None for pe, ur in zip(self.protected_end, use_range)
-        ]
+        """
+        if self.protected_start is None or any(
+            ps is None for ps in self.protected_start
+        ):
+            raise IndexError(
+                "Cannot call 'next_positions_ext' if not all protected ranges "
+                "have been set."
+            )
         index_kwargs = dict(device=self.device, dtype=torch.int)
         indexes = extract_index(
             num=num,
             cache_length=self.cache_length,
-            protected_start=pstart_copy,
-            protected_end=pend_copy,
+            protected_start=self.protected_start,
+            protected_end=self.protected_end,
             next_position=self.next_position,
             n_query_groups=self.n_query_groups,
             **index_kwargs,

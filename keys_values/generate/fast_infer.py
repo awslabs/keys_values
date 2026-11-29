@@ -344,7 +344,7 @@ class SingleTokenFastInferenceDriver:
       TODO: If the added time for the extra update is significant, we could
       explore this in the future.
 
-    Usage:
+    Usage (wrapped in :class:`FastSingleTokenInference`):
     - Pass GPT model and chunk size at construction. The graph is compiled if
       the KV caches of the model have allocated buffers already. Otherwise,
       graph compilation is delayed until the first :meth:`initialize` call.
@@ -356,6 +356,23 @@ class SingleTokenFastInferenceDriver:
       the `(batch_size, chunk_size)` tokens generated. This updates the
       original KV cache buffers and determines `next_positions` for the next
       chunk.
+
+    Restrictions:
+    - Currently, all KV caches must have the same length
+    - Can only be used with KV caches which implement :meth:`next_positions_ext`.
+      Given `num`, this method returns the overwrite positions which are used in
+      the next recent :meth:`forward` call with arguments `query, key, value,
+      token_idx` of this length.
+      This means the cache policy must be such that the decision made in
+      :meth:`forward` does not depend on `query, key, value, token_idx` apart
+      from their length.
+
+    Example: All currently implemented KV cache policies support
+    :meth:`next_positions_ext`, except
+    :class:`SmartInitialLastRecentlyInsertedKVCache` only allows calling this
+    method once all protected ranges have been set. Normally, these ranges are
+    set with the first prefill call, so during prompt processing, so that the
+    KV cache can be used here. But in odd cases, this may fail.
     """
 
     def __init__(
