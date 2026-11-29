@@ -236,3 +236,151 @@ Given these changes, could you change the test so that it also works with
 `prompt_size=6`? I want to specifically test the case where the chunk size is
 chosen so that we get into this situation. If this needs fixing more of my code,
 let me know.
+
+
+## Answer
+
+All 24 tests pass, including the new `prompt_size=6` cases.
+
+The root problem was that `num_tokens_left_in_chunk` read `current_length` from the **driver's internal `_token_positions`**, which grows each cat step. After the last cat token fills the cache (`current_length = cache_length`), the cat-mode guard `if current_length < self.cache_length` became false, so the size cap disappeared — but `_next_positions` still only had 2 pre-computed slots. The driver then tried to slice `_next_positions[:,:,:, 2:3]` (empty), which the compiled `single_token_forward` can't handle.
+
+The one-line fix: add `result = min(result, self._next_positions.shape[-1] - self._pos_in_chunk)` so the driver never attempts a forward call beyond the pre-computed positions. This correctly limits the first chunk to 2 tokens in cat mode, then `update([t0, t1])` runs the joint pass and re-initializes with full scatter positions for the next chunk.
+
+
+## Follow-up
+
+Now, I am running tests on a GPU device, and I get some fails:
+
+`pytest test/generate/test_speculative_decoding.py -k test_prompt_on_cpu_models_on_cuda` gives:
+```bash
+test/generate/test_speculative_decoding.py FF                                                                                                             [100%]
+
+=========================================================================== FAILURES ============================================================================
+_______________________________________________________ test_prompt_on_cpu_models_on_cuda[dense-default] ________________________________________________________
+
+cache_name = 'dense-default'
+
+    @pytest.mark.skipif(_num_cuda_devices() < 1, reason="Needs a CUDA device")
+    @pytest.mark.parametrize("cache_name", ["dense-default", "lastrec-default"])
+    def test_prompt_on_cpu_models_on_cuda(cache_name):
+        vocab_size, prompt_len, max_returned_tokens = 32, 6, 32
+        device = torch.device("cuda:0")
+        prompt = _prompt(11, prompt_len, vocab_size)
+
+        def models():
+            return (
+                _inference_model(
+                    _gpt(1, vocab_size).to(device), max_returned_tokens, cache_name
+                ),
+                _inference_model(
+                    _gpt(vocab_size=vocab_size, **DRAFT_KINDS["close"]).to(device),
+                    max_returned_tokens,
+                    cache_name,
+                ),
+            )
+
+        expected = generate(
+            _inference_model(_gpt(1, vocab_size).to(device), max_returned_tokens),
+            prompt.to(device),
+            max_returned_tokens,
+            temperature=0.0,
+        )
+        target, draft = models()
+        output = speculative_generate(
+            target, draft, prompt, max_returned_tokens, speculative_k=4, temperature=0.0
+        )
+        assert output.device == prompt.device
+>       assert output.tolist() == expected.tolist()
+E       assert [25, 31, 16, 27, 17, 23, ...] == [25, 31, 16, 27, 17, 23, ...]
+E
+E         At index 7 diff: 7 != 8
+E         Use -v to get more diff
+
+test/generate/test_speculative_decoding.py:726: AssertionError
+______________________________________________________ test_prompt_on_cpu_models_on_cuda[lastrec-default] _______________________________________________________
+
+cache_name = 'lastrec-default'
+
+    @pytest.mark.skipif(_num_cuda_devices() < 1, reason="Needs a CUDA device")
+    @pytest.mark.parametrize("cache_name", ["dense-default", "lastrec-default"])
+    def test_prompt_on_cpu_models_on_cuda(cache_name):
+        vocab_size, prompt_len, max_returned_tokens = 32, 6, 32
+        device = torch.device("cuda:0")
+        prompt = _prompt(11, prompt_len, vocab_size)
+
+        def models():
+            return (
+                _inference_model(
+                    _gpt(1, vocab_size).to(device), max_returned_tokens, cache_name
+                ),
+                _inference_model(
+                    _gpt(vocab_size=vocab_size, **DRAFT_KINDS["close"]).to(device),
+                    max_returned_tokens,
+                    cache_name,
+                ),
+            )
+
+        expected = generate(
+            _inference_model(_gpt(1, vocab_size).to(device), max_returned_tokens),
+            prompt.to(device),
+            max_returned_tokens,
+            temperature=0.0,
+        )
+        target, draft = models()
+        output = speculative_generate(
+            target, draft, prompt, max_returned_tokens, speculative_k=4, temperature=0.0
+        )
+        assert output.device == prompt.device
+>       assert output.tolist() == expected.tolist()
+E       assert [25, 31, 16, 27, 17, 23, ...] == [25, 31, 16, 27, 17, 23, ...]
+E
+E         At index 7 diff: 7 != 8
+E         Use -v to get more diff
+
+test/generate/test_speculative_decoding.py:726: AssertionError
+==================================================================== short test summary info ====================================================================
+FAILED test/generate/test_speculative_decoding.py::test_prompt_on_cpu_models_on_cuda[dense-default] - assert [25, 31, 16, 27, 17, 23, ...] == [25, 31, 16, 27, 17, 23, ...]
+FAILED test/generate/test_speculative_decoding.py::test_prompt_on_cpu_models_on_cuda[lastrec-default] - assert [25, 31, 16, 27, 17, 23, ...] == [25, 31, 16, 27, 17, 23, ...]
+```
+
+And `pytest test/generate/test_speculative_decoding.py -k test_draft_on_other_cuda_device` gives:
+```bash
+test/generate/test_speculative_decoding.py F                                                                                                              [100%]
+
+=========================================================================== FAILURES ============================================================================
+________________________________________________________________ test_draft_on_other_cuda_device ________________________________________________________________
+
+    @pytest.mark.skipif(_num_cuda_devices() < 2, reason="Needs two CUDA devices")
+    def test_draft_on_other_cuda_device():
+        vocab_size, prompt_len, max_returned_tokens = 32, 6, 32
+        prompt = _prompt(12, prompt_len, vocab_size)
+        target_device, draft_device = torch.device("cuda:0"), torch.device("cuda:1")
+        expected = generate(
+            _inference_model(_gpt(1, vocab_size).to(target_device), max_returned_tokens),
+            prompt.to(target_device),
+            max_returned_tokens,
+            temperature=0.0,
+        )
+        output = speculative_generate(
+            _inference_model(_gpt(1, vocab_size).to(target_device), max_returned_tokens),
+            _inference_model(
+                _gpt(vocab_size=vocab_size, **DRAFT_KINDS["close"]).to(draft_device),
+                max_returned_tokens,
+            ),
+            prompt,
+            max_returned_tokens,
+            speculative_k=4,
+            temperature=0.0,
+        )
+>       assert output.tolist() == expected.tolist()
+E       assert [11, 27, 6, 29, 17, 2, ...] == [11, 27, 6, 29, 17, 2, ...]
+E
+E         At index 6 diff: 23 != 13
+E         Use -v to get more diff
+
+test/generate/test_speculative_decoding.py:751: AssertionError
+==================================================================== short test summary info ====================================================================
+FAILED test/generate/test_speculative_decoding.py::test_draft_on_other_cuda_device - assert [11, 27, 6, 29, 17, 2, ...] == [11, 27, 6, 29, 17, 2, ...]
+```
+
+Can you tell me what is going wrong?

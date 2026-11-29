@@ -550,6 +550,8 @@ class SingleTokenFastInferenceDriver:
         result = self.chunk_size - self._pos_in_chunk
         if current_length < self.cache_length:
             result = min(result, self.cache_length - current_length)
+        # Cap by number of pre-computed positions remaining (may be < chunk_size in cat mode)
+        result = min(result, self._next_positions.shape[-1] - self._pos_in_chunk)
         return result
 
     def update(self, token_idx: torch.Tensor):
