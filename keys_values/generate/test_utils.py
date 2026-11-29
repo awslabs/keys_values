@@ -61,9 +61,9 @@ def _inference_model(
     gpt_model: GPT,
     max_seq_length: int,
     cache_name: Optional[str] = None,
+    cache_length: Optional[int] = None,
     batch_size: int = 1,
     chunk_size: int = 4,
-    cache_length: Optional[int] = None,
     device: torch.device = torch.device("cpu"),
 ) -> LongContextInferenceModel:
     if cache_name is None:

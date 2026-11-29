@@ -204,6 +204,9 @@ class InferenceAttnWeightsReplayCache(AttnWeightsKVCache, InferenceReplayCacheMi
     def n_query_groups(self) -> int:
         return super().n_query_groups
 
+    def next_positions(self, num: int) -> torch.Tensor:
+        return InferenceReplayCacheMixin.next_positions_ext(self, num)
+
     def next_positions_ext(self, num: int) -> torch.Tensor:
         return InferenceReplayCacheMixin.next_positions_ext(self, num)
 

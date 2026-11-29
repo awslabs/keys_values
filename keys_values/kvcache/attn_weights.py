@@ -545,10 +545,10 @@ class AttnWeightsKVCache(KVCacheWithBuffers, NextPositionsMixin):
     def _parameter_names(cls) -> List[str]:
         return super()._parameter_names() + ["token_pos"]
 
-    def next_positions(self, num: int) -> torch.Tensor:
-        if self._next_positions is None:
-            raise IndexError("next_positions not initialized")
-        return self._next_positions[:, :, :num]
+    def next_positions(self, num: int) -> Optional[torch.Tensor]:
+        return (
+            None if self._next_positions is None else self._next_positions[:, :, :num]
+        )
 
     def next_positions_ext(self, num: int) -> torch.Tensor:
         index = self.next_positions(num)
@@ -584,7 +584,7 @@ class AttnWeightsKVCache(KVCacheWithBuffers, NextPositionsMixin):
     ) -> KeysAndValues:
         num = key.shape[2]
         if self._use_initial_rule is None or (
-            not self._use_initial_rule and self._next_positions is None
+            not self._use_initial_rule and self.next_positions(num=1) is None
         ):
             raise IndexError(
                 "Cache needs to be initialized with 'prefill' before being used"
