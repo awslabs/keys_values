@@ -201,6 +201,10 @@ class GPT(nn.Module):
             raise ValueError("Model has KV caches assigned already")
         if max_seq_length is None:
             max_seq_length = self.max_seq_length
+        if isinstance(max_seq_length, torch.Tensor):
+            raise IndexError(
+                "This method works only if 'max_seq_length' is not a tensor"
+            )
         for block in self._get_layer_blocks():
             attn = block.attn
             kv_cache = attn.kv_cache
@@ -337,7 +341,10 @@ class GPT(nn.Module):
                 f"idx must be 1D or 2D tensor, but idx.shape = {idx.shape}"
             )
         num = idx.size(1)
-        if self.max_seq_length < num:
+        if (
+            not isinstance(self.max_seq_length, torch.Tensor)
+            and self.max_seq_length < num
+        ):
             raise ValueError(
                 f"Cannot forward sequence of length {num}, max seq length is only {self.max_seq_length}."
             )

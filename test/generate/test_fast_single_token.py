@@ -264,9 +264,10 @@ def args_fast_matches_default_with_frozen_positions() -> Tuple[str, List[tuple]]
             ["lastrec-default", "h2o-default"],
         )
     )
-    return product_with_devices(
+    result = product_with_devices(
         list_no_devices, "chunk_size, batch_size, prompt_size, cache_name"
     )
+    return result
 
 
 @pytest.mark.parametrize(*args_fast_matches_default_with_frozen_positions())

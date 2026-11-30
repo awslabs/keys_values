@@ -22,7 +22,6 @@ from keys_values.attention.attention_utils import (
     range_from_input_pos,
     InputPosType,
 )
-from keys_values.attention.attention_utils import minus_infinity
 from keys_values.attention.base import (
     MultiHeadSelfAttention,
     DefaultKeysAndValues,
@@ -69,6 +68,7 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         input_pos: torch.Tensor,
         layer_idx: int,
         mha: MultiHeadSelfAttention,
+        cat_mode: bool,
     ):
         assert keys.ndim == 4
         assert keys.shape == values.shape
@@ -78,9 +78,7 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         assert n_query_groups == config.n_query_groups
         assert head_size == config.head_size
         if not torch.compiler.is_compiling() and input_pos.item() <= 0:
-            raise ValueError(
-                f"input_pos = {input_pos.item()}, must be positive"
-            )
+            raise ValueError(f"input_pos = {input_pos.item()}, must be positive")
         assert input_pos.ndim == 1 and input_pos.numel() == 1
         super().__init__(
             config=config,
@@ -98,23 +96,26 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         self._new_keys = None
         self._new_values = None
         self._new_token_positions = None
-        sliding_window_size = self.mha._get_sliding_window_size(layer_idx)
+        if self.mha._get_sliding_window_size(layer_idx) is not None:
+            raise ValueError("config.sliding_window_size is not supported")
+        # Choice of SDPA kernel:
+        # - If FlexAttn is available: Use that (SDPA_IMPL_FLEXATTENTION)
+        # - Otherwise, use SDPA_IMPL_QPADDED_PYTORCH in "scatter" mode
+        #   (cache full, no padding) or SDPA_IMPL_EAGER_BLOCKS in "cat" mode.
+        #
+        # For both SDPA_IMPL_FLEXATTENTION and SDPA_IMPL_EAGER_BLOCKS (but not
+        # for SDPA_IMPL_QPADDED_PYTORCH), we map NaN -> minus infinity before
+        # sending scores into softmax. This is how we implement the "cat" mode
+        # with inputs of fixed shape.
         if self.mha.has_flex_attention:
             sdpa_mode = SDPA_IMPL_FLEXATTENTION
-        elif sliding_window_size is not None:
-            print(
-                "WARNING: config.sliding_window_size is used. This means that "
-                "a naive SDPA kernel has to be used, for which computations "
-                "can be slow. Consider switching to a model which does not use "
-                "config.sliding_window_size, or use FlexAttention by passing "
-                "flexatt_args when creating the MultiHeadSelfAttention object."
-            )
+        elif cat_mode:
             sdpa_mode = SDPA_IMPL_EAGER_BLOCKS
         else:
             sdpa_mode = SDPA_IMPL_QPADDED_PYTORCH
         self._sdpa_kwargs = dict(
             sdpa_mode=sdpa_mode,
-            sliding_window_size=sliding_window_size,
+            sliding_window_size=None,
         )
 
     @property
@@ -227,6 +228,7 @@ def single_token_forward(
     input_pos: torch.Tensor,
     max_seq_length: torch.Tensor,
     model: GPT,
+    cat_mode: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Expression to be compiled in :class:`SingleTokenFastInferenceDriver`.
@@ -245,6 +247,8 @@ def single_token_forward(
         max_seq_length: Max sequence length as tensor, `(1,)`
         model: Model, whose KV caches are temporarily replaced by
             :class:`SingleTokenInferenceKVCache` objects
+        cat_mode: If `True`, the graph is used in "cat" mode, meaning that
+            the SDPA kernel needs to be able to map NaN to -infty.
 
     Returns:
          `(logits, new_keys, new_values, new_token_positions)`
@@ -271,6 +275,7 @@ def single_token_forward(
             input_pos=input_pos,
             layer_idx=layer_idx,
             mha=cache.mha,
+            cat_mode=cat_mode,
         )
         for layer_idx, cache in enumerate(orig_kv_caches)
     ]
@@ -390,6 +395,11 @@ class SingleTokenFastInferenceDriver:
         self._input_pos = None
         self._max_seq_length = None
         self._current_length = None
+        self._has_flex_attention = None
+        # We maintain two graphs as `_inference_graph[False]` and
+        # `_inference_graph[True]`, which are used in "scatter" and "cat" mode
+        # respectively. If FlexAttn is available, these two graphs are the
+        # same. Otherwise, they use different SDPA kernels.
         self._inference_graph = None
         if model.get_kv_caches()[0].batch_size is not None:
             # If KV caches are already initialized and allocated, we can compile
@@ -399,6 +409,7 @@ class SingleTokenFastInferenceDriver:
 
     def _check_init_args(self):
         self.cache_length = None
+        self._has_flex_attention = None
         for block_idx, cache in enumerate(self.model.get_kv_caches()):
             if not isinstance(cache, NextPositionsMixin):
                 raise TypeError(
@@ -410,10 +421,13 @@ class SingleTokenFastInferenceDriver:
                 )
             if self.cache_length is None:
                 self.cache_length = cache.cache_length
+                self._has_flex_attention = cache.mha.has_flex_attention
             elif cache.cache_length != self.cache_length:
                 raise ValueError(
                     f"Block {block_idx}: cache_length = {cache.cache_length}, must all be the same (but also {self.cache_length})"
                 )
+            elif cache.mha.has_flex_attention != self._has_flex_attention:
+                raise ValueError("All KV caches must either support FlexAttn or not")
 
     def _compile_graph(self, recreate_graph: bool = False):
         fst_cache = self.model.get_kv_caches()[0]
@@ -434,16 +448,22 @@ class SingleTokenFastInferenceDriver:
             # the first time, since only then the shapes of input arguments are
             # determined. This is why we don't have to create buffers here.
             self.batch_size = batch_size
-            torch._dynamo.reset()
-            torch.compiler.reset()
-            self._inference_graph = torch.compile(
-                partial(single_token_forward, model=self.model),
-                fullgraph=True,
-                dynamic=False,
-            )
+            self._inference_graph = dict()
+            for cat_mode in (False, True):
+                torch._dynamo.reset()
+                torch.compiler.reset()
+                self._inference_graph[cat_mode] = torch.compile(
+                    partial(single_token_forward, model=self.model, cat_mode=cat_mode),
+                    fullgraph=True,
+                    dynamic=False,
+                )
+                if self._has_flex_attention and not cat_mode:
+                    # If FlexAttn is available: Use the same graph in both cases
+                    self._inference_graph[True] = self._inference_graph[False]
+                    break
 
     def _check_is_initialized(self):
-        if self.batch_size is None:
+        if self._inference_graph is None:
             raise IndexError("Call 'initialize' to initialize the object")
 
     def _copy_from_caches(self):
@@ -461,7 +481,15 @@ class SingleTokenFastInferenceDriver:
                 _tp = torch.cat(
                     (
                         _tp,
-                        torch.arange(input_pos, self.cache_length, device=_tp.device, dtype=_tp.dtype),
+                        index_to_3d(
+                            torch.arange(
+                                input_pos,
+                                self.cache_length,
+                                device=_tp.device,
+                                dtype=_tp.dtype,
+                            ),
+                            *_tp.shape[:2],
+                        ),
                     ),
                     dim=-1,
                 )
@@ -470,9 +498,8 @@ class SingleTokenFastInferenceDriver:
             _k = k_and_v.keys()
             _v = k_and_v.values()
             if diff > 0:
-                minus_inf = minus_infinity(_k.dtype)
-                _k = F.pad(_k, (0, 0, 0, diff), "constant", minus_inf)
-                _v = F.pad(_k, (0, 0, 0, diff), "constant", 0.0)
+                _k = F.pad(_k, (0, 0, 0, diff), "constant", torch.nan)
+                _v = F.pad(_v, (0, 0, 0, diff), "constant", 0.0)
             assert _k.shape[2] == self.cache_length, (_k.shape, self.cache_length)
             assert _v.shape[2] == self.cache_length, (_v.shape, self.cache_length)
             k_parts.append(_k.unsqueeze(0))
@@ -523,7 +550,7 @@ class SingleTokenFastInferenceDriver:
 
         """
         fst_cache = self.model.get_kv_caches()[0]
-        self.batch_size = fst_cache.batch_size
+        batch_size = fst_cache.batch_size
         input_pos = fst_cache.input_pos
         if input_pos <= 0:
             raise IndexError("Must have input_pos > 0")
@@ -532,13 +559,15 @@ class SingleTokenFastInferenceDriver:
                 cache.input_pos,
                 input_pos,
             )
-            assert cache.batch_size == self.batch_size, (
+            assert cache.batch_size == batch_size, (
                 cache.batch_size,
-                self.batch_size,
+                batch_size,
             )
             assert cache.device is not None
             assert cache.dtype is not None
-        # Compile graph if not yet done before, or if batch size has changed
+        # Compile graph if not yet done before, or if batch size has changed.
+        # This is also where `self.batch_size` is updated if it changed, or if
+        # it is still `None`.
         self._compile_graph(recreate_graph)
         # Copy buffers/indexes from current caches and set `next_positions`
         self._copy_from_caches()
@@ -567,20 +596,24 @@ class SingleTokenFastInferenceDriver:
             )
         cp = self._pos_in_chunk
         next_positions = self._next_positions[:, :, :, cp : (cp + 1)]
-        logits, self._keys_buffers, self._values_buffers, self._token_positions = (
-            self._inference_graph(
-                token_idx=token_idx,
-                keys=self._keys_buffers,
-                values=self._values_buffers,
-                token_positions=self._token_positions,
-                next_positions=next_positions,
-                input_pos=self._input_pos,
-                max_seq_length=self._max_seq_length,
-            )
+        cat_mode = self._current_length < self.cache_length
+        (
+            logits,
+            self._keys_buffers,
+            self._values_buffers,
+            self._token_positions,
+        ) = self._inference_graph[cat_mode](
+            token_idx=token_idx,
+            keys=self._keys_buffers,
+            values=self._values_buffers,
+            token_positions=self._token_positions,
+            next_positions=next_positions,
+            input_pos=self._input_pos,
+            max_seq_length=self._max_seq_length,
         )
         self._input_pos[0] += 1
         self._pos_in_chunk += 1
-        if self._current_length < self.cache_length:
+        if cat_mode:
             self._current_length += 1
         return logits
 

@@ -347,7 +347,7 @@ def main(
     num_store_generated_samples: Optional[int],
     skip_eval: bool,
     use_old_metrics: Optional[bool],
-    fast_generate_chunk_size: Optional[int]
+    fast_generate_chunk_size: Optional[int],
 ) -> None:
     seed_everything(seed)
 
@@ -470,7 +470,10 @@ def main(
                 **sample_metric_kwargs,
             }
         fast_generate_chunk_size = _fast_generate_chunk_size
-        if fast_generate_chunk_size is None and eval_args.fast_generate_chunk_size is not None:
+        if (
+            fast_generate_chunk_size is None
+            and eval_args.fast_generate_chunk_size is not None
+        ):
             fast_generate_chunk_size = eval_args.fast_generate_chunk_size
         print(
             "Token generation parameters:\n"

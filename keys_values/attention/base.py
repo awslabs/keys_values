@@ -653,7 +653,11 @@ def eager_scaled_dot_product_attention(
         query32 = query.to(torch.float32)
         key32 = k_and_v.keys().to(torch.float32)
         attn_weights = attention_compute_scores(query32, key32) * scale_factor
-        attn_weights = do_softcapping(attn_weights, attention_logit_softcapping)
+        # Map NaN -> -infty, to support keys padding with NaN
+        attn_weights = torch.nan_to_num(
+            do_softcapping(attn_weights, attention_logit_softcapping),
+            nan=torch.finfo(attn_weights.dtype).min,
+        )
         if mask is not None:
             attn_weights = attn_weights + mask.to(torch.float32)
         attn_weights = F.softmax(attn_weights, dim=-1)
@@ -724,7 +728,7 @@ def scaled_dot_product_attention_in_blocks(
         _tmp_array = slice_as_flat(tmp_array, sz)
         # Attention weights -> `attn_weights_part`
         # Note: This creates a new matrix `attn_weights_part`, but this is
-        # much faster than a in-place operation
+        # much faster than an in-place operation
         attn_weights_part = sdpa_attention_weights(
             query=query[:, :, start:end, :].to(torch.float32),
             key=key32,

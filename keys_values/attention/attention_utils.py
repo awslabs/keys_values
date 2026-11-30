@@ -466,6 +466,8 @@ def sdpa_attention_weights(
     )
     assert bool_mask.shape == tmp_array.shape, (bool_mask.shape, tmp_array.shape)
     tmp_array[bool_mask] = minus_infinity(dtype=tmp_array.dtype)  # S
+    # Map NaN -> -infty, to support keys padding with NaN
+    tmp_array = torch.nan_to_num(tmp_array, nan=torch.finfo(tmp_array.dtype).min)
     # This creates an extra copy, but is much faster than `softmax_in_place`
     return tmp_array.softmax(dim=-1)  # f(S)
 

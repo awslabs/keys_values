@@ -78,7 +78,9 @@ def get_cos_sin_for_rope(
             mscale = extra_config.get("mscale")
             mscale_all_dim = extra_config.get("mscale_all_dim")
             if mscale and mscale_all_dim:
-                attention_scaling = yarn_get_mscale(factor, mscale) / yarn_get_mscale(factor, mscale_all_dim)
+                attention_scaling = yarn_get_mscale(factor, mscale) / yarn_get_mscale(
+                    factor, mscale_all_dim
+                )
             elif mscale_all_dim:
                 attention_scaling = yarn_get_mscale(factor, mscale_all_dim)
             elif mscale:
@@ -86,17 +88,23 @@ def get_cos_sin_for_rope(
             # else: attention_scaling remains 1.0
 
             # Create two frequency sets: extrapolation (unscaled) and interpolation (scaled)
-            pos_freqs = base ** (torch.arange(0, n_elem, 2, device=device).float() / n_elem)
+            pos_freqs = base ** (
+                torch.arange(0, n_elem, 2, device=device).float() / n_elem
+            )
             theta_extrapolation = 1.0 / pos_freqs
             theta_interpolation = 1.0 / (factor * pos_freqs)
 
             # Find correction range based on rotation counts
             # Inverse dimension formula to find dimension based on number of rotations
             def find_correction_dim(num_rotations, dim, base_val, max_pos):
-                return (dim * math.log(max_pos / (num_rotations * 2 * math.pi))) / (2 * math.log(base_val))
+                return (dim * math.log(max_pos / (num_rotations * 2 * math.pi))) / (
+                    2 * math.log(base_val)
+                )
 
             low_dim = find_correction_dim(beta_fast, n_elem, base, original_max_seq_len)
-            high_dim = find_correction_dim(beta_slow, n_elem, base, original_max_seq_len)
+            high_dim = find_correction_dim(
+                beta_slow, n_elem, base, original_max_seq_len
+            )
 
             # Apply truncation if specified
             if extra_config.get("truncate", True):
@@ -129,11 +137,15 @@ def get_cos_sin_for_rope(
 
             wavelen = 2 * torch.pi / theta
             ratio = orig_context_len / wavelen
-            smooth_factor = (ratio - low_freq_factor) / (high_freq_factor - low_freq_factor)
+            smooth_factor = (ratio - low_freq_factor) / (
+                high_freq_factor - low_freq_factor
+            )
             smooth_factor = torch.clamp(smooth_factor, min=0.0, max=1.0)
 
             # Compute adjusted_theta without masked indexing
-            adjusted_theta = (1 - smooth_factor) * (theta / factor) + smooth_factor * theta
+            adjusted_theta = (1 - smooth_factor) * (
+                theta / factor
+            ) + smooth_factor * theta
             theta = adjusted_theta
         else:
             # Linear scaling fallback
@@ -155,7 +167,10 @@ def get_cos_sin_for_rope(
     # if rope_local_base_freq is given, have a separate rope value for local embedding
     # For now, we use default RoPE for local embedding
     if rope_local_base_freq is not None:
-        local_theta = 1.0 / (rope_local_base_freq ** (torch.arange(0, n_elem, 2, device=device).float() / n_elem))
+        local_theta = 1.0 / (
+            rope_local_base_freq
+            ** (torch.arange(0, n_elem, 2, device=device).float() / n_elem)
+        )
         local_idx_theta = torch.outer(seq_idx, local_theta)
         local_idx_theta = local_idx_theta.repeat(1, 2)
         if local_idx_theta.shape[-1] > n_elem > 1:
@@ -178,5 +193,3 @@ def apply_rope(
         if can_use_fused_rope(x, cos, sin):
             return fused_apply_rope(x, cos, sin)
     return apply_rope_litgpt(x=x, cos=cos, sin=sin)
-
-
