@@ -199,7 +199,9 @@ def setup(
             `True` for Helmet datasets, we use the old setup with
             "sub_exact_match" for the QA datasets (deprecated).
         fast_generate_chunk_size: Parameter for token generation. Overrides
-            what comes with the checkpoint.
+            what comes with the checkpoint or the setup.
+        time_generate_only: If `True`, we also log the time used for token
+            generation inference alone (not including prompt processing)
 
     """
     devices = parse_devices(devices)
@@ -370,6 +372,7 @@ def main(
         checkpoint_dir = _setup.get("checkpoint_dir")
         kv_cache = _setup.get("kv_cache")
         sdpa = _setup.get("sdpa")
+        _eval_args = _setup.get("eval")
         print(f"\n{prefix}out_dir = {out_dir}, model_type = {model_type}")
         if checkpoint_dir is None:
             tasks = _setup.get("eval_tasks")
@@ -470,6 +473,10 @@ def main(
         ):
             # Load from base model checkpoint
             eval_args = load_generation_config(base_checkpoint_dir, EvalArgs())
+        if _eval_args is not None:
+            # Arguments passed in setup overrule others
+            for k, v in _eval_args.items():
+                eval_args[k] = v
         if eval_args.sample_metric_kwargs is not None:
             sample_metric_kwargs = {
                 **eval_args.sample_metric_kwargs,
@@ -487,6 +494,10 @@ def main(
             f"top_k:       {sample_metric_kwargs['top_k']}\n"
             f"top_p:       {sample_metric_kwargs['top_p']}\n"
         )
+        if fast_generate_chunk_size is not None:
+            print(
+                f"eval.fast_generate_chunk_size: {fast_generate_chunk_size}"
+            )
 
         # Dataset
         _data_class_path = hyp_pars["data"]["class_path"]
