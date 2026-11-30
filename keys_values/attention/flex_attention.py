@@ -213,8 +213,9 @@ class FlexAttnManager:
         )
         result = self._entries.get(args)
         if result is None:
-            torch._dynamo.reset()
-            torch.compiler.reset()
+            if not torch.compiler.is_compiling():
+                torch._dynamo.reset()
+                torch.compiler.reset()
             block_mask = self._create_block_mask(
                 kv_len,
                 device,

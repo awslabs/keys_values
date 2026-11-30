@@ -495,9 +495,7 @@ def main(
             f"top_p:       {sample_metric_kwargs['top_p']}\n"
         )
         if fast_generate_chunk_size is not None:
-            print(
-                f"eval.fast_generate_chunk_size: {fast_generate_chunk_size}"
-            )
+            print(f"eval.fast_generate_chunk_size: {fast_generate_chunk_size}")
 
         # Dataset
         _data_class_path = hyp_pars["data"]["class_path"]

@@ -70,7 +70,6 @@ from keys_values.attention.base import (
     SDPA_IMPL_EAGER_NO_BLOCKS,
 )
 from keys_values.model import GPT, CausalSelfAttention
-from keys_values.pos_encoding import LinearPositionEncoding
 
 
 @torch.inference_mode()
