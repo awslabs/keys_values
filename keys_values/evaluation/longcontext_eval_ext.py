@@ -80,6 +80,7 @@ from keys_values.head_model_factory import HeadModelFactory
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.lora import Config as ConfigLoRA
 from keys_values.rope_utils import set_fused_rope_enabled
+from keys_values.tools.simple_timer import SimpleTimer
 from keys_values.utils import (
     flush_io_streams,
     VerbosityLevels,
@@ -141,6 +142,7 @@ def setup(
     skip_eval: bool = False,
     use_old_metrics: Optional[bool] = None,
     fast_generate_chunk_size: Optional[int] = None,
+    time_generate_only: bool = False,
 ) -> None:
     """Evaluate a range of checkpoints for several models on a test set
 
@@ -239,6 +241,7 @@ def setup(
         skip_eval,
         use_old_metrics,
         fast_generate_chunk_size,
+        time_generate_only,
     )
 
 
@@ -259,6 +262,7 @@ def setup_internal(
     skip_eval: bool,
     use_old_metrics: Optional[bool],
     fast_generate_chunk_size: Optional[int],
+    time_generate_only: bool,
 ) -> None:
     if num_store_generated_samples is None and skip_eval:
         raise ValueError(
@@ -318,6 +322,7 @@ def setup_internal(
         skip_eval=skip_eval,
         use_old_metrics=use_old_metrics,
         fast_generate_chunk_size=fast_generate_chunk_size,
+        time_generate_only=time_generate_only,
     )
 
     if Fabric.cuda_is_available():
@@ -348,6 +353,7 @@ def main(
     skip_eval: bool,
     use_old_metrics: Optional[bool],
     fast_generate_chunk_size: Optional[int],
+    time_generate_only: bool,
 ) -> None:
     seed_everything(seed)
 
@@ -621,6 +627,7 @@ def main(
             checkpoint_dir if eval_tasks is None else None,
             use_old_metrics,
             fast_generate_chunk_size,
+            time_generate_only,
         )
 
 
@@ -644,6 +651,7 @@ def eval_for_setup(
     checkpoint_dir: Optional[Path],
     use_old_metrics: Optional[bool],
     fast_generate_chunk_size: Optional[int],
+    time_generate_only: bool,
 ) -> None:
     # Test dataloader is over cross product of test dataset batches and
     # evaluation tasks
@@ -692,6 +700,7 @@ def eval_for_setup(
         num_store_generated_batches=num_store_generated_batches,
         skip_eval=skip_eval,
         ignore_index=ignore_index,
+        time_generate_only=time_generate_only,
     )
 
 
@@ -711,6 +720,7 @@ def eval_for_setup_internal(
     num_store_generated_batches: Optional[int],
     skip_eval: bool,
     ignore_index: int,
+    time_generate_only: bool,
 ) -> None:
     multiple_tasks = checkpoint_dir is None
     # Loop over test set batches
@@ -799,6 +809,10 @@ def eval_for_setup_internal(
                 batch_idx = 0  # Reset
 
             t0 = time.perf_counter()
+            if time_generate_only:
+                generate_timer = SimpleTimer()
+            else:
+                generate_timer = None
             # One entry per batch dimension:
             input_ids = batch[INPUT_IDS_NAME]
             targets = batch["targets"]
@@ -818,13 +832,14 @@ def eval_for_setup_internal(
                     prompts,
                     raw_targets,
                     return_samples=store_generated_batch,
+                    generate_timer=generate_timer,
                 )
                 metric_values = metric_values[metric_name]
             eval_time = time.perf_counter() - t0
-            print_with_rank_and_timestamp(
-                f"Batch {batch_name}: {metric_name} = {metric_values.mean().item():.3f}, eval_time = {eval_time * 1000:.2f} ms",
-                Fabric.rank(),
-            )
+            msg = f"Batch {batch_name}: {metric_name} = {metric_values.mean().item():.3f}, eval_time = {eval_time:.3f} s"
+            if time_generate_only:
+                msg += f" (gen_only_time = {generate_timer.cum_seconds():.3f} s)"
+            print_with_rank_and_timestamp(msg, Fabric.rank())
             flush_io_streams()
             if not skip_eval:
                 print(f"Storing to {eval_metrics_path}")

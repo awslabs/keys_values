@@ -32,6 +32,7 @@ from keys_values.evaluation.evaluation import (
 )
 from keys_values.generate.base import batched_generate_fn
 from keys_values.generate.single_token import SingleTokenLongContextInference
+from keys_values.tools.simple_timer import SimpleTimer
 
 METRICS_FOR_HELMET_TASKS = {
     "banking77": "exact_match",
@@ -228,6 +229,7 @@ class SampleBasedMetricsEvaluator:
         prompts: torch.Tensor,
         targets: List[TargetType],
         return_samples: bool = False,
+        generate_timer: Optional[SimpleTimer] = None,
     ) -> Tuple[Dict[str, torch.Tensor], Optional[List[str]]]:
         """
         Computes metric values for data case `(input_ids, targets)`. The
@@ -272,6 +274,7 @@ class SampleBasedMetricsEvaluator:
                     ignore_index=self._eos_id,
                     sample_args=self.sample_kwargs,
                     stop_tokens=([self._eos_id],),
+                    generate_timer=generate_timer,
                 )
             ),
             dim=-1,

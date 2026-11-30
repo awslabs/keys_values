@@ -29,6 +29,7 @@ from keys_values.generate.single_token import (
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.model import GPT
+from keys_values.tools.simple_timer import SimpleTimer
 
 
 def _single_token_logits(
@@ -238,6 +239,7 @@ def batched_generate_fn(
     return_logprobs: bool = False,
     no_inference_mode: bool = False,
     input_pos: Optional[int] = None,
+    generate_timer: Optional[SimpleTimer] = None,
 ) -> Iterator[torch.Tensor]:
     """Generate tokens for a batch of prompts. The prompts are given as token
     IDs, or, if they have been processed already, as the logits for their final
@@ -266,6 +268,7 @@ def batched_generate_fn(
             deallocate_cache_buffers=deallocate_cache_buffers,
             return_logprobs=return_logprobs,
             input_pos=input_pos,
+            generate_timer=generate_timer,
         )
 
 
@@ -280,6 +283,7 @@ def _batched_generate_impl(
     deallocate_cache_buffers: bool = True,
     return_logprobs: bool = False,
     input_pos: Optional[int] = None,
+    generate_timer: Optional[SimpleTimer] = None,
 ) -> Iterator[torch.Tensor]:
     """
     Generates tokens for a batch of prompts. The prompts are given in one of
@@ -403,6 +407,8 @@ def _batched_generate_impl(
     )
 
     # Generation loop: One token per iteration
+    if generate_timer is not None:
+        generate_timer.start()
     tokens = None
     for current_idx in range(max_returned_tokens):
         if current_idx == 0:
@@ -451,15 +457,23 @@ def _batched_generate_impl(
             logp_out = torch.where(
                 stopped_mask, torch.zeros_like(step_logps), step_logps
             ).view(-1, 1)
+            if generate_timer is not None:
+                generate_timer.stop()
             yield token_out, logp_out, active.view(-1, 1)
         else:
+            if generate_timer is not None:
+                generate_timer.stop()
             yield token_out
         for batch_idx in stop_dims:
             has_stopped[batch_idx] = True
             stopped_mask[batch_idx] = True
         if all(has_stopped):
             break
+        if generate_timer is not None:
+            generate_timer.start()
 
+    if generate_timer is not None and generate_timer.is_running():
+        generate_timer.stop()
     if deallocate_cache_buffers:
         deallocate_kv_cache_buffers_of_model(gpt_model)
 
