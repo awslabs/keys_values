@@ -109,8 +109,10 @@ HF_HUB_DISABLE_XET=1 litgpt download Qwen/Qwen3-1.7B
 
 ## 2. One run = one GPU
 
-The driver is single-device. Pin it with `CUDA_VISIBLE_DEVICES=<N>`; eight
-independent processes on a p4d is the intended way to use the machine, e.g.
+The driver is single-device by default (`--distributed` spreads one run over
+several GPUs, see section 4). Pin a single-device run with
+`CUDA_VISIBLE_DEVICES=<N>`; eight independent processes on a p4d is the
+intended way to use the machine, e.g.
 
 ```bash
 for g in 0 1 2 3 4 5 6 7; do
@@ -267,7 +269,115 @@ eval passes is one to two weeks per run; A100s should be somewhat faster.
   grows to ~8 GB (4B) / ~16 GB (8B). Step and eval time grow with cutoff and
   model size; plan for multi-week runs at 64k.
 
-## 4. Runs we want
+## 4. Multi-GPU (data parallel)
+
+`--distributed` runs one GRPO run over N GPUs of one machine: rank r of N
+runs micro-batches r, r+N, ... of every step (the same problems, in the same
+order, as the single-GPU loop), the gradients are summed across ranks before
+the optimizer step, and every rank applies the identical update. Launch with
+`torchrun`, one process per GPU; the H2O K=16384 arm of the recipe on four
+GPUs is
+
+```bash
+torchrun --standalone --nproc_per_node 4 examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --seed 1 --out-dir ~/runs/aa3z32k_h2o16384_s1 --distributed
+```
+
+`--standalone` and `--nproc_per_node` are torchrun options; `--distributed`
+is the only new driver flag. Design and rationale: `docs/rl/DATA_PARALLEL_PLAN.md`.
+
+- `--prompts-per-update` must be divisible by `--nproc_per_node`. Otherwise
+  the driver stops before any download with
+  `--prompts-per-update (P) must be divisible by the world size (N)`. With
+  N = PPU (4 in the recipe) each rank runs one micro-batch per step and the
+  step takes about as long as its longest rollout instead of the sum of four.
+- Memory per GPU is what one single-GPU run uses (full model copy, own KV
+  caches, own optimizer state): ~22 GiB for H2O K=16384 with
+  `--grad-micro-batch 2`, ~32 GiB dense, for 1.7B at 32k.
+- Rank 0 alone prints the start-up and `step` lines (redirect stdout to
+  `job.log` as in section 2) and writes `history.json`, `final.pt` and, with
+  `--save-intermediate`, `step<N>.pt`. The step line and `history.json` keys
+  are those of section 2; `sec` on rank 0 includes the wait for the slowest
+  rank, so it is the true step time. Two keys are appended to every step
+  entry in all modes: `problems` (record ids in micro-batch order) and
+  `prompt_rewards` (per-prompt mean reward in the same order).
+- Eval runs on rank 0 only. The other ranks poll `out_dir/eval_done_<step>`
+  every 60 s (`eval_done_0` for the step-0 eval) and start the next step when
+  it appears; rank 0 deletes stale markers at start-up. Eval hours therefore
+  do not shrink with N (sharded eval is phase 2 of the plan, pending). The
+  final eval runs after the process group is closed, so it needs no marker.
+- Rollout seeds: with `world_size > 1` the sampler is reseeded before every
+  rollout with `seed * 1_000_003 + step * 8191 + micro`, where `micro` is
+  the global micro-batch index, so ranks sample different completions and a
+  given `(seed, step, micro)` reproduces regardless of N. A single-process
+  run keeps today's RNG stream (one `torch.manual_seed(--seed)` at start-up)
+  unless `KV_GRPO_SEED_PER_PROMPT=1` is set, which applies the same reseed
+  rule and makes its rollouts comparable with an N-GPU run.
+- The collectives (gradient all-reduce, metrics gather) have a 6 h timeout
+  instead of NCCL's 10 min: ranks reach them hours apart when one group runs
+  to 30k tokens while another stops at 8k. The eval wait is a file poll, not
+  a collective, so a 15-30 h eval never sits inside a timeout.
+- `--eval-only` cannot be combined with `--distributed`.
+
+### GPU smoke test
+
+Both checks use the recipe's `$COMMON` from section 3; the flags given after
+it override its `--steps 200` (argparse keeps the last value).
+
+(i) N=1 under torchrun is bitwise the plain single-GPU run:
+
+```bash
+torchrun --standalone --nproc_per_node 1 examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --steps 2 --eval-every 100 --skip-initial-eval --seed 1 \
+  --out-dir ~/runs/dp_n1_dist --distributed
+CUDA_VISIBLE_DEVICES=0 python examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --steps 2 --eval-every 100 --skip-initial-eval --seed 1 \
+  --out-dir ~/runs/dp_n1_plain
+python - <<'EOF'
+import json, torch, os
+d, p = os.path.expanduser("~/runs/dp_n1_dist"), os.path.expanduser("~/runs/dp_n1_plain")
+hd, hp = json.load(open(f"{d}/history.json")), json.load(open(f"{p}/history.json"))
+for a, b in zip([e for e in hd if "reward" in e], [e for e in hp if "reward" in e]):
+    assert all(a[k] == b[k] for k in ("reward", "mean_len", "grad_peak_device_mib", "problems")), (a, b)
+sd, sp = torch.load(f"{d}/final.pt", map_location="cpu"), torch.load(f"{p}/final.pt", map_location="cpu")
+assert sd.keys() == sp.keys() and all(torch.equal(sd[k], sp[k]) for k in sd), "final.pt differs"
+print("N=1 bitwise OK")
+EOF
+```
+
+(ii) N=4 against N=1 with the same per-prompt rollout seeds on both:
+
+```bash
+KV_GRPO_SEED_PER_PROMPT=1 CUDA_VISIBLE_DEVICES=0 python examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --prompts-per-update 4 --steps 2 --eval-every 100 --skip-initial-eval --seed 1 \
+  --out-dir ~/runs/dp_smoke_n1
+KV_GRPO_SEED_PER_PROMPT=1 torchrun --standalone --nproc_per_node 4 examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --prompts-per-update 4 --steps 2 --eval-every 100 --skip-initial-eval --seed 1 \
+  --out-dir ~/runs/dp_smoke_n4 --distributed
+python - <<'EOF'
+import json, os
+h = {n: [e for e in json.load(open(os.path.expanduser(f"~/runs/dp_smoke_{n}/history.json"))) if "reward" in e] for n in ("n1", "n4")}
+s1, s4 = h["n1"][0], h["n4"][0]
+assert s1["problems"] == s4["problems"] and s1["prompt_rewards"] == s4["prompt_rewards"] and s1["mean_len"] == s4["mean_len"], (s1, s4)
+t1, t4 = h["n1"][1], h["n4"][1]
+assert t1["problems"] == t4["problems"], (t1["problems"], t4["problems"])
+print("step 2 rewards", t1["prompt_rewards"], t4["prompt_rewards"])
+print("speedup", [a["sec"] / b["sec"] for a, b in zip(h["n1"], h["n4"])])
+EOF
+```
+
+Step 1 must agree exactly on `problems`, `prompt_rewards` and `mean_len`
+(same weights, same seeds per prompt). After step 1 the weights differ by
+the rounding of the bf16 all-reduce, so step 2 must agree on `problems` and
+its rewards agree within sampling noise, not bitwise. The `sec` ratio is the
+measured speedup (expect 3-4x when the four groups have similar lengths).
+
+## 5. Runs we want
 
 | priority | run | GPU memory |
 |---|---|---|
@@ -280,7 +390,7 @@ eval passes is one to two weeks per run; A100s should be somewhat faster.
 Do not rerun 1.7B H2O K=8192 at the 32k cutoff: it is known to fail. The
 seed-0 runs of the first two rows are ours; start your seeds at 1.
 
-## 5. Sending results back
+## 6. Sending results back
 
 Only `history.json` and `job.log` are needed (skip `final.pt` unless asked):
 
@@ -291,7 +401,7 @@ tar czf aa3z32k_dense_s1.tgz -C ~/runs aa3z32k_dense_s1 --exclude='*.pt'
 Share the tarball, or `aws s3 cp` it to a bucket we will give you. A partial
 run is still useful: `history.json` is rewritten after every step.
 
-## 6. Known issues
+## 7. Known issues
 
 - **Upstream issue #159** (FlashInfer decode without attention weights
   crashes for GQA group sizes outside {1,2,3,4,6,8}): hits the *dense* arm

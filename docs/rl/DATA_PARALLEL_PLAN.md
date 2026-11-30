@@ -1,5 +1,44 @@
 # Data-parallel GRPO: plan
 
+## Status
+
+Implemented (branch `rl-longproc`, phase 1 of (f)):
+
+- `keys_values/rl/runtime.py::Distributed` next to `SingleDevice` (same
+  interface; `SingleDevice` has no-op `barrier`, `all_reduce_grads_`,
+  `broadcast_params_`, `all_gather_object`, `close`, so the driver has one
+  code path). NCCL on cuda, gloo on cpu, 6 h collective timeout.
+- `examples/rl/grpo_rlvr.py --distributed`: torchrun launch, static
+  micro-batch split, SUM all-reduce with `grad_scale = 1/PPU` unchanged,
+  rank-0 output, done-file eval wait. Run guide:
+  `docs/rl/RUNNING_RL.md` section 4.
+- `test/rl/grpo/test_distributed.py`: CPU gloo tests at world sizes 1, 2
+  and 4 against the single-process gradient and metrics ((d).1).
+
+Deviations from the text below, as implemented:
+
+- Rollout seed: reseed before *every* rollout with
+  `rollout_seed(seed, step, micro) = seed * 1_000_003 + step * 8191 + micro`
+  over the global micro index, not once per step with `+ rank`. Active when
+  `world_size > 1` or `KV_GRPO_SEED_PER_PROMPT=1`; never otherwise, so the
+  single-process stream is unchanged ((a) below is updated).
+- Helpers live in `keys_values/rl/grpo/data_parallel.py`
+  (`local_micro_indices`, `rollout_seed`, `aggregate_step_metrics`); the
+  step-entry construction moved there so both paths share it.
+- `history.json` step entries gain `problems` (record ids in global micro
+  order) and `prompt_rewards` (per-micro mean reward) in all modes; the GPU
+  smoke in (d).3 compares them.
+- The step-0 eval is gated by `eval_done_0`; stale `eval_done_*` markers are
+  removed at start-up; the final eval runs after `barrier()` + `close()` on
+  every rank, with no marker.
+- `--eval-only` together with `--distributed` raises.
+
+Pending: the GPU smoke on a p4d ((d).2 and (d).3; commands in
+`docs/rl/RUNNING_RL.md` section 4).
+
+Follow-ups, not started: phase 2 (sharded eval, (a) and (f).4) and phase 3
+(group split across ranks, (e) and (f).5).
+
 Goal: run one GRPO run (`examples/rl/grpo_rlvr.py`) over N GPUs of one p4d
 so that a step takes about as long as its longest rollout instead of the sum
 of four. The recipe, the gradient, and the single-GPU path do not change.
@@ -60,12 +99,17 @@ torchrun --standalone --nproc_per_node 4 examples/rl/grpo_rlvr.py $COMMON \
   broadcast.
 - Sampling seed. Today the driver calls `torch.manual_seed(args.seed)` once
   and every rollout draws from the global RNG (`litgpt.generate.base.sample`,
-  `torch.multinomial`). Under `--distributed` with `world_size > 1`, reseed at
-  the start of every step with `torch.manual_seed(seed * 1_000_003 + step * 8191
-  + rank)` so rollouts differ across ranks. With `world_size == 1` do not
-  reseed: the stream is then the single-GPU stream, which makes the N=1 check
-  in (d) bitwise. Problem order (`random.Random(args.seed).shuffle(...)`) is
-  independent of this and identical on every rank.
+  `torch.multinomial`). Implemented rule: when `world_size > 1`, or when
+  `KV_GRPO_SEED_PER_PROMPT=1` is set, reseed immediately before every rollout
+  with `torch.manual_seed(rollout_seed(seed, step, micro))`,
+  `rollout_seed = seed * 1_000_003 + step * 8191 + micro`, where `micro` is
+  the global micro index. Ranks differ automatically (disjoint micro sets)
+  and a given `(seed, step, micro)` reproduces regardless of N, so N=2 and
+  N=4 runs are comparable. Never reseed otherwise: without the knob a
+  single-process run (with or without `--distributed`) keeps today's stream,
+  which makes the N=1 check in (d) bitwise. Problem order
+  (`random.Random(args.seed).shuffle(...)`) is independent of this and
+  identical on every rank.
 - Rank 0 only: the step line, `history.json`, `final.pt`, `step<N>.pt`,
   `eval_model`. Other ranks wait for the eval outside NCCL: rank 0 writes
   `out_dir / f"eval_done_{step}"` when `eval_model` returns, the others poll
@@ -73,6 +117,13 @@ torchrun --standalone --nproc_per_node 4 examples/rl/grpo_rlvr.py $COMMON \
   `dist.barrier()` here: a 32k AIME eval takes 15-30 h (`--skip-initial-eval`
   help in the driver), far past any sane NCCL timeout, and a barrier is a
   NCCL collective that would time out and kill the job at the first eval.
+  The step-0 eval (without `--skip-initial-eval`) is gated the same way with
+  `eval_done_0`, so step 1 cannot start on the other ranks while rank 0
+  still evaluates; rank 0 deletes stale `eval_done_*` files at start-up so
+  a reused `--out-dir` cannot let the pollers skip a wait. The final eval
+  needs no marker: after the last step every rank calls `barrier()` then
+  `close()` (destroys the process group), the non-main ranks return, and
+  rank 0 writes `final.pt`, evaluates and writes `history.json` alone.
   Phase 2: shard eval problems round-robin (`recs[rank::world_size]` inside
   `eval_model`), every rank writes `eval_done_{step}_{rank}`, polls for all
   N files, then `all_gather_object` the per-problem `scores`, `lengths`,
@@ -182,9 +233,13 @@ driver has one code path.
 3. N=4 vs 1 on a p4d, 2 steps, same seeds. The per-rank reseed makes the
    rollouts differ by design, so for this smoke the env var
    `KV_GRPO_SEED_PER_PROMPT=1` (same style as `KV_DEBUG_ANNOTATIONS`) reseeds
-   before every rollout with `(seed, step, micro)` on both runs; then the 8
-   rewards per prompt (`step_raw`) and `mean_len` must be identical and
-   `final.pt` must agree to all-reduce rounding. `sec` is the measured
+   before every rollout with `(seed, step, micro)` on both runs. Identity
+   holds for step 1 only: its `problems`, `prompt_rewards` and `mean_len` in
+   `history.json` must be identical (same weights, same seed per prompt).
+   After step 1 the weights differ by the rounding of the bf16 all-reduce
+   against the single process's sequential accumulation, so step 2 must
+   agree on `problems` and its rewards agree within sampling noise, not
+   bitwise; `final.pt` agrees to that rounding. `sec` is the measured
    speedup.
 
 ## (e) Expected speedup and limits
