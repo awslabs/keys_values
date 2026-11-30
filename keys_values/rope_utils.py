@@ -16,8 +16,6 @@ from typing import Union
 
 import torch
 
-from litgpt.model import yarn_get_mscale
-
 from litgpt.model import apply_rope as apply_rope_litgpt
 
 # Opt-in fused Triton RoPE. Toggled via `set_fused_rope_enabled(True)` during
@@ -31,6 +29,13 @@ ContextWidthType = Union[int, torch.Tensor]
 def set_fused_rope_enabled(enabled: bool):
     global _USE_FUSED_ROPE
     _USE_FUSED_ROPE = enabled
+
+
+# ROPE: YaRN (Yet another RoPE extensioN) scaling function for extended context
+def yarn_get_mscale(scale=1, mscale=1):
+    if scale <= 1:
+        return 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
 
 
 def get_cos_sin_for_rope(
