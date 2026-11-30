@@ -15,12 +15,14 @@ from functools import partial
 from typing import Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from keys_values.config import Config
 from keys_values.attention.attention_utils import (
     range_from_input_pos,
     InputPosType,
 )
+from keys_values.attention.attention_utils import minus_infinity
 from keys_values.attention.base import (
     MultiHeadSelfAttention,
     DefaultKeysAndValues,
@@ -46,9 +48,10 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
     token inference graph in :class:`SingleTokenFastInferenceDriver`. What is
     special here:
 
-    - `input_pos >= cache_length`: The cache must be full. We cannot update
-      cache buffers by extending them, because their shapes need to remain the
-      same.
+    - `input_pos > 0`: A prompt must have been processed. Note that we support
+      `input_pos < cache_length` (cache not yet full), in which case `keys`
+      must be set to minus infinity for slots `>= input_pos` in order for things
+      to work out.
     - :meth:`forward` can be called once only, with the chunk size given by
       `next_positions` (for single token inference, this is 1).
     - KV buffers represented by specific tensors: `_orig_keys`, `_orig_values`
@@ -74,9 +77,9 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         batch_size, n_query_groups, cache_length, head_size = keys.shape
         assert n_query_groups == config.n_query_groups
         assert head_size == config.head_size
-        if not torch.compiler.is_compiling() and input_pos.item() < cache_length:
+        if not torch.compiler.is_compiling() and input_pos.item() <= 0:
             raise ValueError(
-                f"input_pos = {input_pos.item()}, must be >= cache_length = {cache_length}"
+                f"input_pos = {input_pos.item()}, must be positive"
             )
         assert input_pos.ndim == 1 and input_pos.numel() == 1
         super().__init__(
@@ -155,7 +158,10 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         num = token_idx.shape[-1]
         index = self._next_positions
 
-        # "scatter" update of KV cache buffers
+        # Update of KV cache buffers
+        # This covers both the "scatter" case (cache full) and the "cat" case.
+        # For the latter, `_orig_keys` are filled with minus infinity on the
+        # right for masking.
         if index.shape[-1] > num:
             assert index.shape[-1] == num + 1, (index.shape, num)
             positions = index[..., num:]
@@ -255,7 +261,6 @@ def single_token_forward(
     assert config.n_layer == n_layer
     # Create replacement KV caches
     orig_kv_caches = model.get_kv_caches()
-    cache_length = orig_kv_caches[0].cache_length
     kv_caches = [
         SingleTokenInferenceKVCache(
             config=config,
@@ -353,6 +358,18 @@ class SingleTokenFastInferenceDriver:
     method once all protected ranges have been set. Normally, these ranges are
     set with the first prefill call, so during prompt processing, so that the
     KV cache can be used here. But in odd cases, this may fail.
+
+    The "cat" case (cache buffers not yet full):
+
+    We allow the cache buffers not to be full when :meth:`initialize` is called.
+    In this case, a chunk must end at `cache_length`. This case is tricky to
+    implement, because the input shapes for the compute graph must not change.
+    In fact, all input shapes depend on `cache_length`, not on the current buffer
+    length:
+
+    - `_keys_buffers, _values_buffers, _token_positions`: Length is `cache_length`
+    - We use masking: `keys_buffers` with minus infinity, `_values_buffers` with
+      zero.
     """
 
     def __init__(
@@ -372,6 +389,7 @@ class SingleTokenFastInferenceDriver:
         self._token_positions = None
         self._input_pos = None
         self._max_seq_length = None
+        self._current_length = None
         self._inference_graph = None
         if model.get_kv_caches()[0].batch_size is not None:
             # If KV caches are already initialized and allocated, we can compile
@@ -433,11 +451,32 @@ class SingleTokenFastInferenceDriver:
         tp_parts = []
         k_parts = []
         v_parts = []
+        # "cat" case if `diff > 0`: Needs padding
+        input_pos = kv_caches[0].input_pos
+        self._current_length = min(input_pos, self.cache_length)
+        diff = self.cache_length - self._current_length
         for cache in kv_caches:
-            tp_parts.append(cache.token_positions().unsqueeze(0))
+            _tp = cache.token_positions()
+            if diff > 0:
+                _tp = torch.cat(
+                    (
+                        _tp,
+                        torch.arange(input_pos, self.cache_length, device=_tp.device, dtype=_tp.dtype),
+                    ),
+                    dim=-1,
+                )
+            tp_parts.append(_tp.unsqueeze(0))
             k_and_v = cache.get_keys_values()
-            k_parts.append(k_and_v.keys().unsqueeze(0))
-            v_parts.append(k_and_v.values().unsqueeze(0))
+            _k = k_and_v.keys()
+            _v = k_and_v.values()
+            if diff > 0:
+                minus_inf = minus_infinity(_k.dtype)
+                _k = F.pad(_k, (0, 0, 0, diff), "constant", minus_inf)
+                _v = F.pad(_k, (0, 0, 0, diff), "constant", 0.0)
+            assert _k.shape[2] == self.cache_length, (_k.shape, self.cache_length)
+            assert _v.shape[2] == self.cache_length, (_v.shape, self.cache_length)
+            k_parts.append(_k.unsqueeze(0))
+            v_parts.append(_v.unsqueeze(0))
         self._token_positions = torch.cat(tp_parts, dim=0)
         self._keys_buffers = torch.cat(k_parts, dim=0)
         self._values_buffers = torch.cat(v_parts, dim=0)
@@ -445,18 +484,22 @@ class SingleTokenFastInferenceDriver:
         ind_kwargs = dict(dtype=tp1.dtype, device=tp1.device)
         if self._input_pos is None:
             self._input_pos = torch.zeros((1,), **ind_kwargs)
-        self._input_pos[0] = kv_caches[0].input_pos
+        self._input_pos[0] = input_pos
         if self._max_seq_length is None:
             self._max_seq_length = torch.zeros((1,), **ind_kwargs)
         self._max_seq_length[0] = self.model.max_seq_length
 
     def _set_next_positions(self):
         """
-        Sets `_next_positions` and `_input_pos` from current caches
+        Sets `_next_positions` from current caches.
 
         """
+        # Must not extend beyond cache length:
+        num = self.chunk_size
+        if self._current_length < self.cache_length:
+            num = min(num, self.cache_length - self._current_length)
         parts = [
-            cache.next_positions_ext(self.chunk_size).clone().unsqueeze(0)
+            cache.next_positions_ext(num).clone().unsqueeze(0)
             for cache in self.model.get_kv_caches()
         ]
         shapes = {tuple(p.shape) for p in parts}
@@ -537,11 +580,19 @@ class SingleTokenFastInferenceDriver:
         )
         self._input_pos[0] += 1
         self._pos_in_chunk += 1
+        if self._current_length < self.cache_length:
+            self._current_length += 1
         return logits
 
     @property
     def num_tokens_left_in_chunk(self) -> int:
-        return self.chunk_size - self._pos_in_chunk
+        assert self._token_positions is not None
+        result = self.chunk_size - self._pos_in_chunk
+        if self._current_length < self.cache_length:
+            result = min(result, self.cache_length - self._current_length)
+        # Cap by number of pre-computed positions remaining (may be < chunk_size in cat mode)
+        result = min(result, self._next_positions.shape[-1] - self._pos_in_chunk)
+        return result
 
     def update(self, token_idx: torch.Tensor):
         """
@@ -583,11 +634,6 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
     """
     Wraps :class:`SingleTokenFastInferenceDriver`. The driver object is
     created here.
-
-    If the prompt passed to :meth:`process_prompt` is shorter than the cache
-    length, :meth:`inference_for_token` is using the default (slow) forward
-    until the cache is full. This is because :class:`SingleTokenFastInferenceDriver`
-    can only be used once the cache is full.
     """
 
     def __init__(
@@ -603,39 +649,25 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         )
         self._recreate_graph = recreate_graph
         self._token_idx_since_last_update = None
-        self._current_length = None
-        self._cache_length = model.gpt_model.get_kv_caches()[0].cache_length
-        self._driver_is_initialized = None
 
     @property
     def model(self) -> LongContextInferenceModel:
         return self._model
 
     def _initialize_driver(self):
-        if not self._driver_is_initialized and self._current_length >= self._cache_length:
-            self._driver.initialize(recreate_graph=self._recreate_graph)
-            self._token_idx_since_last_update = []
-            self._driver_is_initialized = True
+        self._driver.initialize(recreate_graph=self._recreate_graph)
+        self._token_idx_since_last_update = []
 
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
         logits = self._model(prompt, targets=None)
-        self._current_length = min(prompt.shape[-1], self._cache_length)
-        self._driver_is_initialized = False
         self._initialize_driver()
         return logits
 
     def inference_for_token(self, token_idx: torch.Tensor) -> torch.Tensor:
-        if self._driver_is_initialized is None:
-            raise IndexError("Must call 'process_prompt' first")
-        self._initialize_driver()
-        if not self._driver_is_initialized:
-            self._current_length += 1
-            return self._model.gpt_model(token_idx)
-        else:
-            if self._driver.num_tokens_left_in_chunk == 0:
-                self.update_model_with_remaining_tokens()
-            self._token_idx_since_last_update.append(token_idx)
-            return self._driver.forward(token_idx)
+        if self._driver.num_tokens_left_in_chunk == 0:
+            self.update_model_with_remaining_tokens()
+        self._token_idx_since_last_update.append(token_idx)
+        return self._driver.forward(token_idx)
 
     def update_model_with_remaining_tokens(self):
         """

@@ -384,10 +384,23 @@ may run fast, but token generation is typically quite slow. For each token, we
 need a forward pass through the entire model. Worse, the score values of the policy
 need to be updated in all layers, using an SDPA kernel returning attention weights.
 
-Single-token inference for token generation can be sped up by a lot by setting
+Single-token inference for token generation can be sped up a lot by setting
 `--eval.fast_generate_chunk_size 128` (say). In this case:
 
-* HIER!
+* Tokens are internally generated in chunks of length 128. Within each chunk,
+  inference for a single new token uses a compiled graph for the complete
+  forward pass over all layers.
+* Single token inference within a chunk does not use the KV cache policy to make
+  eviction decisions. In fact, they are taken for the whole chunk at the start.
+  This is much the same as a given prompt is processed in chunks. Not using the
+  cache policy for each step renders the compiled graph as simple as possible,
+  using the simplest SDPA kernel even for advanced policies like H2O.
+* Only when starting a new chunk, we update the KV caches properly and use their
+  policies to make decisions for the next chunk.
+
+The fast generation chunk size is set by `--eval.fast_generate_chunk_size X`. In
+principle, larger values can lead to more speed-up, but outcomes can differ more
+from the default way of single token inference.
 
 
 ## Long Context Fine-tuning
