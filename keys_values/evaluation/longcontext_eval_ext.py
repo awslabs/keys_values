@@ -476,7 +476,7 @@ def main(
         if _eval_args is not None:
             # Arguments passed in setup overrule others
             for k, v in _eval_args.items():
-                eval_args[k] = v
+                setattr(eval_args, k, v)
         if eval_args.sample_metric_kwargs is not None:
             sample_metric_kwargs = {
                 **eval_args.sample_metric_kwargs,
