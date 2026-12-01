@@ -70,7 +70,7 @@ def test_generate():
 
     with mock.patch("litgpt.generate.base.multinomial_num_samples_1", multinomial):
         out = generate.generate(
-            model=model,
+            inference_or_model=model,
             prompt=input_idx,
             max_returned_tokens=T + max_new_tokens,
             top_k=1,
@@ -136,14 +136,14 @@ def test_generate_different_results_with_different_top_p():
 
     torch.manual_seed(123)
     output1 = generate.generate(
-        model=model,
+        inference_or_model=model,
         prompt=input_idx,
         max_returned_tokens=20,
         top_p=1.0,
     )
     torch.manual_seed(123)
     output2 = generate.generate(
-        model=model,
+        inference_or_model=model,
         prompt=input_idx,
         max_returned_tokens=20,
         top_p=0.1,

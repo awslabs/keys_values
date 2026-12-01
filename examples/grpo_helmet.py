@@ -56,6 +56,7 @@ from keys_values.config import Config
 from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.data.load_helmet_dev_eval import load_helmet_dev_eval
 from keys_values.evaluation.metrics import rouge_n_f1, sub_exact_match
+from keys_values.generate.fast_infer import create_single_token_inference
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
@@ -105,6 +106,7 @@ def evaluate(
     eos_id,
     max_new,
     chunk_size,
+    fast_generate_chunk_size,
     fabric,
 ) -> float:
     """Greedy generation + sub_exact_match over held-out records."""
@@ -124,14 +126,17 @@ def evaluate(
             for kvc in gpt_model.get_kv_caches()
             if kvc is not None
         ]
-        inf = LongContextInferenceModel(
-            gpt_model,
-            head_model=None,
-            chunk_size=max(min([chunk_size] + caps), 1),
-            verbose=VerbosityLevels.NONE,
+        inference = create_single_token_inference(
+            model=LongContextInferenceModel(
+                gpt_model,
+                head_model=None,
+                chunk_size=max(min([chunk_size] + caps), 1),
+                verbose=VerbosityLevels.NONE,
+            ),
+            chunk_size=fast_generate_chunk_size,
         )
         comp = generate_completions(
-            model=inf,
+            inference=inference,
             prompt_ids=prompt,
             max_new_tokens=max_new,
             temperature=1.0,
@@ -199,6 +204,12 @@ def main() -> None:
         help="Force eager SDPA (needed for GQA group sizes FlashInfer rejects, e.g. Qwen-0.5B).",
     )
     p.add_argument("--access-token", default=None)
+    p.add_argument(
+        "--fast-generate-chunk-size",
+        type=int,
+        default=0,
+        help="Use fast single token inference with this chunk size",
+    )
     args = p.parse_args()
 
     if args.disable_flashinfer:
@@ -305,6 +316,7 @@ def main() -> None:
         eos_id,
         args.max_new_tokens,
         args.chunk_size,
+        args.fast_generate_chunk_size,
         fabric,
     )
     print(f"step 0 | eval_acc {acc0:.3f}")
@@ -364,6 +376,7 @@ def main() -> None:
                 eos_id,
                 args.max_new_tokens,
                 args.chunk_size,
+                args.fast_generate_chunk_size,
                 fabric,
             )
         with metrics_path.open("a") as f:

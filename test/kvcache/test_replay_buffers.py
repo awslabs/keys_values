@@ -182,7 +182,7 @@ def test_loss_after_replay(
         wrapper.switch_status(True)
         _ = list(
             batched_generate_fn(
-                model=model,
+                inference_or_model=model,
                 prompts=logits,
                 input_pos=inputs.shape[-1] - targets.shape[-1],
                 max_returned_tokens=8,
@@ -240,7 +240,7 @@ def test_generate_several_times(
             with mock.patch("keys_values.generate.base.batched_sample", forced_sample):
                 list(
                     batched_generate_fn(
-                        model=model,
+                        inference_or_model=model,
                         prompts=init_logits,
                         input_pos=inputs.shape[-1] - num_targets,
                         max_returned_tokens=num_targets,
@@ -305,7 +305,7 @@ def test_generate_old_new(
         with mock.patch("keys_values.generate.base.batched_sample", forced_sample):
             list(
                 batched_generate_fn(
-                    model=model,
+                    inference_or_model=model,
                     prompts=init_logits,
                     input_pos=inputs.shape[-1] - num_targets,
                     max_returned_tokens=num_targets,
@@ -346,7 +346,7 @@ def test_generate_old_new(
         with mock.patch("keys_values.generate.base.batched_sample", forced_sample):
             list(
                 batched_generate_fn(
-                    model=model2,
+                    inference_or_model=model2,
                     prompts=inputs[:, :-num_targets],
                     max_returned_tokens=num_targets,
                     sample_args={},

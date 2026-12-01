@@ -617,11 +617,12 @@ class EvalArgs(_EvalArgs):
 
     micro_batch_size: Optional[int] = None
     use_sample_metric: bool = False
-    sample_metric_max_generated_tokens: int = 20
+    sample_metric_max_generated_tokens: int = 128
     sample_metric_temperature: Optional[float] = None
     sample_metric_top_k: Optional[int] = None
     sample_metric_top_p: Optional[float] = None
     sample_metric_kwargs: Optional[Dict[str, Any]] = None
+    fast_generate_chunk_size: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.micro_batch_size is not None:
@@ -637,6 +638,8 @@ class EvalArgs(_EvalArgs):
             assert set(self.sample_metric_kwargs.keys()).issubset(
                 {"temperature", "top_k", "top_p"}
             )
+        if self.fast_generate_chunk_size is not None:
+            assert self.fast_generate_chunk_size > 0
 
     def update_sample_metric_kwargs(self) -> "EvalArgs":
         """

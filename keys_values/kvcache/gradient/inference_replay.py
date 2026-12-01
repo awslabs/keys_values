@@ -16,6 +16,7 @@ from typing import Optional, Dict, Tuple, List, Iterable, Any
 import torch
 
 from keys_values.attention import KeysAndValues
+from keys_values.attention.attention_utils import InputPosType
 from keys_values.config import Config
 from keys_values.kvcache.attn_weights import (
     AttnWeightsKVCache,
@@ -64,7 +65,7 @@ class InferenceReplayCacheMixin:
         self.token_chunk_pos = 0
 
     @property
-    def input_pos(self) -> int:
+    def input_pos(self) -> InputPosType:
         raise NotImplementedError
 
     @property
@@ -87,7 +88,7 @@ class InferenceReplayCacheMixin:
     def n_query_groups(self) -> int:
         raise NotImplementedError
 
-    def next_positions(self, num: int) -> torch.Tensor:
+    def next_positions_ext(self, num: int) -> torch.Tensor:
         kwargs = {"dtype": torch.int64, "device": self.device}
         if self.current_length < self.cache_length:
             assert num <= self.cache_length - self.current_length
@@ -180,7 +181,7 @@ class InferenceAttnWeightsReplayCache(AttnWeightsKVCache, InferenceReplayCacheMi
         self.replay_log = replay_log
 
     @property
-    def input_pos(self) -> int:
+    def input_pos(self) -> InputPosType:
         return super().input_pos
 
     @property
@@ -204,7 +205,10 @@ class InferenceAttnWeightsReplayCache(AttnWeightsKVCache, InferenceReplayCacheMi
         return super().n_query_groups
 
     def next_positions(self, num: int) -> torch.Tensor:
-        return InferenceReplayCacheMixin.next_positions(self, num)
+        return InferenceReplayCacheMixin.next_positions_ext(self, num)
+
+    def next_positions_ext(self, num: int) -> torch.Tensor:
+        return InferenceReplayCacheMixin.next_positions_ext(self, num)
 
     def _update(self, *args, **kwargs):
         pass
@@ -264,7 +268,7 @@ class InferenceDenseReplayCache(DenseKVCache, InferenceReplayCacheMixin):
         self.replay_log = replay_log
 
     @property
-    def input_pos(self) -> int:
+    def input_pos(self) -> InputPosType:
         return super().input_pos
 
     @property
@@ -287,8 +291,8 @@ class InferenceDenseReplayCache(DenseKVCache, InferenceReplayCacheMixin):
     def n_query_groups(self) -> int:
         return super().n_query_groups
 
-    def next_positions(self, num: int) -> torch.Tensor:
-        return InferenceReplayCacheMixin.next_positions(self, num)
+    def next_positions_ext(self, num: int) -> torch.Tensor:
+        return InferenceReplayCacheMixin.next_positions_ext(self, num)
 
     def _validate_token_idx(self, token_idx: torch.Tensor):
         InferenceReplayCacheMixin._validate_token_idx(self, token_idx)
@@ -329,7 +333,7 @@ class InferenceLastRecentlyInsertedReplayCache(
         self.replay_log = replay_log
 
     @property
-    def input_pos(self) -> int:
+    def input_pos(self) -> InputPosType:
         return super().input_pos
 
     @property
@@ -352,8 +356,8 @@ class InferenceLastRecentlyInsertedReplayCache(
     def n_query_groups(self) -> int:
         return super().n_query_groups
 
-    def next_positions(self, num: int) -> torch.Tensor:
-        return InferenceReplayCacheMixin.next_positions(self, num)
+    def next_positions_ext(self, num: int) -> torch.Tensor:
+        return InferenceReplayCacheMixin.next_positions_ext(self, num)
 
     def _validate_token_idx(self, token_idx: torch.Tensor):
         InferenceReplayCacheMixin._validate_token_idx(self, token_idx)
@@ -402,7 +406,7 @@ class InferenceSmartInitialLastRecentlyInsertedReplayCache(
         self.replay_log = replay_log
 
     @property
-    def input_pos(self) -> int:
+    def input_pos(self) -> InputPosType:
         return super().input_pos
 
     @property
@@ -425,8 +429,8 @@ class InferenceSmartInitialLastRecentlyInsertedReplayCache(
     def n_query_groups(self) -> int:
         return super().n_query_groups
 
-    def next_positions(self, num: int) -> torch.Tensor:
-        return InferenceReplayCacheMixin.next_positions(self, num)
+    def next_positions_ext(self, num: int) -> torch.Tensor:
+        return InferenceReplayCacheMixin.next_positions_ext(self, num)
 
     def _validate_token_idx(self, token_idx: torch.Tensor):
         InferenceReplayCacheMixin._validate_token_idx(self, token_idx)

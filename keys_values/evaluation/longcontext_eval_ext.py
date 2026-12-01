@@ -74,10 +74,13 @@ from keys_values.fused import (
     set_fused_swiglu_enabled,
     set_fused_rmsnorm_enabled,
 )
+from keys_values.generate.fast_infer import create_single_token_inference
+from keys_values.generate.single_token import SingleTokenLongContextInference
 from keys_values.head_model_factory import HeadModelFactory
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.lora import Config as ConfigLoRA
-from keys_values.pos_encoding import set_fused_rope_enabled
+from keys_values.rope_utils import set_fused_rope_enabled
+from keys_values.tools.simple_timer import SimpleTimer
 from keys_values.utils import (
     flush_io_streams,
     VerbosityLevels,
@@ -138,6 +141,8 @@ def setup(
     num_store_generated_samples: Optional[int] = None,
     skip_eval: bool = False,
     use_old_metrics: Optional[bool] = None,
+    fast_generate_chunk_size: Optional[int] = None,
+    time_generate_only: bool = False,
 ) -> None:
     """Evaluate a range of checkpoints for several models on a test set
 
@@ -193,6 +198,10 @@ def setup(
         use_old_metrics: If given, this overrides `data.use_old_metrics`. If
             `True` for Helmet datasets, we use the old setup with
             "sub_exact_match" for the QA datasets (deprecated).
+        fast_generate_chunk_size: Parameter for token generation. Overrides
+            what comes with the checkpoint or the setup.
+        time_generate_only: If `True`, we also log the time used for token
+            generation inference alone (not including prompt processing)
 
     """
     devices = parse_devices(devices)
@@ -233,6 +242,8 @@ def setup(
         num_store_generated_samples,
         skip_eval,
         use_old_metrics,
+        fast_generate_chunk_size,
+        time_generate_only,
     )
 
 
@@ -252,6 +263,8 @@ def setup_internal(
     num_store_generated_samples: Optional[int],
     skip_eval: bool,
     use_old_metrics: Optional[bool],
+    fast_generate_chunk_size: Optional[int],
+    time_generate_only: bool,
 ) -> None:
     if num_store_generated_samples is None and skip_eval:
         raise ValueError(
@@ -310,6 +323,8 @@ def setup_internal(
         num_store_generated_samples=num_store_generated_samples,
         skip_eval=skip_eval,
         use_old_metrics=use_old_metrics,
+        fast_generate_chunk_size=fast_generate_chunk_size,
+        time_generate_only=time_generate_only,
     )
 
     if Fabric.cuda_is_available():
@@ -339,6 +354,8 @@ def main(
     num_store_generated_samples: Optional[int],
     skip_eval: bool,
     use_old_metrics: Optional[bool],
+    fast_generate_chunk_size: Optional[int],
+    time_generate_only: bool,
 ) -> None:
     seed_everything(seed)
 
@@ -347,6 +364,7 @@ def main(
     data_class_path = None
     data_init_args = None
     data = None
+    _fast_generate_chunk_size = fast_generate_chunk_size
     for setup_no, _setup in enumerate(setups):
         prefix = f"Setup {setup_no}: "
         out_dir = Path(_setup["out_dir"])
@@ -354,6 +372,7 @@ def main(
         checkpoint_dir = _setup.get("checkpoint_dir")
         kv_cache = _setup.get("kv_cache")
         sdpa = _setup.get("sdpa")
+        _eval_args = _setup.get("eval")
         print(f"\n{prefix}out_dir = {out_dir}, model_type = {model_type}")
         if checkpoint_dir is None:
             tasks = _setup.get("eval_tasks")
@@ -454,17 +473,29 @@ def main(
         ):
             # Load from base model checkpoint
             eval_args = load_generation_config(base_checkpoint_dir, EvalArgs())
+        if _eval_args is not None:
+            # Arguments passed in setup overrule others
+            for k, v in _eval_args.items():
+                setattr(eval_args, k, v)
         if eval_args.sample_metric_kwargs is not None:
             sample_metric_kwargs = {
                 **eval_args.sample_metric_kwargs,
                 **sample_metric_kwargs,
             }
+        fast_generate_chunk_size = _fast_generate_chunk_size
+        if (
+            fast_generate_chunk_size is None
+            and eval_args.fast_generate_chunk_size is not None
+        ):
+            fast_generate_chunk_size = eval_args.fast_generate_chunk_size
         print(
             "Token generation parameters:\n"
             f"temperature: {sample_metric_kwargs['temperature']}\n"
             f"top_k:       {sample_metric_kwargs['top_k']}\n"
             f"top_p:       {sample_metric_kwargs['top_p']}\n"
         )
+        if fast_generate_chunk_size is not None:
+            print(f"eval.fast_generate_chunk_size: {fast_generate_chunk_size}")
 
         # Dataset
         _data_class_path = hyp_pars["data"]["class_path"]
@@ -604,6 +635,8 @@ def main(
             model_name,
             checkpoint_dir if eval_tasks is None else None,
             use_old_metrics,
+            fast_generate_chunk_size,
+            time_generate_only,
         )
 
 
@@ -626,6 +659,8 @@ def eval_for_setup(
     model_name: str,
     checkpoint_dir: Optional[Path],
     use_old_metrics: Optional[bool],
+    fast_generate_chunk_size: Optional[int],
+    time_generate_only: bool,
 ) -> None:
     # Test dataloader is over cross product of test dataset batches and
     # evaluation tasks
@@ -649,8 +684,13 @@ def eval_for_setup(
             sample_kwargs=sample_metric_kwargs,
         )
         print(f"Evaluation metric: {evaluator.metrics[0]}")
+        single_token_inference = create_single_token_inference(
+            model=model,
+            chunk_size=fast_generate_chunk_size,
+        )
     else:
         evaluator = None
+        single_token_inference = None
 
     # Loop over test set batches
     eval_for_setup_internal(
@@ -658,6 +698,7 @@ def eval_for_setup(
         data,
         test_dataloader,
         evaluator,
+        single_token_inference,
         eval_dir,
         tokenizer,
         out_dir,
@@ -668,6 +709,7 @@ def eval_for_setup(
         num_store_generated_batches=num_store_generated_batches,
         skip_eval=skip_eval,
         ignore_index=ignore_index,
+        time_generate_only=time_generate_only,
     )
 
 
@@ -676,6 +718,7 @@ def eval_for_setup_internal(
     data: DataModule,
     test_dataloader: EvaluationDataLoader,
     evaluator: Optional[SampleBasedMetricsEvaluator],
+    single_token_inference: Optional[SingleTokenLongContextInference],
     eval_dir: str,
     tokenizer: Tokenizer,
     out_dir: Path,
@@ -686,6 +729,7 @@ def eval_for_setup_internal(
     num_store_generated_batches: Optional[int],
     skip_eval: bool,
     ignore_index: int,
+    time_generate_only: bool,
 ) -> None:
     multiple_tasks = checkpoint_dir is None
     # Loop over test set batches
@@ -774,6 +818,10 @@ def eval_for_setup_internal(
                 batch_idx = 0  # Reset
 
             t0 = time.perf_counter()
+            if time_generate_only:
+                generate_timer = SimpleTimer()
+            else:
+                generate_timer = None
             # One entry per batch dimension:
             input_ids = batch[INPUT_IDS_NAME]
             targets = batch["targets"]
@@ -789,17 +837,18 @@ def eval_for_setup_internal(
                 prompts = input_ids[:, :prompt_len]
                 raw_targets = batch[TARGETS_STRINGS_NAME]
                 metric_values, generated_samples = evaluator(
-                    model,
+                    single_token_inference,
                     prompts,
                     raw_targets,
                     return_samples=store_generated_batch,
+                    generate_timer=generate_timer,
                 )
                 metric_values = metric_values[metric_name]
             eval_time = time.perf_counter() - t0
-            print_with_rank_and_timestamp(
-                f"Batch {batch_name}: {metric_name} = {metric_values.mean().item():.3f}, eval_time = {eval_time * 1000:.2f} ms",
-                Fabric.rank(),
-            )
+            msg = f"Batch {batch_name}: {metric_name} = {metric_values.mean().item():.3f}, eval_time = {eval_time:.3f} s"
+            if time_generate_only:
+                msg += f" (gen_only_time = {generate_timer.cum_seconds():.3f} s)"
+            print_with_rank_and_timestamp(msg, Fabric.rank())
             flush_io_streams()
             if not skip_eval:
                 print(f"Storing to {eval_metrics_path}")

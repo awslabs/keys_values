@@ -77,9 +77,6 @@ def test_quantized_loader_passes_dtype_and_loads_weights(
     assert create.call_args.kwargs["dtype"] == dtype
     assert model.gpt_model.max_seq_length == 96
     assert model.gpt_model.mha.pos_encoding.context_width == 96
-    assert model.gpt_model.mha.pos_encoding._cos.device.type == "cpu"
-    assert model.gpt_model.mha.pos_encoding._sin.device.type == "cpu"
-    assert model.gpt_model.mha.pos_encoding._cos.dtype == torch.float32
     assert model.gpt_model.transformer.wte.weight.dtype == dtype
     assert not model.gpt_model.transformer.wte.weight.is_inference()
     for cache in model.gpt_model.get_kv_caches():

@@ -70,7 +70,6 @@ from keys_values.attention.base import (
     SDPA_IMPL_EAGER_NO_BLOCKS,
 )
 from keys_values.model import GPT, CausalSelfAttention
-from keys_values.pos_encoding import LinearPositionEncoding
 
 
 @torch.inference_mode()
@@ -1736,22 +1735,3 @@ def test_load_legacy_state_dict():
 
     attention_2 = CausalSelfAttention(config=config, block_idx=0)
     attention_2.load_state_dict(state_dict)
-
-
-@pytest.mark.parametrize(("rotary_percentage", "final_dim"), ((0.75, 3), (0.25, 2)))
-@torch.inference_mode()
-def test_rope_cos_sin_shapes_if_rope_n_elem_is_odd(rotary_percentage, final_dim):
-    config = Config(
-        block_size=25,
-        padded_vocab_size=5,
-        n_layer=2,
-        n_head=4,
-        n_embd=16,
-        rotary_percentage=rotary_percentage,
-    )
-    model = GPT(config)
-    required_shape = (config.block_size, final_dim)
-    pos_encoding = model.mha.pos_encoding
-    assert isinstance(pos_encoding, LinearPositionEncoding)
-    assert pos_encoding._cos.shape == required_shape
-    assert pos_encoding._sin.shape == required_shape
