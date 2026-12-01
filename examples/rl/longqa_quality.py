@@ -46,6 +46,7 @@ from keys_values.rl.runtime import SingleDevice
 from keys_values.config import Config
 from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.evaluation.metrics import sub_exact_match
+from keys_values.generate.fast_infer import create_single_token_inference
 from keys_values.kvcache.factory import (
     KVCacheFactory,
     deallocate_kv_cache_buffers_of_model,
@@ -65,6 +66,7 @@ def eval_accuracy(
     dtype,
     max_new,
     chunk_size,
+    fast_generate_chunk_size,
     batch_size,
     tokenizer,
     pad_id,
@@ -108,14 +110,17 @@ def eval_accuracy(
             if kvc is not None
         ]
         eff_chunk = max(min([chunk_size] + caps), 1)
-        inf = LongContextInferenceModel(
-            gpt_model,
-            head_model=None,
-            chunk_size=eff_chunk,
-            verbose=VerbosityLevels.NONE,
+        inference = create_single_token_inference(
+            model=LongContextInferenceModel(
+                gpt_model,
+                head_model=None,
+                chunk_size=eff_chunk,
+                verbose=VerbosityLevels.NONE,
+            ),
+            chunk_size=fast_generate_chunk_size,
         )
         completions = generate_completions(
-            model=inf,
+            inference=inference,
             prompt_ids=prompt_ids,
             max_new_tokens=max_new,
             temperature=1.0,
@@ -151,6 +156,12 @@ def main() -> None:
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--access-token", default=None)
+    p.add_argument(
+        "--fast-generate-chunk-size",
+        type=int,
+        default=0,
+        help="Use fast single token inference with this chunk size",
+    )
     args = p.parse_args()
 
     budgets = [int(x) for x in args.h2o_budgets.split(",")]
@@ -195,6 +206,7 @@ def main() -> None:
             dtype,
             args.max_new_tokens,
             args.chunk_size,
+            args.fast_generate_chunk_size,
             args.batch_size,
             tokenizer,
             pad_id,

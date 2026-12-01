@@ -53,6 +53,7 @@ from keys_values.config import Config
 from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.data.load_helmet_dev_eval import load_helmet_dev_eval
 from keys_values.evaluation.metrics import rouge_n_f1, sub_exact_match
+from keys_values.generate.fast_infer import create_single_token_inference
 from keys_values.kvcache.factory import (
     KVCacheFactory,
     deallocate_kv_cache_buffers_of_model,
@@ -73,6 +74,7 @@ def eval_records(
     eos_id,
     max_new,
     chunk_size,
+    fast_generate_chunk_size,
     fabric,
 ):
     gpt_model.eval()
@@ -91,14 +93,17 @@ def eval_records(
             for kvc in gpt_model.get_kv_caches()
             if kvc is not None
         ]
-        inf = LongContextInferenceModel(
-            gpt_model,
-            head_model=None,
-            chunk_size=max(min([chunk_size] + caps), 1),
-            verbose=VerbosityLevels.NONE,
+        inference = create_single_token_inference(
+            model=LongContextInferenceModel(
+                gpt_model,
+                head_model=None,
+                chunk_size=max(min([chunk_size] + caps), 1),
+                verbose=VerbosityLevels.NONE,
+            ),
+            chunk_size=fast_generate_chunk_size,
         )
         comp = generate_completions(
-            model=inf,
+            inference=inference,
             prompt_ids=prompt,
             max_new_tokens=max_new,
             temperature=1.0,
@@ -136,6 +141,12 @@ def main() -> None:
     p.add_argument("--out", default=None)
     p.add_argument("--disable-flashinfer", action="store_true")
     p.add_argument("--access-token", default=None)
+    p.add_argument(
+        "--fast-generate-chunk-size",
+        type=int,
+        default=0,
+        help="Use fast single token inference with this chunk size",
+    )
     args = p.parse_args()
 
     if args.disable_flashinfer:
@@ -238,6 +249,7 @@ def main() -> None:
                 eos_id,
                 args.max_new_tokens,
                 args.chunk_size,
+                args.fast_generate_chunk_size,
                 fabric,
             )
             results[f"{name}/{cache_tag}"] = {"em": round(em, 4), "f1": round(f1, 4)}

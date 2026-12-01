@@ -389,6 +389,7 @@ def test_grpo_step_trains_lora_adapters():
         Config as ConfigLoRA,
         mark_only_lora_as_trainable,
     )
+    from keys_values.generate.single_token import DefaultSingleTokenInference
     from keys_values.long_context import LongContextInferenceModel
     from keys_values.rl.grpo.rollout import generate_completions
     from keys_values.utils import VerbosityLevels
@@ -445,12 +446,17 @@ def test_grpo_step_trains_lora_adapters():
         gpt_model.eval()
         ids = prompt_ids[:1]
         gpt_model.max_seq_length = ids.shape[1] + max_new_tokens
-        inf = LongContextInferenceModel(
-            gpt_model, head_model=None, chunk_size=16, verbose=VerbosityLevels.NONE
+        inf = DefaultSingleTokenInference(
+            LongContextInferenceModel(
+                gpt_model,
+                head_model=None,
+                chunk_size=16,
+                verbose=VerbosityLevels.NONE,
+            )
         )
         with torch.no_grad():
             comp = generate_completions(
-                model=inf,
+                inference=inf,
                 prompt_ids=ids,
                 max_new_tokens=max_new_tokens,
                 temperature=1.0,

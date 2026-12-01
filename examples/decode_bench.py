@@ -74,6 +74,7 @@ from keys_values.kvcache.factory import (
     KVCacheFactory,
     deallocate_kv_cache_buffers_of_model,
 )
+from keys_values.generate.fast_infer import create_single_token_inference
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 from keys_values.attention.flex_attention import (
@@ -258,11 +259,13 @@ def main() -> None:
                     )
                 )
                 gpt_model.max_seq_length = seq_total
-                inf = LongContextInferenceModel(
-                    gpt_model,
-                    head_model=None,
-                    chunk_size=args.chunk_size,
-                    verbose=VerbosityLevels.NONE,
+                inf = create_single_token_inference(
+                    model=LongContextInferenceModel(
+                        gpt_model,
+                        head_model=None,
+                        chunk_size=args.chunk_size,
+                        verbose=VerbosityLevels.NONE,
+                    )
                 )
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
@@ -276,7 +279,7 @@ def main() -> None:
                 sync(device)
                 t0 = time.perf_counter()
                 generate_completions(
-                    model=inf,
+                    inference=inf,
                     prompt_ids=prompt,
                     max_new_tokens=args.warmup_tokens,
                     temperature=1.0,
@@ -297,7 +300,7 @@ def main() -> None:
                 sync(device)
                 t0 = time.perf_counter()
                 comp = generate_completions(
-                    model=inf,
+                    inference=inf,
                     prompt_ids=prompt,
                     max_new_tokens=total_new,
                     temperature=1.0,

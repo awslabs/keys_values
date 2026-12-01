@@ -187,6 +187,7 @@ def _decode_mode(mha: MultiHeadSelfAttention) -> int:
         sliding_window_size=None,
         dtype=torch.float32,
         device=CPU,
+        input_pos=31,  # decode step: one new token after 31 cached ones
     )
 
 

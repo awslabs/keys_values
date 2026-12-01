@@ -222,7 +222,7 @@ def wrap_tqdm_conditional(
     do_wrap: bool,
     total: Optional[int] = None,
 ) -> Union[Iterable, Iterator]:
-    if not do_wrap:
+    if not do_wrap or torch.compiler.is_compiling():
         return iterator
     if isinstance(iterator, Iterator):
         return tqdm(iterator, total=total)

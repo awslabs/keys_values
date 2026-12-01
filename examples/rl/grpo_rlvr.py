@@ -73,6 +73,7 @@ from keys_values.rl.runtime import Distributed, SingleDevice
 from keys_values.config import Config
 from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.generate.fast_infer import create_single_token_inference
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.lora import (
     GPT as GPTLoRA,
@@ -635,14 +636,16 @@ def main() -> None:
             for rec in recs:
                 ids = encode(rec).unsqueeze(0)
                 gpt_model.max_seq_length = int(ids.shape[1]) + args.max_new_tokens
-                inf = LongContextInferenceModel(
-                    gpt_model,
-                    head_model=None,
-                    chunk_size=args.chunk_size,
-                    verbose=VerbosityLevels.NONE,
+                inf = create_single_token_inference(
+                    model=LongContextInferenceModel(
+                        gpt_model,
+                        head_model=None,
+                        chunk_size=args.chunk_size,
+                        verbose=VerbosityLevels.NONE,
+                    )
                 )
                 comp = generate_completions(
-                    model=inf,
+                    inference=inf,
                     prompt_ids=ids.repeat(k, 1),
                     max_new_tokens=args.max_new_tokens,
                     temperature=args.eval_temperature,

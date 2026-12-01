@@ -49,6 +49,7 @@ from contextlib import contextmanager
 from keys_values.array_limit import TemporaryArrayLimit
 from keys_values.attention.base import do_softcapping
 from keys_values.finetune.utils import may_match_twice_flex_attention_sdpa
+from keys_values.generate.fast_infer import create_single_token_inference
 from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.rl.grpo.attention import gradient_sdpa_mode_name
 from keys_values.rl.grpo.loss import GRPOLossHeadModel
@@ -350,6 +351,7 @@ def grpo_step(
     group_size: int = 16,
     max_new_tokens: int = 256,
     chunk_size: int = 64,
+    fast_generate_chunk_size: int = 0,
     layers_per_cell: int = 1,
     temperature: float = 1.0,
     top_k: int | None = None,
@@ -403,6 +405,10 @@ def grpo_step(
         Completion length cap.
     chunk_size, layers_per_cell : int
         Control the chunked gradient computation memory/speed tradeoff.
+    fast_generate_chunk_size : int
+        If positive, we use fast single token inference with this chunk size
+        (see :class:`FastSingleTokenInference`). If zero, each token is
+        generated with normal chunk processing.
     rescore_old_logps : bool
         If ``True``, recompute old log-probs with a separate scoring pass
         instead of using the values captured during generation.
@@ -479,15 +485,18 @@ def grpo_step(
     # 1. Generation (chunked KV-cache decode) + old log-prob capture.
     gpt_model.eval()
     gpt_model.max_seq_length = prompt_len + max_new_tokens
-    inference_model = LongContextInferenceModel(
-        gpt_model=gpt_model,
-        head_model=None,
-        chunk_size=chunk_size,
-        verbose=verbose,
+    inference = create_single_token_inference(
+        model=LongContextInferenceModel(
+            gpt_model=gpt_model,
+            head_model=None,
+            chunk_size=chunk_size,
+            verbose=verbose,
+        ),
+        chunk_size=fast_generate_chunk_size,
     )
     with _phase_timer(times, "gen_time_ms", device):
         completions, gen_logps, mask = generate_completions_with_logprobs(
-            model=inference_model,
+            inference=inference,
             prompt_ids=expanded_prompts,
             max_new_tokens=max_new_tokens,
             temperature=temperature,

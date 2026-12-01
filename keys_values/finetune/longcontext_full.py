@@ -108,6 +108,8 @@ from keys_values.fused import (
     set_fused_rmsnorm_enabled,
 )
 from keys_values.generate.base import generate
+from keys_values.generate.fast_infer import create_single_token_inference
+from keys_values.generate.single_token import SingleTokenLongContextInference
 from keys_values.gpu_memory import RecordGPUMemory
 from keys_values.head_model import (
     HeadModel,
@@ -144,8 +146,8 @@ from keys_values.parser_config import (
 )
 from keys_values.pos_encoding import (
     position_encoding_factory,
-    set_fused_rope_enabled,
 )
+from keys_values.rope_utils import set_fused_rope_enabled
 from keys_values.tools.size_log import (
     SizeWeightsGradientsLog,
     SizeLogMapper,
@@ -841,9 +843,14 @@ def main(
             sample_kwargs=eval.sample_metric_kwargs,
         )
         print(f"Evaluation metric: {evaluator.metrics[0]}")
+        single_token_inference = create_single_token_inference(
+            model=model,
+            chunk_size=eval.fast_generate_chunk_size,
+        )
     else:
         print("Evaluation metric: eval_loss (same as training loss)")
         evaluator = None
+        single_token_inference = None
 
     # Initialize training state storage (alongside checkpoints; required for
     # resuming from stopped runs)
@@ -890,6 +897,7 @@ def main(
         eval=eval,
         data=data,
         evaluator=evaluator,
+        single_token_inference=single_token_inference,
         tokenizer=tokenizer,
         loggers=loggers,
         training_state=training_state,
@@ -932,6 +940,7 @@ def main(
         metrics = validate_and_all_reduce(
             model=valid_model,
             evaluator=evaluator,
+            single_token_inference=single_token_inference,
             val_dataloader=val_dataloader,
             eval=dataclasses.replace(eval, max_iters=len(val_dataloader)),
             batch_transform=batch_transform,
@@ -1288,6 +1297,7 @@ def fit(
     eval: EvalArgs,
     data: DataModule,
     evaluator: Optional[SampleBasedMetricsEvaluator],
+    single_token_inference: Optional[SingleTokenLongContextInference],
     tokenizer: Tokenizer,
     loggers: List[Logger],
     training_state: Optional[TrainingStateVars],
@@ -1341,6 +1351,7 @@ def fit(
                 batch_transform=batch_transform,
                 data=data,
                 evaluator=evaluator,
+                single_token_inference=single_token_inference,
                 tokenizer=tokenizer,
                 do_cpu_offloading=do_cpu_offloading,
                 eval_metric_name=eval_metric_name,
@@ -1539,6 +1550,7 @@ def fit(
                 batch_transform=batch_transform,
                 data=data,
                 evaluator=evaluator,
+                single_token_inference=single_token_inference,
                 tokenizer=tokenizer,
                 do_cpu_offloading=do_cpu_offloading,
                 eval_metric_name=eval_metric_name,
@@ -1583,6 +1595,7 @@ def initial_evaluation(
     batch_transform: BatchTransform,
     data: DataModule,
     evaluator: Optional[SampleBasedMetricsEvaluator],
+    single_token_inference: Optional[SingleTokenLongContextInference],
     tokenizer: Tokenizer,
     do_cpu_offloading: bool,
     eval_metric_name: str,
@@ -1628,6 +1641,7 @@ def initial_evaluation(
         metrics = validate_and_all_reduce(
             model=valid_model,
             evaluator=evaluator,
+            single_token_inference=single_token_inference,
             val_dataloader=val_dataloader,
             eval=dataclasses.replace(eval, max_iters=len(val_dataloader)),
             batch_transform=batch_transform,
@@ -1654,6 +1668,7 @@ def initial_evaluation(
                 validate_sample_metric(
                     valid_model,
                     evaluator,
+                    single_token_inference,
                     val_dataloader,
                     dataclasses.replace(eval, max_iters=1),
                     batch_transform,
@@ -1867,6 +1882,7 @@ def periodic_evaluation(
     batch_transform: BatchTransform,
     data: DataModule,
     evaluator: Optional[SampleBasedMetricsEvaluator],
+    single_token_inference: Optional[SingleTokenLongContextInference],
     tokenizer: Tokenizer,
     do_cpu_offloading: bool,
     eval_metric_name: str,
@@ -1896,6 +1912,7 @@ def periodic_evaluation(
         metrics = validate_and_all_reduce(
             model=valid_model,
             evaluator=evaluator,
+            single_token_inference=single_token_inference,
             val_dataloader=val_dataloader,
             eval=eval,
             batch_transform=batch_transform,
@@ -1935,6 +1952,7 @@ def print_flex_attn_report(
 def validate_and_all_reduce(
     model: GPTAndHeadModel,
     evaluator: Optional[SampleBasedMetricsEvaluator],
+    single_token_inference: Optional[SingleTokenLongContextInference],
     val_dataloader: MyDataLoader,
     eval: EvalArgs,
     batch_transform: BatchTransform,
@@ -1962,6 +1980,7 @@ def validate_and_all_reduce(
             avg_loss, num_entries = validate_sample_metric(
                 model,
                 evaluator,
+                single_token_inference,
                 val_dataloader,
                 eval,
                 batch_transform,
@@ -2034,6 +2053,7 @@ def validate(
 def validate_sample_metric(
     model: GPTAndHeadModel,
     evaluator: SampleBasedMetricsEvaluator,
+    single_token_inference: Optional[SingleTokenLongContextInference],
     val_dataloader: MyDataLoader,
     eval: EvalArgs,
     batch_transform: BatchTransform,
@@ -2049,7 +2069,7 @@ def validate_sample_metric(
         raw_targets = batch[TARGETS_STRINGS_NAME]
         prompt_len = input_ids.shape[1] - batch["targets"].shape[1] + 1
         prompts = input_ids[:, :prompt_len]
-        metric_vals = evaluator(model, prompts, raw_targets)[0]
+        metric_vals = evaluator(single_token_inference, prompts, raw_targets)[0]
         sum_metric_values += metric_vals[evaluator.metrics[0]].sum().item()
         num_entries += 1
     model.train()

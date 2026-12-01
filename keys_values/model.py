@@ -38,6 +38,7 @@ from keys_values.attention.base import (
 from keys_values.attention.use_eager_kernel import transform_mha_kwargs
 from keys_values.kvcache.base import KVCacheParams, KVCache
 from keys_values.kvcache.basics import KVCacheWithBuffers
+from keys_values.rope_utils import ContextWidthType
 from keys_values.utils import copy_parameters
 
 # See `GPT.set_start_of_layer_hook`. A start of layer hook is called just before
@@ -88,11 +89,11 @@ class GPT(nn.Module):
         self._default_kv_cache = False
 
     @property
-    def max_seq_length(self) -> int:
+    def max_seq_length(self) -> ContextWidthType:
         return self._max_seq_length
 
     @max_seq_length.setter
-    def max_seq_length(self, value: int) -> None:
+    def max_seq_length(self, value: ContextWidthType) -> None:
         """
         Calls to :meth:`forward` must be such that `idx.shape[-1] + input_pos`
         is no larger than the maximum sequence length.
@@ -115,7 +116,7 @@ class GPT(nn.Module):
         """
         from keys_values.kvcache.basics import DenseKVCache
 
-        if value <= 0:
+        if not isinstance(value, torch.Tensor) and value <= 0:
             raise ValueError(f"value = {value}, must be positive")
         self._max_seq_length = value
         # KV caches and sequence length.
@@ -200,6 +201,10 @@ class GPT(nn.Module):
             raise ValueError("Model has KV caches assigned already")
         if max_seq_length is None:
             max_seq_length = self.max_seq_length
+        if isinstance(max_seq_length, torch.Tensor):
+            raise IndexError(
+                "This method works only if 'max_seq_length' is not a tensor"
+            )
         for block in self._get_layer_blocks():
             attn = block.attn
             kv_cache = attn.kv_cache
@@ -336,7 +341,10 @@ class GPT(nn.Module):
                 f"idx must be 1D or 2D tensor, but idx.shape = {idx.shape}"
             )
         num = idx.size(1)
-        if self.max_seq_length < num:
+        if (
+            not isinstance(self.max_seq_length, torch.Tensor)
+            and self.max_seq_length < num
+        ):
             raise ValueError(
                 f"Cannot forward sequence of length {num}, max seq length is only {self.max_seq_length}."
             )
