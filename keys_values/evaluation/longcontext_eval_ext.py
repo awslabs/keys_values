@@ -496,6 +496,8 @@ def main(
         )
         if fast_generate_chunk_size is not None:
             print(f"eval.fast_generate_chunk_size: {fast_generate_chunk_size}")
+        if kv_cache.cpu_offload:
+            print("Using CPU offloading of KV cache buffers")
 
         # Dataset
         _data_class_path = hyp_pars["data"]["class_path"]
