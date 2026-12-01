@@ -25,6 +25,8 @@ _USE_FUSED_ROPE = False
 
 ContextWidthType = Union[int, torch.Tensor]
 
+ConstantOrVector = Union[float, torch.Tensor]
+
 
 def set_fused_rope_enabled(enabled: bool):
     global _USE_FUSED_ROPE

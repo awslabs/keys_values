@@ -23,6 +23,7 @@ from torch.backends.cuda import (
 from torch.nn import functional as F
 from torch.nn.attention import SDPAParams, SDPBackend, sdpa_kernel
 
+from keys_values.rope_utils import ConstantOrVector
 from keys_values.utils import repeat_interleave, index_to_3d
 
 SDPA_KERNELS_BEST_ORDERING = [
@@ -103,7 +104,7 @@ def attention_compute_scores(
     query: torch.Tensor,
     key: torch.Tensor,
     out: Optional[torch.Tensor] = None,
-    scale_factor: float = 1.0,
+    scale_factor: ConstantOrVector = 1.0,
 ) -> torch.Tensor:
     """
     Compute inner product scores (without masking). Here,
@@ -128,10 +129,7 @@ def attention_compute_scores(
     # - key: (bs, nh_k, kv_len, hs)
     # - key_transposed: (bs, nh_k, hs, kv_len)
     q_per_kv = nh_q // nh_k
-    if scale_factor == 1.0:
-        key_transposed = key.mT
-        arg1 = query
-    elif query.numel() <= key.numel():
+    if query.numel() <= key.numel():
         key_transposed = key.mT
         arg1 = query * scale_factor
     else:
@@ -413,7 +411,7 @@ def sdpa_attention_weights(
     tmp_array: torch.Tensor,
     token_positions: Optional[torch.Tensor],
     input_pos: InputPosNoFlagType,
-    scale_factor: float,
+    scale_factor: ConstantOrVector,
     sliding_window_size: Optional[int],
 ) -> torch.Tensor:
     """

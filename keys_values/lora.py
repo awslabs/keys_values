@@ -180,7 +180,7 @@ class GPT(BaseModel):
             config,
             **transform_mha_kwargs(mha_kwargs, config),
         )
-        self.max_seq_length = self.config.block_size
+        self._max_seq_length = torch.tensor([config.block_size], dtype=torch.int32)
         self._start_of_layer_hook = None
         # Have dense KV caches been created by `set_kv_caches`?
         self._default_kv_cache = False

@@ -613,6 +613,15 @@ class EvalArgs(_EvalArgs):
         sample_metric_top_p: Parameter for token generation
         sample_metric_kwargs: Keyword arguments for token sampling (params
             can be "temperature", "top_k", "top_p")
+        fast_generate_chunk_size: If given, we use fast single token inference
+            during token generation, with the chunk size provided. See
+            :class:`FastSingleTokenInference` for details.
+        fast_generate_use_eager_sdpa: Only used if `fast_generate_chunk_size`
+            is given and positive. If `True`, we use eager SDPA in the single
+            token inference graph, independent of the choice of SDPA variant
+            being used elsewhere. Since `q_len == 1` in these SDPA calls, the
+            eager code may be as efficient as others, while being a lot simpler,
+            to `torch.compile` is more streamlined.
     """
 
     micro_batch_size: Optional[int] = None
@@ -623,6 +632,7 @@ class EvalArgs(_EvalArgs):
     sample_metric_top_p: Optional[float] = None
     sample_metric_kwargs: Optional[Dict[str, Any]] = None
     fast_generate_chunk_size: Optional[int] = None
+    fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.micro_batch_size is not None:
@@ -640,6 +650,8 @@ class EvalArgs(_EvalArgs):
             )
         if self.fast_generate_chunk_size is not None:
             assert self.fast_generate_chunk_size > 0
+        if self.fast_generate_eager_sdpa_tmp_array_limit_gb is not None:
+            assert self.fast_generate_eager_sdpa_tmp_array_limit_gb > 0
 
     def update_sample_metric_kwargs(self) -> "EvalArgs":
         """

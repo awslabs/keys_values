@@ -862,6 +862,7 @@ def test_padding_token_generation(
     flexatt_args = FlexAttentionArgs(
         kv_lens=kv_lens,
         q_lens=[1],
+        count_hits=True,
     )
     names = ["no_flexatt", "flexatt"]
     mhas = [

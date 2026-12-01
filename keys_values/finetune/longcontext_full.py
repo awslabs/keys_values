@@ -426,12 +426,6 @@ def setup_internal(
     size_log_quantiles: Optional[str],
     debug_dont_use_autograd_hooks: bool,
 ) -> None:
-    if eval.fast_generate_chunk_size is not None and eval.fast_generate_chunk_size > 0:
-        raise NotImplementedError(
-            "The option --eval.fast_generate_chunk_size is currently disabled. "
-            "Bugs need to be fixed:\n"
-            "See https://github.com/awslabs/keys_values/issues/183"
-        )
     # TODO: This precludes running on CPU. Do we want that?
     if not Fabric.cuda_is_available():
         raise ValueError("CUDA not available")
@@ -852,6 +846,7 @@ def main(
         single_token_inference = create_single_token_inference(
             model=model,
             chunk_size=eval.fast_generate_chunk_size,
+            eager_sdpa_tmp_array_limit_gb=eval.fast_generate_eager_sdpa_tmp_array_limit_gb,
         )
     else:
         print("Evaluation metric: eval_loss (same as training loss)")
@@ -1139,6 +1134,7 @@ def wrap_gpt_model(
             cache_length=kv_cache.cache_length,
             dtype=dtype,
             cache_kwargs=cache_kwargs,
+            verbose=verbose == VerbosityLevels.ALL,
         )
     gpt_model.assign_kv_caches(kv_caches)
     multiplier = 1.0 if grad is None else grad.chunks_per_cell_multiplier
@@ -2067,6 +2063,8 @@ def validate_sample_metric(
     model.eval()
     sum_metric_values = 0.0
     num_entries = 0
+    if single_token_inference is not None:
+        single_token_inference.reset()
     for k, batch in enumerate(val_dataloader):
         if k >= eval.max_iters:
             break
@@ -2118,7 +2116,7 @@ def generate_example(
         max_returned_tokens = 50
     max_returned_tokens += len(encoded)
 
-    if max_returned_tokens < gpt_model.max_seq_length:
+    if max_returned_tokens < gpt_model.max_seq_length.item():
         output = generate(
             model=model,
             prompt=encoded,
@@ -2134,7 +2132,7 @@ def generate_example(
     else:
         Fabric.print(
             f"Length of encoded instruction ({len(encoded)}) and eval.max_new_tokens ({eval.max_new_tokens}) "
-            f"exceeds model.max_seq_length ({gpt_model.max_seq_length}) used for training. Skipping example generation for efficiency. "
+            f"exceeds model.max_seq_length ({gpt_model.max_seq_length.item()}) used for training. Skipping example generation for efficiency. "
             f"The model's supported context size (post-training) is {gpt_model.config.block_size}.",
         )
 
@@ -2230,7 +2228,7 @@ def debug_compute_loss_and_gradient(
     input_ids = batch[INPUT_IDS_NAME].to(device=device)
     targets = batch["targets"].to(device=device)
     gpt_model.reset()
-    gpt_model.max_seq_length = input_ids.shape[1]
+    gpt_model.set_max_seq_length(input_ids.shape[1])
     logits = gpt_model(input_ids)
     loss_value = debug_loss_function(
         logits,

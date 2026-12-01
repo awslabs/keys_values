@@ -142,6 +142,7 @@ def setup(
     skip_eval: bool = False,
     use_old_metrics: Optional[bool] = None,
     fast_generate_chunk_size: Optional[int] = None,
+    fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
     time_generate_only: bool = False,
 ) -> None:
     """Evaluate a range of checkpoints for several models on a test set
@@ -200,6 +201,8 @@ def setup(
             "sub_exact_match" for the QA datasets (deprecated).
         fast_generate_chunk_size: Parameter for token generation. Overrides
             what comes with the checkpoint or the setup.
+        fast_generate_eager_sdpa_tmp_array_limit_gb: Parameter for token
+            generation. Overrides what comes with the checkpoint or the setup.
         time_generate_only: If `True`, we also log the time used for token
             generation inference alone (not including prompt processing)
 
@@ -243,6 +246,7 @@ def setup(
         skip_eval,
         use_old_metrics,
         fast_generate_chunk_size,
+        fast_generate_eager_sdpa_tmp_array_limit_gb,
         time_generate_only,
     )
 
@@ -264,6 +268,7 @@ def setup_internal(
     skip_eval: bool,
     use_old_metrics: Optional[bool],
     fast_generate_chunk_size: Optional[int],
+    fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
     time_generate_only: bool,
 ) -> None:
     if num_store_generated_samples is None and skip_eval:
@@ -324,6 +329,7 @@ def setup_internal(
         skip_eval=skip_eval,
         use_old_metrics=use_old_metrics,
         fast_generate_chunk_size=fast_generate_chunk_size,
+        fast_generate_eager_sdpa_tmp_array_limit_gb=fast_generate_eager_sdpa_tmp_array_limit_gb,
         time_generate_only=time_generate_only,
     )
 
@@ -355,6 +361,7 @@ def main(
     skip_eval: bool,
     use_old_metrics: Optional[bool],
     fast_generate_chunk_size: Optional[int],
+    fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
     time_generate_only: bool,
 ) -> None:
     seed_everything(seed)
@@ -365,13 +372,16 @@ def main(
     data_init_args = None
     data = None
     _fast_generate_chunk_size = fast_generate_chunk_size
+    _fast_generate_eager_sdpa_tmp_array_limit_gb = (
+        fast_generate_eager_sdpa_tmp_array_limit_gb
+    )
     for setup_no, _setup in enumerate(setups):
         prefix = f"Setup {setup_no}: "
         out_dir = Path(_setup["out_dir"])
         model_type = _setup["model_type"]
         checkpoint_dir = _setup.get("checkpoint_dir")
-        kv_cache = _setup.get("kv_cache")
-        sdpa = _setup.get("sdpa")
+        _kv_cache = _setup.get("kv_cache")
+        _sdpa = _setup.get("sdpa")
         _eval_args = _setup.get("eval")
         print(f"\n{prefix}out_dir = {out_dir}, model_type = {model_type}")
         if checkpoint_dir is None:
@@ -431,20 +441,22 @@ def main(
                 batch_size = 2
         else:
             batch_size = _batch_size
-        if kv_cache is None:
-            kv_cache = cleanup_kvcache_kwargs(hyp_pars["kv_cache"])
+        kv_cache = cleanup_kvcache_kwargs(hyp_pars["kv_cache"])
+        if _kv_cache is not None:
+            kv_cache.update(_kv_cache)
         kv_cache = KVCacheArgs(**kv_cache)
         if kv_cache.cache_kwargs is None:
             kv_cache.cache_kwargs = dict()
         check_kv_cache(kv_cache)
-        if sdpa is None:
-            if "sdpa" in hyp_pars:
-                sdpa = hyp_pars["sdpa"]
-            else:
-                sdpa = dict(
-                    flex_attention=True,
-                    flex_extend_kv=False,
-                )
+        if "sdpa" in hyp_pars:
+            sdpa = hyp_pars["sdpa"]
+        else:
+            sdpa = dict(
+                flex_attention=True,
+                flex_extend_kv=False,
+            )
+        if _sdpa is not None:
+            sdpa.update(_sdpa)
         sdpa = SDPAArgs(**sdpa)
         if verbose is None:
             verbose = hyp_pars.get("verbose")
@@ -488,20 +500,30 @@ def main(
             and eval_args.fast_generate_chunk_size is not None
         ):
             fast_generate_chunk_size = eval_args.fast_generate_chunk_size
+        fast_generate_eager_sdpa_tmp_array_limit_gb = (
+            _fast_generate_eager_sdpa_tmp_array_limit_gb
+        )
+        if (
+            fast_generate_eager_sdpa_tmp_array_limit_gb is None
+            and eval_args.fast_generate_eager_sdpa_tmp_array_limit_gb is not None
+        ):
+            fast_generate_eager_sdpa_tmp_array_limit_gb = (
+                eval_args.fast_generate_eager_sdpa_tmp_array_limit_gb
+            )
         print(
             "Token generation parameters:\n"
             f"temperature: {sample_metric_kwargs['temperature']}\n"
             f"top_k:       {sample_metric_kwargs['top_k']}\n"
             f"top_p:       {sample_metric_kwargs['top_p']}\n"
         )
-        if fast_generate_chunk_size is not None and fast_generate_chunk_size > 0:
-            raise NotImplementedError(
-                "The option --eval.fast_generate_chunk_size is currently disabled. "
-                "Bugs need to be fixed:\n"
-                "See https://github.com/awslabs/keys_values/issues/183"
-            )
         if fast_generate_chunk_size is not None:
             print(f"eval.fast_generate_chunk_size: {fast_generate_chunk_size}")
+        if fast_generate_eager_sdpa_tmp_array_limit_gb is not None:
+            print(
+                f"eval.fast_generate_eager_sdpa_tmp_array_limit_gb: {fast_generate_eager_sdpa_tmp_array_limit_gb}"
+            )
+        if kv_cache.cpu_offload:
+            print("Using CPU offloading of KV cache buffers")
 
         # Dataset
         _data_class_path = hyp_pars["data"]["class_path"]
@@ -642,6 +664,7 @@ def main(
             checkpoint_dir if eval_tasks is None else None,
             use_old_metrics,
             fast_generate_chunk_size,
+            fast_generate_eager_sdpa_tmp_array_limit_gb,
             time_generate_only,
         )
 
@@ -666,6 +689,7 @@ def eval_for_setup(
     checkpoint_dir: Optional[Path],
     use_old_metrics: Optional[bool],
     fast_generate_chunk_size: Optional[int],
+    fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
     time_generate_only: bool,
 ) -> None:
     # Test dataloader is over cross product of test dataset batches and
@@ -693,6 +717,7 @@ def eval_for_setup(
         single_token_inference = create_single_token_inference(
             model=model,
             chunk_size=fast_generate_chunk_size,
+            eager_sdpa_tmp_array_limit_gb=fast_generate_eager_sdpa_tmp_array_limit_gb,
         )
     else:
         evaluator = None
@@ -822,6 +847,8 @@ def eval_for_setup_internal(
                 )
                 current_task = task
                 batch_idx = 0  # Reset
+                if single_token_inference is not None:
+                    single_token_inference.reset()
 
             t0 = time.perf_counter()
             if time_generate_only:

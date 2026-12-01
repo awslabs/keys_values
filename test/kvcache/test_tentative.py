@@ -419,7 +419,7 @@ def test_logits_same_as_normal_mode(device, name, pattern):
     torch.random.manual_seed(1)
     with torch.device(device):
         gpt_model = GPT(config).eval()
-    gpt_model.max_seq_length = config.block_size
+    gpt_model.set_max_seq_length(config.block_size)
     gpt_model.assign_kv_caches(
         KVCacheFactory.create(
             gpt_model=gpt_model,

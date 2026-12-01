@@ -349,6 +349,7 @@ class KVCacheFactory:
         dtype: torch.dtype,
         device: Optional[torch.device] = None,
         cache_kwargs: Optional[Dict[str, Any]] = None,
+        verbose: bool = False,
     ) -> Tuple[List[KVCache], KVCacheOffloader]:
         """
         Same as :meth:`create`, but with CPU offloading of KV cache buffers.
@@ -401,6 +402,7 @@ class KVCacheFactory:
                 cache_kwargs=cache_kwargs,
                 dequant_kwargs=dequant_kwargs,
                 allocate_buffers=allocate_buffers,
+                verbose=verbose,
             )
             kv_caches = [
                 cache_type(

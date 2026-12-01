@@ -426,6 +426,7 @@ def scatter_on_buffers(
     value_buffer: torch.Tensor,
     index: torch.Tensor,
     positions: Optional[torch.Tensor] = None,
+    in_place: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     # Check dimensions
     assert key.ndim == 4
@@ -450,24 +451,24 @@ def scatter_on_buffers(
     # Update KV cache buffers
     if not do_grace_period:
         index_e = expand_index(index, head_size)
-        key_buffer_new = key_buffer.scatter(-2, index_e, key)
-        value_buffer_new = value_buffer.scatter(-2, index_e, value)
+        new_key = key
+        new_value = value
     else:
-        ext_index = expand_index(
+        index_e = expand_index(
             torch.cat((index, positions), dim=-1),
             head_size,
         )
         positions_e = expand_index(positions, head_size)
-        key_buffer_new = key_buffer.scatter(
-            -2,
-            ext_index,
-            torch.cat((key_buffer.gather(-2, positions_e), key), dim=-2),
-        )
-        value_buffer_new = value_buffer.scatter(
-            -2,
-            ext_index,
-            torch.cat((value_buffer.gather(-2, positions_e), value), dim=-2),
-        )
+        new_key = torch.cat((key_buffer.gather(-2, positions_e), key), dim=-2)
+        new_value = torch.cat((value_buffer.gather(-2, positions_e), value), dim=-2)
+    if not in_place:
+        key_buffer_new = key_buffer.scatter(-2, index_e, new_key)
+        value_buffer_new = value_buffer.scatter(-2, index_e, new_value)
+    else:
+        key_buffer.scatter_(-2, index_e, new_key)
+        key_buffer_new = key_buffer
+        value_buffer.scatter_(-2, index_e, new_value)
+        value_buffer_new = value_buffer
     return key_buffer_new, value_buffer_new
 
 

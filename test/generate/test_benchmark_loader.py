@@ -75,7 +75,7 @@ def test_quantized_loader_passes_dtype_and_loads_weights(
 
     assert kwargs == original_kwargs
     assert create.call_args.kwargs["dtype"] == dtype
-    assert model.gpt_model.max_seq_length == 96
+    assert model.gpt_model.max_seq_length.item() == 96
     assert model.gpt_model.mha.pos_encoding.context_width == 96
     assert model.gpt_model.transformer.wte.weight.dtype == dtype
     assert not model.gpt_model.transformer.wte.weight.is_inference()

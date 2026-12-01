@@ -144,7 +144,7 @@ def _load_inference_model(
     # This setter can create RoPE/position-encoding buffers; initialize them
     # on the same device and at the same precision as the model parameters.
     with init_module(precision=precision, device=device):
-        gpt_model.max_seq_length = max_returned_tokens
+        gpt_model.set_max_seq_length(max_returned_tokens)
     gpt_model.eval()
     model = LongContextInferenceModel(
         gpt_model=gpt_model,
