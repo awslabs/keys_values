@@ -48,7 +48,6 @@ class KVCacheOffloader:
       that the quantizers can be shared as they are. This could be changed
       with more work.
     * We do not support offloading with non-quantized KV cache buffers.
-
     """
 
     def __init__(
@@ -62,6 +61,7 @@ class KVCacheOffloader:
         cache_kwargs: Optional[Dict[str, Any]] = None,
         dequant_kwargs: Optional[Dict[str, Any]] = None,
         allocate_buffers: bool = False,
+        verbose: bool = False,
     ):
         """
         Creates `N == config.n_layer` :class:`QuantizedKVCacheBuffers`
@@ -114,12 +114,14 @@ class KVCacheOffloader:
             partial(
                 quantizer_callback,
                 quantizer_states=self.quantizer_states_k,
+                verbose_name = "quantizer_k" if verbose else None,
             )
         )
         quantizer_v.assign_callback(
             partial(
                 quantizer_callback,
                 quantizer_states=self.quantizer_states_v,
+                verbose_name="quantizer_v" if verbose else None,
             )
         )
 
@@ -148,8 +150,11 @@ def quantizer_callback(
     new_block_idx: int,
     current_block_idx: int,
     quantizer_states: List[QuantizerState],
+    verbose_name: Optional[str] = None,
 ):
     if new_block_idx != current_block_idx:
+        if verbose_name is not None:
+            print(f"CPU offloading {verbose_name}: Write back {current_block_idx}, restore {new_block_idx}")
         # Write back quantizer -> state
         quantizer_states[current_block_idx].copy_()
         # Restore state -> quantizer

@@ -1133,6 +1133,7 @@ def wrap_gpt_model(
             cache_length=kv_cache.cache_length,
             dtype=dtype,
             cache_kwargs=cache_kwargs,
+            verbose=True,  # DEBUG
         )
     gpt_model.assign_kv_caches(kv_caches)
     multiplier = 1.0 if grad is None else grad.chunks_per_cell_multiplier
