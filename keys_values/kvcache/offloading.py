@@ -114,7 +114,7 @@ class KVCacheOffloader:
             partial(
                 quantizer_callback,
                 quantizer_states=self.quantizer_states_k,
-                verbose_name = "quantizer_k" if verbose else None,
+                verbose_name="quantizer_k" if verbose else None,
             )
         )
         quantizer_v.assign_callback(
@@ -154,7 +154,9 @@ def quantizer_callback(
 ):
     if new_block_idx != current_block_idx:
         if verbose_name is not None:
-            print(f"CPU offloading {verbose_name}: Write back {current_block_idx}, restore {new_block_idx}")
+            print(
+                f"CPU offloading {verbose_name}: Write back {current_block_idx}, restore {new_block_idx}"
+            )
         # Write back quantizer -> state
         quantizer_states[current_block_idx].copy_()
         # Restore state -> quantizer
