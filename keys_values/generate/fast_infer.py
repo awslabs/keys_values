@@ -134,6 +134,9 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         self._next_positions = next_positions
         self._orig_token_positions = token_positions
         self._input_pos = input_pos
+        self._new_keys = None
+        self._new_values = None
+        self._new_token_positions = None
 
     def _check_is_initialized(self):
         if self._orig_keys is None:
@@ -288,8 +291,8 @@ def single_token_forward(
     # Initialize KV caches
     kv_caches = model.get_kv_caches()
     for layer_idx, cache in enumerate(kv_caches):
-        assert isinstance(cache, SingleTokenInferenceKVCache)
-        cache.init_kv_cache(
+        assert isinstance(cache, SingleTokenInferenceKVCache), f"{type(cache)}"
+        cache.initialize(
             keys=keys[layer_idx],
             values=values[layer_idx],
             token_positions=token_positions[layer_idx],
@@ -407,8 +410,8 @@ class SingleTokenFastInferenceDriver:
     length:
 
     - `_keys_buffers, _values_buffers, _token_positions`: Length is `cache_length`
-    - We use masking: `keys_buffers` with minus infinity, `_values_buffers` with
-      zero.
+    - We use masking: `keys_buffers` with NaN, `_values_buffers` with zero
+    - We use SDPA kernels where NaN -> -infty before the softmax
     """
 
     def __init__(
@@ -437,6 +440,7 @@ class SingleTokenFastInferenceDriver:
         # `_mha`, `_kv_caches` are created at construction, while
         # `_inference_graph` is created with the first :meth:`initialize` call.
         self._mha = None
+        self._orig_kv_caches = model.get_kv_caches()
         self._kv_caches = None
         self._inference_graph = None
         self._create_members()
@@ -523,7 +527,7 @@ class SingleTokenFastInferenceDriver:
         )
 
     def _compile_graph(self, recreate_graph: bool = False):
-        fst_cache = self.model.get_kv_caches()[0]
+        fst_cache = self._orig_kv_caches[0]
         batch_size = fst_cache.batch_size
         device = fst_cache.device
         dtype = fst_cache.dtype
@@ -547,7 +551,9 @@ class SingleTokenFastInferenceDriver:
                 # involves graph compilation for the current shape, this is done
                 # here
                 self._prepare_mha(cat_mode, dtype=dtype, device=device)
-                orig_kv_caches = self.model.get_kv_caches()
+                # Note: This assignment of caches to `model` is not sufficient,
+                # since the graph is really only compiled upon first usage. See
+                # :meth:`forward`.
                 self.model.assign_kv_caches(self._kv_caches[cat_mode])
                 torch._dynamo.reset()
                 torch.compiler.reset()
@@ -556,18 +562,19 @@ class SingleTokenFastInferenceDriver:
                     fullgraph=True,
                     dynamic=False,
                 )
-                self.model.assign_kv_caches(orig_kv_caches)
                 if self._has_flex_attention:
                     # If FlexAttn is available: Use the same graph in both cases
                     self._inference_graph[True] = self._inference_graph[False]
                     break
+            # Restore original assignment
+            self.model.assign_kv_caches(self._orig_kv_caches)
 
     def _check_is_initialized(self):
         if self._inference_graph is None:
             raise IndexError("Call 'initialize' to initialize the object")
 
     def _copy_from_caches(self):
-        kv_caches = self.model.get_kv_caches()
+        kv_caches = self._orig_kv_caches
         tp_parts = []
         k_parts = []
         v_parts = []
@@ -627,7 +634,7 @@ class SingleTokenFastInferenceDriver:
             num = min(num, self.cache_length - self._current_length)
         parts = [
             cache.next_positions_ext(num).clone().unsqueeze(0)
-            for cache in self.model.get_kv_caches()
+            for cache in self._orig_kv_caches
         ]
         shapes = {tuple(p.shape) for p in parts}
         if len(shapes) > 1:
@@ -649,12 +656,12 @@ class SingleTokenFastInferenceDriver:
                 different lengths.
 
         """
-        fst_cache = self.model.get_kv_caches()[0]
+        fst_cache = self._orig_kv_caches[0]
         batch_size = fst_cache.batch_size
         input_pos = fst_cache.input_pos
         if input_pos <= 0:
             raise IndexError("Must have input_pos > 0")
-        for cache in self.model.get_kv_caches():
+        for cache in self._orig_kv_caches:
             assert cache.input_pos == input_pos, (
                 cache.input_pos,
                 input_pos,
@@ -697,6 +704,10 @@ class SingleTokenFastInferenceDriver:
         cp = self._pos_in_chunk
         next_positions = self._next_positions[:, :, :, cp : (cp + 1)]
         cat_mode = self._current_length < self.cache_length
+        # This assignment of caches to `model` here is important. The compilation
+        # of `inference_graph[cat_mode]` may happen only here (JIT), and we need
+        # the right caches to be assigned then.
+        self.model.assign_kv_caches(self._kv_caches[cat_mode])
         (
             logits,
             self._keys_buffers,
@@ -715,6 +726,7 @@ class SingleTokenFastInferenceDriver:
         self._pos_in_chunk += 1
         if cat_mode:
             self._current_length += 1
+        self.model.assign_kv_caches(self._orig_kv_caches)  # Restore
         return logits
 
     @property
@@ -756,6 +768,8 @@ class SingleTokenFastInferenceDriver:
                 f"token_idx.shape = {token_idx.shape}: Must be 2D and first axis {self.batch_size}"
             )
         # Forward pass: Update all KV caches
+        # Need to restore assignment to original caches first
+        self.model.assign_kv_caches(self._orig_kv_caches)
         logits = self.model(token_idx)
         # Copy new buffer/index contents from caches, set `next_positions`
         self._copy_from_caches()
