@@ -407,6 +407,16 @@ def main() -> None:
         "G or G/2 and lets H2O K=16384/32768 fit a 44 GiB GPU for "
         "Qwen3-1.7B. Exact: gradients and loss equal the single-pass ones.",
     )
+    p.add_argument(
+        "--fast-generate-chunk-size",
+        type=int,
+        default=0,
+        help="0 (default): per-token generation as before. N > 0: compiled "
+        "single-token inference (upstream #182): tokens are generated in "
+        "chunks of N with one compiled graph, and cache eviction decisions "
+        "are taken once per chunk, so outputs can differ slightly from "
+        "per-token eviction. Applies to training rollouts and eval.",
+    )
     p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out-dir", default="runs/grpo_rlvr")
@@ -642,7 +652,8 @@ def main() -> None:
                         head_model=None,
                         chunk_size=args.chunk_size,
                         verbose=VerbosityLevels.NONE,
-                    )
+                    ),
+                    chunk_size=args.fast_generate_chunk_size,
                 )
                 comp = generate_completions(
                     inference=inf,
@@ -767,6 +778,7 @@ def main() -> None:
                     per_sequence_norm=args.per_sequence_norm,
                     grad_micro_batch=args.grad_micro_batch,
                     train_cache_kwargs=train_cache_kwargs,
+                    fast_generate_chunk_size=args.fast_generate_chunk_size,
                 )
             )
         if accumulate_only:

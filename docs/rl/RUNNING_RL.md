@@ -237,6 +237,19 @@ eval passes is one to two weeks per run; A100s should be somewhat faster.
   eager attention implementation, which the gradient cells do not use.
 - `--layers-per-cell` is already at its minimum (1).
 
+### Speed lever: `--fast-generate-chunk-size`
+
+`--fast-generate-chunk-size N` (default 0 = off) switches rollouts and eval
+to the compiled single-token inference from upstream #182: tokens are
+generated in chunks of N with one compiled forward graph, and the cache
+policy (H2O eviction) runs once per chunk instead of every token. Outputs can
+differ slightly from per-token eviction; larger N is faster. The upstream
+README suggests 128. Not yet measured by us on GPU; the upstream author saw
+CUDA OOM with it on long HELMET eval (the compiled graph holds extra
+buffers), so watch `dev peak` and the first rollout. To A/B it, run 2 steps
+with and without the flag at the same `--seed` and compare step time,
+`dev peak`, rewards and lengths.
+
 ### `--attn` semantics
 
 - `auto` (default): FlashInfer decode if the extension is built; otherwise
