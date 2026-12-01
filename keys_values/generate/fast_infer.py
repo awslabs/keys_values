@@ -48,7 +48,7 @@ def update_keys_values(
     new_value: torch.Tensor,
     in_place: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    num = new_key.shape[2]
+    num = new_key.shape[-2]
     index = next_positions
     if index.shape[-1] > num:
         assert index.shape[-1] == num + 1, (index.shape, num)
@@ -712,14 +712,17 @@ class SingleTokenFastInferenceDriver:
             input_pos=self._input_pos,
             max_seq_length=self._max_seq_length,
         )
-        update_keys_values(
-            keys=self._keys_buffers,
-            values=self._values_buffers,
-            next_positions=next_positions,
-            new_key=new_key,
-            new_value=new_value,
-            in_place=True,
-        )
+        # Update `_keys_buffers, _values_buffers` in-place.
+        # This could probably be done with a single call for all layers.
+        for block_idx in range(next_positions.shape[0]):
+            update_keys_values(
+                keys=self._keys_buffers[block_idx],
+                values=self._values_buffers[block_idx],
+                next_positions=next_positions[block_idx],
+                new_key=new_key[block_idx],
+                new_value=new_value[block_idx],
+                in_place=True,
+            )
         self._input_pos[0] += 1
         self._pos_in_chunk += 1
         if self._current_length < self.cache_length:
