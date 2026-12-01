@@ -41,10 +41,19 @@ Training run:
     python examples/rl/grpo_rlvr.py --model Qwen/Qwen3-1.7B \\
         --train-dataset deepscaler --steps 200 --group-size 8 \\
         --max-new-tokens 8192 --cache-length 4096 --optimizer paged_adamw8bit
+
+Data parallel (one process per GPU; rank r runs micro-batches r, r+N, ...;
+``--prompts-per-update`` must be divisible by N; rank 0 writes all output):
+
+    torchrun --standalone --nproc_per_node 4 examples/rl/grpo_rlvr.py \\
+        --distributed --prompts-per-update 4 ...
+
+See docs/rl/DATA_PARALLEL_PLAN.md.
 """
 
 import argparse
 import json
+import os
 import random
 import re
 import time
@@ -60,7 +69,7 @@ from litgpt.utils import (
 )
 
 from keys_values.finetune.utils import load_checkpoint
-from keys_values.rl.runtime import SingleDevice
+from keys_values.rl.runtime import Distributed, SingleDevice
 from keys_values.config import Config
 from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.kvcache.factory import KVCacheFactory
@@ -76,6 +85,11 @@ from keys_values.rl.grpo.attention import (
     ATTN_BACKENDS,
     attention_mha_kwargs,
     gradient_train_cache_kwargs,
+)
+from keys_values.rl.grpo.data_parallel import (
+    aggregate_step_metrics,
+    local_micro_indices,
+    rollout_seed,
 )
 from keys_values.rl.grpo.loop import grpo_step
 from keys_values.rl.grpo.rollout import generate_completions
@@ -119,6 +133,7 @@ def load_problems(
     seed: int = 42,
     difficulty_max: int = 0,
     difficulty_min: int = 0,
+    verbose: bool = True,
 ) -> list[dict]:
     repo, cfg, split, q_col, a_col = table[key]
     ds = (
@@ -143,11 +158,12 @@ def load_problems(
 
         n0 = len(recs)
         recs = [r for r in recs if hard(r)]
-        print(
-            f"{key}: difficulty in [{difficulty_min}, {difficulty_max}]/8 "
-            f"keeps {len(recs)}/{n0}",
-            flush=True,
-        )
+        if verbose:
+            print(
+                f"{key}: difficulty in [{difficulty_min}, {difficulty_max}]/8 "
+                f"keeps {len(recs)}/{n0}",
+                flush=True,
+            )
     if limit and limit < len(recs):
         # Deterministic subset so paired comparisons across runs share
         # problems (same discipline as the HELMET split manifests).
@@ -427,7 +443,24 @@ def main() -> None:
     )
     p.add_argument("--disable-flashinfer", action="store_true")
     p.add_argument("--access-token", default=None)
+    p.add_argument(
+        "--distributed",
+        action="store_true",
+        help="Data-parallel rollouts and gradient: launch with "
+        "`torchrun --standalone --nproc_per_node N examples/rl/grpo_rlvr.py "
+        "--distributed ...` (one process per GPU). Rank r runs micro-batches "
+        "r, r+N, ... of each step, gradients are summed across ranks before "
+        "the optimizer step, so the update equals the single-GPU one. "
+        "--prompts-per-update must be divisible by N. Rank 0 alone prints, "
+        "evaluates and writes history.json / final.pt / step<N>.pt.",
+    )
     args = p.parse_args()
+
+    if args.distributed and args.eval_only:
+        raise ValueError(
+            "--eval-only cannot be combined with --distributed "
+            "(the eval runs on a single process)"
+        )
 
     if args.disable_flashinfer:
         from keys_values.attention import flashinfer_ops
@@ -437,17 +470,79 @@ def main() -> None:
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     dtype = torch.float32 if args.device == "cpu" else torch.bfloat16
-    fabric = SingleDevice.create(args.device)
+    fabric = (
+        Distributed.create(args.device)
+        if args.distributed
+        else SingleDevice.create(args.device)
+    )
+    # Global micro-batch indices owned by this rank (all of them with one
+    # process); the divisibility error fires before any download.
+    micros = local_micro_indices(
+        fabric.rank, fabric.world_size, args.prompts_per_update
+    )
+    # With several ranks grpo_step only accumulates; the driver all-reduces
+    # the gradient (SUM) and steps the optimizer itself.
+    accumulate_only = fabric.world_size > 1
+    # Reseed before every rollout from (seed, step, global micro) so the ranks'
+    # disjoint micro sets sample differently and a given micro-batch is
+    # reproducible across world sizes. KV_GRPO_SEED_PER_PROMPT=1 applies the
+    # same rule to a single process (N=4-vs-1 smoke test). Off by default in a
+    # single process, so its RNG stream is today's.
+    reseed_rollouts = (
+        accumulate_only or os.environ.get("KV_GRPO_SEED_PER_PROMPT") == "1"
+    )
+    log = print if fabric.is_main() else (lambda *a, **k: None)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    print(
-        f"math_verify: {'yes' if HAVE_MATH_VERIFY else 'NO (string match only)'}",
-        flush=True,
-    )
 
-    checkpoint_dir = auto_download_checkpoint(
-        model_name=args.model, access_token=args.access_token
-    )
+    def prepare_data():
+        checkpoint_dir = auto_download_checkpoint(
+            model_name=args.model, access_token=args.access_token
+        )
+        eval_sets = {
+            k: load_problems(k, EVAL_SETS, args.n_eval, verbose=fabric.is_main())
+            for k in args.eval_sets.split(",")
+            if k
+        }
+        for k, v in eval_sets.items():
+            log(
+                f"eval {k}: {len(v)} problems x {args.eval_samples} samples",
+                flush=True,
+            )
+        train_records = []
+        if not args.eval_only:
+            train_records = load_problems(
+                args.train_dataset,
+                TRAIN_SETS,
+                args.train_limit,
+                difficulty_max=args.difficulty_max,
+                difficulty_min=args.difficulty_min,
+                verbose=fabric.is_main(),
+            )
+            random.Random(args.seed).shuffle(train_records)
+            log(
+                f"train {args.train_dataset}: {len(train_records)} problems",
+                flush=True,
+            )
+        return checkpoint_dir, eval_sets, train_records
+
+    # Rank 0 prepares the output dir, the checkpoint and the datasets, then
+    # the other ranks repeat the same calls (cache hits).
+    if fabric.is_main():
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if accumulate_only:
+            # A reused --out-dir must not let the other ranks skip an eval wait.
+            for marker in out_dir.glob("eval_done_*"):
+                marker.unlink()
+        log(
+            f"math_verify: {'yes' if HAVE_MATH_VERIFY else 'NO (string match only)'}",
+            flush=True,
+        )
+        checkpoint_dir, eval_sets, train_records = prepare_data()
+        fabric.barrier()
+    else:
+        fabric.barrier()
+        checkpoint_dir, eval_sets, train_records = prepare_data()
+
     tokenizer = Tokenizer(checkpoint_dir)
     if args.lora_r > 0:
         config = ConfigLoRA.from_file(
@@ -473,25 +568,6 @@ def main() -> None:
     if pad_id is None:
         pad_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else 0
     eos_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else None
-
-    eval_sets = {
-        k: load_problems(k, EVAL_SETS, args.n_eval)
-        for k in args.eval_sets.split(",")
-        if k
-    }
-    for k, v in eval_sets.items():
-        print(f"eval {k}: {len(v)} problems x {args.eval_samples} samples", flush=True)
-    train_records = []
-    if not args.eval_only:
-        train_records = load_problems(
-            args.train_dataset,
-            TRAIN_SETS,
-            args.train_limit,
-            difficulty_max=args.difficulty_max,
-            difficulty_min=args.difficulty_min,
-        )
-        random.Random(args.seed).shuffle(train_records)
-        print(f"train {args.train_dataset}: {len(train_records)} problems", flush=True)
 
     check_valid_checkpoint_dir(checkpoint_dir)
     # Attention backend. Must reach both the model and the caches (the caches
@@ -528,7 +604,7 @@ def main() -> None:
     if args.checkpoint:
         sd = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         gpt_model.load_state_dict(sd, strict=True)
-        print(f"loaded policy from {args.checkpoint}", flush=True)
+        log(f"loaded policy from {args.checkpoint}", flush=True)
     gpt_model.to(fabric.device)
 
     cache_kwargs = dict(mha_kwargs)
@@ -599,7 +675,7 @@ def main() -> None:
                     scores.append(answer_reward(text, rec["answer"]))
             acc = sum(scores) / max(len(scores), 1)
             out[name] = acc
-            print(
+            log(
                 f"[eval @ {tag}] {name} avg@{k} = {acc:.3f} "
                 f"(n={len(recs)}) | mean len {sum(lengths) / max(len(lengths), 1):.0f} "
                 f"| truncated {truncated / max(len(scores), 1):.2f} "
@@ -607,6 +683,21 @@ def main() -> None:
                 flush=True,
             )
         return out
+
+    def gated_eval(tag: str, key: int, k: int = 0) -> dict[str, float] | None:
+        """Rank 0 evaluates; with several ranks it then touches
+        ``out_dir / eval_done_<key>`` and the other ranks poll for that file
+        (outside any collective, so the NCCL timeout does not apply) and
+        return None. Single process: plain ``eval_model``, no marker."""
+        marker = out_dir / f"eval_done_{key}"
+        if fabric.is_main():
+            res = eval_model(tag, k=k)
+            if accumulate_only:
+                marker.touch()
+            return res
+        while not marker.exists():
+            time.sleep(60)
+        return None
 
     if args.eval_only:
         res = eval_model(
@@ -624,20 +715,23 @@ def main() -> None:
 
         optimizer = bnb.optim.PagedAdamW8bit(trainable, lr=args.lr)
 
+    # Non-main ranks keep an unused history (they never write it).
     history = (
-        [] if args.skip_initial_eval else [{"step": 0, "eval": eval_model("step 0")}]
+        [] if args.skip_initial_eval else [{"step": 0, "eval": gated_eval("step 0", 0)}]
     )
     for step in range(1, args.steps + 1):
         t0 = time.perf_counter()
         micro_metrics = []
+        problems: list[str] = []
         step_len: list[int] = []
         step_spread: list[float] = []
         step_overlong: list[float] = []
         step_raw: list[float] = []
-        for micro in range(args.prompts_per_update):
+        for k, micro in enumerate(micros):
             rec = train_records[
                 ((step - 1) * args.prompts_per_update + micro) % len(train_records)
             ]
+            problems.append(rec["id"])
             prompt_ids = encode(rec).unsqueeze(0)
 
             def reward_fn(p_ids, completion_ids):
@@ -653,6 +747,8 @@ def main() -> None:
                 step_spread.append(1.0 if max(vals) - min(vals) > 1e-9 else 0.0)
                 return torch.tensor(vals, dtype=torch.float32)
 
+            if reseed_rollouts:
+                torch.manual_seed(rollout_seed(args.seed, step, micro))
             micro_metrics.append(
                 grpo_step(
                     gpt_model=gpt_model,
@@ -667,8 +763,15 @@ def main() -> None:
                     eos_token_id=eos_id,
                     pad_token_id=pad_id,
                     advantage_mode=args.adv_mode,
-                    zero_grad=(micro == 0),
-                    optimizer_step=(micro == args.prompts_per_update - 1),
+                    zero_grad=(k == 0),
+                    optimizer_step=(
+                        False
+                        if accumulate_only
+                        else micro == args.prompts_per_update - 1
+                    ),
+                    # Unchanged across world sizes: rank r accumulates
+                    # (1/PPU) * sum of its micro gradients, the SUM
+                    # all-reduce below yields the single-process gradient.
                     grad_scale=1.0 / args.prompts_per_update,
                     backward_tmp_gb=args.backward_tmp_gb,
                     dense_baseline=args.dense_baseline,
@@ -678,49 +781,73 @@ def main() -> None:
                     fast_generate_chunk_size=args.fast_generate_chunk_size,
                 )
             )
-        mean_r = sum(m["mean_reward"] for m in micro_metrics) / len(micro_metrics)
-        dt = time.perf_counter() - t0
-        entry = {
-            "step": step,
-            "reward": mean_r,
-            "sec": dt,
-            "mean_len": sum(step_len) / max(len(step_len), 1),
-            "spread": sum(step_spread) / max(len(step_spread), 1),
-            "overlong_frac": sum(step_overlong) / max(len(step_overlong), 1),
-            # Correctness-only reward (no overlong penalty): comparable
-            # across runs with and without --overlong-penalty.
-            "reward_raw": sum(step_raw) / max(len(step_raw), 1),
-        }
-        msg = (
-            f" | len {entry['mean_len']:.0f} spread {entry['spread']:.2f}"
-            f" overlong_frac {entry['overlong_frac']:.2f}"
-            f" raw {entry['reward_raw']:.3f}"
+        if accumulate_only:
+            fabric.all_reduce_grads_(trainable)
+            optimizer.step()
+        # No-op with one process (returns [dict]); otherwise every rank
+        # receives every rank's per-micro records.
+        gathered = fabric.all_gather_object(
+            {
+                "micros": micros,
+                "problems": problems,
+                "micro_metrics": micro_metrics,
+                "step_len": step_len,
+                "step_spread": step_spread,
+                "step_overlong": step_overlong,
+                "step_raw": step_raw,
+            }
         )
-        for key in ("grad_peak_device_mib", "parked_peak_mib", "parked_peak_count"):
-            if key in micro_metrics[0]:
-                entry[key] = max(m[key] for m in micro_metrics)
-        if "grad_peak_device_mib" in entry:
-            msg += f" | dev peak {entry['grad_peak_device_mib'] / 1024:.1f}G"
-        if "grad_sdpa_mode" in micro_metrics[0]:
-            # SDPA mode of the gradient cells (flexattention / qpadded-pytorch)
-            entry["grad_sdpa_mode"] = micro_metrics[0]["grad_sdpa_mode"]
-            msg += f" | grad {entry['grad_sdpa_mode']}"
-        print(f"step {step:4d} | reward {mean_r:.3f} | {dt:.1f}s{msg}", flush=True)
-        history.append(entry)
+        # After the gather: rank 0's `sec` includes the wait for the slowest
+        # rank, i.e. the true step time.
+        dt = time.perf_counter() - t0
+        if fabric.is_main():
+            # Today's formulas (sorted by global micro index); appends the
+            # `problems` and `prompt_rewards` keys after the existing ones.
+            agg = aggregate_step_metrics(gathered)
+            entry = {"step": step, "reward": agg.pop("reward"), "sec": dt, **agg}
+            msg = (
+                f" | len {entry['mean_len']:.0f} spread {entry['spread']:.2f}"
+                f" overlong_frac {entry['overlong_frac']:.2f}"
+                f" raw {entry['reward_raw']:.3f}"
+            )
+            if "grad_peak_device_mib" in entry:
+                msg += f" | dev peak {entry['grad_peak_device_mib'] / 1024:.1f}G"
+            if "grad_sdpa_mode" in entry:
+                # SDPA mode of the gradient cells (flexattention / qpadded-pytorch)
+                msg += f" | grad {entry['grad_sdpa_mode']}"
+            log(
+                f"step {step:4d} | reward {entry['reward']:.3f} | {dt:.1f}s{msg}",
+                flush=True,
+            )
+            history.append(entry)
+        # Every rank evaluates this condition identically.
         if step % args.eval_every == 0 and step < args.steps:
-            history.append({"step": step, "eval": eval_model(f"step {step}")})
-            if args.save_intermediate:
-                torch.save(gpt_model.state_dict(), out_dir / f"step{step}.pt")
-        with open(out_dir / "history.json", "w") as f:
-            json.dump(history, f, indent=2)
+            if accumulate_only:
+                # Cheap guard against drift: all ranks evaluate / save rank
+                # 0's weights.
+                fabric.broadcast_params_(trainable, src=0)
+            res = gated_eval(f"step {step}", step)
+            if fabric.is_main():
+                history.append({"step": step, "eval": res})
+                if args.save_intermediate:
+                    torch.save(gpt_model.state_dict(), out_dir / f"step{step}.pt")
+        if fabric.is_main():
+            with open(out_dir / "history.json", "w") as f:
+                json.dump(history, f, indent=2)
 
+    # The final eval needs no marker: leave the process group first, so the
+    # other ranks exit while rank 0 evaluates alone.
+    fabric.barrier()
+    fabric.close()
+    if not fabric.is_main():
+        return
     torch.save(gpt_model.state_dict(), out_dir / "final.pt")
     history.append(
         {"step": args.steps, "eval": eval_model("final", k=args.final_eval_samples)}
     )
     with open(out_dir / "history.json", "w") as f:
         json.dump(history, f, indent=2)
-    print(f"done; artifacts in {out_dir}")
+    log(f"done; artifacts in {out_dir}")
 
 
 if __name__ == "__main__":

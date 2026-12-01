@@ -120,8 +120,10 @@ offload, which is itself a result for the paper.
 ### 5. Batch: `--prompts-per-update` 4 -> 8 / 16
 
 - Command: `--prompts-per-update 8` with `torchrun --nproc_per_node 8` and
-  `--distributed` from `DATA_PARALLEL_PLAN.md`; 16 needs two nodes or phase 3
-  (group split).
+  `--distributed` (`RUNNING_RL.md` section 4). `--prompts-per-update 16` runs
+  on the same 8 GPUs with two micro-batches per rank (`PPU // N = 2`) at
+  about twice the step time; two nodes are needed only to keep one
+  micro-batch per rank. The group split (phase 3) is not needed for this.
 - Tests: whether more prompts per update (less gradient noise) is what
   separates us from Sparrow, independent of cache type. Also the paper's
   wall-clock comparison at the scale others train at.
