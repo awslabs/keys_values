@@ -557,6 +557,10 @@ class SingleTokenFastInferenceDriver:
             self.model.assign_kv_caches(self._kv_caches)
             torch._dynamo.reset()
             torch.compiler.reset()
+            # Without setting this flag, the graph is recompiled all the time,
+            # because there are int members in classes of the underlying code
+            # which keep changing (e.g., `self.num_hits[args]`)
+            torch._dynamo.config.allow_unspec_int_on_nn_module = True
             self._inference_graph = torch.compile(
                 partial(single_token_forward, model=self.model),
                 fullgraph=True,
