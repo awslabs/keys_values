@@ -807,7 +807,6 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         )
         self._recreate_graph = recreate_graph
         self._token_idx_since_last_update = None
-        self._just_did_reset = False
 
     @property
     def model(self) -> LongContextInferenceModel:
@@ -818,14 +817,11 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         self._token_idx_since_last_update = []
 
     def reset(self):
-        self._driver.initialize(recreate_graph=True)
-        self._just_did_reset = True
+        self._driver._compile_graph(recreate_graph=True)
 
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
         logits = self._model(prompt, targets=None)
-        if not self._just_did_reset:
-            self._initialize_driver()
-        self._just_did_reset = False
+        self._initialize_driver()
         return logits
 
     def inference_for_token(self, token_idx: torch.Tensor) -> torch.Tensor:
