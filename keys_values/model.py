@@ -116,8 +116,6 @@ class GPT(nn.Module):
         """
         from keys_values.kvcache.basics import DenseKVCache
 
-        if not isinstance(value, torch.Tensor) and value <= 0:
-            raise ValueError(f"value = {value}, must be positive")
         self._max_seq_length = value
         # KV caches and sequence length.
         # We do not change them here, but output a warning if default caches are
@@ -341,13 +339,6 @@ class GPT(nn.Module):
                 f"idx must be 1D or 2D tensor, but idx.shape = {idx.shape}"
             )
         num = idx.size(1)
-        if (
-            not isinstance(self.max_seq_length, torch.Tensor)
-            and self.max_seq_length < num
-        ):
-            raise ValueError(
-                f"Cannot forward sequence of length {num}, max seq length is only {self.max_seq_length}."
-            )
 
         x = self.transformer.wte(idx)  # (batch_size, num, n_embd)
         if self.config.scale_embeddings:

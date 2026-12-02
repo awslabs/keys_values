@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import partial
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple, Dict, Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -25,15 +25,13 @@ from keys_values.attention.attention_utils import (
 from keys_values.attention.base import (
     MultiHeadSelfAttention,
     DefaultKeysAndValues,
-    SDPA_IMPL_EAGER_BLOCKS,
-    SDPA_IMPL_FLEXATTENTION,
 )
 from keys_values.attention.sdpa_op import scatter_on_buffers
 from keys_values.generate.single_token import (
     SingleTokenLongContextInference,
     DefaultSingleTokenInference,
 )
-from keys_values.kvcache.base import DefaultKVCache
+from keys_values.kvcache.base import KVCache
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
@@ -72,7 +70,14 @@ def update_keys_values(
     return result_keys, result_values, index, positions
 
 
-class SingleTokenInferenceKVCache(DefaultKVCache):
+# Call as `sdpa(query, key, value, input_pos, token_positions) -> attn_outputs`
+SDPAFunction = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    torch.Tensor,
+]
+
+
+class SingleTokenInferenceKVCache(KVCache):
     """
     Specific :class:`DefaultKVCache` implementation used to build the single
     token inference graph in :class:`SingleTokenFastInferenceDriver`. What is
@@ -95,7 +100,7 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         max_batch_size: int,
         cache_length: int,
         layer_idx: int,
-        mha: MultiHeadSelfAttention,
+        sdpa: SDPAFunction,
         dtype: Optional[torch.dtype],
     ):
         super().__init__(
@@ -104,8 +109,9 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
             cache_length=cache_length,
             block_idx=layer_idx,
             dtype=dtype,
-            mha=mha,
         )
+        self._sdpa = sdpa
+        self._device = None  # Unassigned so far
         self._orig_keys = None
         self._orig_values = None
         self._next_positions = None
@@ -116,21 +122,6 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         self._new_token_positions = None
         if self.mha._get_sliding_window_size(layer_idx) is not None:
             raise ValueError("config.sliding_window_size is not supported")
-        # Choice of SDPA kernel:
-        # - If FlexAttn is available: Use that (SDPA_IMPL_FLEXATTENTION)
-        # - Otherwise, use SDPA_IMPL_EAGER_BLOCKS
-        #
-        # For both SDPA_IMPL_FLEXATTENTION and SDPA_IMPL_EAGER_BLOCKS, we map
-        # NaN -> minus infinity before sending scores into softmax. This is how
-        # we implement the "cat" mode with inputs of fixed shape.
-        if self.mha.has_flex_attention:
-            sdpa_mode = SDPA_IMPL_FLEXATTENTION
-        else:
-            sdpa_mode = SDPA_IMPL_EAGER_BLOCKS
-        self._sdpa_kwargs = dict(
-            sdpa_mode=sdpa_mode,
-            sliding_window_size=None,
-        )
 
     def initialize(
         self,
@@ -155,6 +146,10 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         if not torch.compiler.is_compiling() and input_pos.item() <= 0:
             raise ValueError(f"input_pos = {input_pos.item()}, must be positive")
         assert input_pos.ndim == 1 and input_pos.numel() == 1
+        if self._device is None:
+            self._device = keys.device
+        if self._dtype is None:
+            self._dtype = keys.dtype
         self._orig_keys = keys
         self._orig_values = values
         self._next_positions = next_positions
@@ -163,6 +158,10 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         self._new_key = None
         self._new_value = None
         self._new_token_positions = None
+
+    @property
+    def device(self) -> Optional[torch.device]:
+        return self._device
 
     def _check_is_initialized(self):
         if self._orig_keys is None:
@@ -177,10 +176,6 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
     def input_pos(self) -> InputPosType:
         self._check_is_initialized()
         return self._input_pos, False
-
-    def _forward_check_args(self, query, key, value, token_idx):
-        if not torch.compiler.is_compiling():
-            super()._forward_check_args(query, key, value, token_idx)
 
     def token_positions(self) -> torch.Tensor:
         self._check_is_initialized()
@@ -209,7 +204,6 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         self._check_is_initialized()
         if self._new_key is not None:
             raise IndexError("'forward' can be called only once")
-        self._forward_check_args(query, key, value, token_idx)
         num = token_idx.shape[-1]
         self._new_key = key
         self._new_value = value
@@ -249,13 +243,12 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
             new_tps,
         )
 
-        attn_outputs, _ = self.mha.scaled_dot_product_attention(
-            query=query,
-            k_and_v=DefaultKeysAndValues(updated_keys, updated_values),
-            input_pos=self.input_pos,
-            token_positions=self._new_token_positions,
-            return_attn_weights=False,
-            **self._sdpa_kwargs,
+        attn_outputs = self._sdpa(
+            query,
+            updated_keys,
+            updated_values,
+            self._input_pos,
+            self._new_token_positions,
         )
         return attn_outputs.reshape(self.batch_size, num, -1)
 
@@ -352,6 +345,13 @@ def _get_mha_kwargs(mha: MultiHeadSelfAttention) -> Dict[str, Any]:
         use_flashinfer=mha._use_flashinfer,
         use_flexattn_for_prefill=mha._use_flexattn_for_prefill,
     )
+
+
+def _get_sdpa_from_mha(
+    mha: MultiHeadSelfAttention,
+) -> SDPAFunction:
+    # TODO!
+    pass
 
 
 def _zero_tensor(shape: Tuple[int, ...], **kwargs) -> torch.Tensor:
