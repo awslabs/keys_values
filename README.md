@@ -379,6 +379,9 @@ where time is spent.
 
 ### Fast Single-Token Inference
 
+ATTENTION: This feature is currently switched off, since bugs need to be fixed.
+See [#183](https://github.com/awslabs/keys_values/issues/183).
+
 Say we run inference with an advanced cache policy such as H2O. Prompt processing
 may run fast, but token generation is typically quite slow. For each token, we
 need a forward pass through the entire model. Worse, the score values of the policy

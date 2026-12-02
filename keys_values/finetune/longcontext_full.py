@@ -426,6 +426,12 @@ def setup_internal(
     size_log_quantiles: Optional[str],
     debug_dont_use_autograd_hooks: bool,
 ) -> None:
+    if eval.fast_generate_chunk_size is not None and eval.fast_generate_chunk_size > 0:
+        raise NotImplementedError(
+            "The option --eval.fast_generate_chunk_size is currently disabled. "
+            "Bugs need to be fixed:\n"
+            "See https://github.com/awslabs/keys_values/issues/183"
+        )
     # TODO: This precludes running on CPU. Do we want that?
     if not Fabric.cuda_is_available():
         raise ValueError("CUDA not available")

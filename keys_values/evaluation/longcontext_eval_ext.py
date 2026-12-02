@@ -494,6 +494,12 @@ def main(
             f"top_k:       {sample_metric_kwargs['top_k']}\n"
             f"top_p:       {sample_metric_kwargs['top_p']}\n"
         )
+        if fast_generate_chunk_size is not None and fast_generate_chunk_size > 0:
+            raise NotImplementedError(
+                "The option --eval.fast_generate_chunk_size is currently disabled. "
+                "Bugs need to be fixed:\n"
+                "See https://github.com/awslabs/keys_values/issues/183"
+            )
         if fast_generate_chunk_size is not None:
             print(f"eval.fast_generate_chunk_size: {fast_generate_chunk_size}")
 
