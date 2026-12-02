@@ -2062,6 +2062,8 @@ def validate_sample_metric(
     model.eval()
     sum_metric_values = 0.0
     num_entries = 0
+    if single_token_inference is not None:
+        single_token_inference.reset()
     for k, batch in enumerate(val_dataloader):
         if k >= eval.max_iters:
             break

@@ -557,10 +557,6 @@ class SingleTokenFastInferenceDriver:
             self.model.assign_kv_caches(self._kv_caches)
             torch._dynamo.reset()
             torch.compiler.reset()
-            # Without setting this flag, the graph is recompiled all the time,
-            # because there are int members in classes of the underlying code
-            # which keep changing (e.g., `self.num_hits[args]`)
-            torch._dynamo.config.allow_unspec_int_on_nn_module = True
             self._inference_graph = torch.compile(
                 partial(single_token_forward, model=self.model),
                 fullgraph=True,
@@ -786,6 +782,16 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
     """
     Wraps :class:`SingleTokenFastInferenceDriver`. The driver object is
     created here.
+
+    If `recreate_graph == True`, the driver is initialized with graph
+    recompilation with each call of :meth:`process_prompt`. This is safe, but
+    can be slow.
+
+    For the default `recreate_graph == False`, it is important to call
+    :meth:`reset` whenever there are changes to the model (e.g., its weights)
+    or anything else the compiled graph depends on (except its well-defined
+    inputs, which include `input_pos` and `max_seq_length`). Otherwise, the risk
+    is to silently sample from the wrong model.
     """
 
     def __init__(
@@ -801,6 +807,7 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         )
         self._recreate_graph = recreate_graph
         self._token_idx_since_last_update = None
+        self._just_did_reset = False
 
     @property
     def model(self) -> LongContextInferenceModel:
@@ -810,9 +817,15 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         self._driver.initialize(recreate_graph=self._recreate_graph)
         self._token_idx_since_last_update = []
 
+    def reset(self):
+        self._driver.initialize(recreate_graph=True)
+        self._just_did_reset = True
+
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
         logits = self._model(prompt, targets=None)
-        self._initialize_driver()
+        if not self._just_did_reset:
+            self._initialize_driver()
+        self._just_did_reset = False
         return logits
 
     def inference_for_token(self, token_idx: torch.Tensor) -> torch.Tensor:

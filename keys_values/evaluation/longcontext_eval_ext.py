@@ -818,6 +818,8 @@ def eval_for_setup_internal(
                 )
                 current_task = task
                 batch_idx = 0  # Reset
+                if single_token_inference is not None:
+                    single_token_inference.reset()
 
             t0 = time.perf_counter()
             if time_generate_only:

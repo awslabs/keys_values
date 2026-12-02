@@ -24,10 +24,16 @@ class SingleTokenLongContextInference:
     length) as well as inference for a single additional token.
 
     Usage:
-    - Process prompt by :meth:`process_prompt`
-    - Generate tokens by :func:`batched_generate_fn`. This is iterating
-      between calling :meth:`inference_for_token` and sampling a new batch
-      of single tokens.
+    - Call :meth:`reset` before starting a loop over evaluations. It is
+      important to call :meth:`reset` whenever there is a change to the model,
+      for example model weights are changed. Some subclasses may use compiled
+      graphs which are normally re-used for different evaluation tasks, but
+      which become stale if the underlying model changes.
+    - For each evaluation task:
+      - Process prompt and generate tokens by calling :func:`batched_generate_fn`.
+        This function first calls :meth:`process_prompt` on the prompt, then
+        iterates between calling :meth:`inference_for_token` and sampling a new
+        batch of single tokens.
 
     NOTE: Use `model.gpt_model.max_seq_length = X` in order to adjust the
     sequence length (where `X = prompt.shape[-1] + max_returned_tokens`), ideally
@@ -37,6 +43,15 @@ class SingleTokenLongContextInference:
 
     @property
     def model(self) -> LongContextInferenceModel:
+        raise NotImplementedError
+
+    def reset(self):
+        """
+        This method must be called at the start of an evaluation loop, in which
+        for each task, :meth:`process_prompt` is called for the prompt, then
+        :meth:`inference_for_token` for each generated token.
+
+        """
         raise NotImplementedError
 
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
@@ -81,6 +96,9 @@ class DefaultSingleTokenInference(SingleTokenLongContextInference):
     @property
     def model(self) -> LongContextInferenceModel:
         return self._model
+
+    def reset(self):
+        pass
 
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
         return self._model(prompt, targets=None)
