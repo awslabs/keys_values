@@ -710,20 +710,13 @@ class FlexAttentionArgs:
         return self.attn_chunk_manager.transform_q_len(q_len)
 
 
-def pad_arguments(
-    flexatt_args: FlexAttentionArgs,
+def _pad_arguments(
     query: torch.Tensor,
     key: torch.Tensor,
     value: Optional[torch.Tensor],
-    is_prefill: bool,
+    pad_q: int,
+    pad_kv: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], int, int]:
-    kv_len = key.shape[2]
-    q_len = query.shape[2]
-    pad_kv = flexatt_args.transform_kv_len(kv_len) - kv_len
-    if is_prefill:
-        pad_q = pad_kv
-    else:
-        pad_q = flexatt_args.transform_q_len(q_len) - q_len
     if pad_q > 0:
         # Use zero padding for query.
         # Importantly, zeros are appended **on the left**, not on the right.
@@ -739,6 +732,39 @@ def pad_arguments(
         if value is not None:
             value = zeropad_4d_tensor_on_left(value, pad_kv)
     return query, key, value, pad_q, pad_kv
+
+
+def _pad_q_kv_from_args(
+    flexatt_args: FlexAttentionArgs,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    is_prefill: bool,
+) -> Tuple[int, int]:
+    kv_len = key.shape[2]
+    q_len = query.shape[2]
+    pad_kv = flexatt_args.transform_kv_len(kv_len) - kv_len
+    if is_prefill:
+        pad_q = pad_kv
+    else:
+        pad_q = flexatt_args.transform_q_len(q_len) - q_len
+    return pad_q, pad_kv
+
+
+def pad_arguments(
+    flexatt_args: FlexAttentionArgs,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: Optional[torch.Tensor],
+    is_prefill: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], int, int]:
+    pad_q, pad_kv = _pad_q_kv_from_args(flexatt_args, query, key, is_prefill)
+    return _pad_arguments(
+        query=query,
+        key=key,
+        value=value,
+        pad_q=pad_q,
+        pad_kv=pad_kv,
+    )
 
 
 def _reorder_key_value(
@@ -764,6 +790,42 @@ def _reorder_key_value(
     return key, value, extra_info, do_reorder
 
 
+def _sdpa_flexatt_helper_given_pad_args(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale_factor: Optional[float],
+    extend_kv: bool,
+    enable_gqa: bool,
+    n_head: int,
+    head_size: int,
+    pad_q: int,
+    pad_kv: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool, bool, int, int]:
+    if enable_gqa and extend_kv:
+        key = repeat_interleave(key, n_head)
+        value = repeat_interleave(value, n_head)
+        enable_gqa = False
+        extend_kv = True
+    else:
+        extend_kv = False
+    # Padding due to kv_len, q_len transformations
+    query, key, value, pad_q, pad_kv = _pad_arguments(
+        query,
+        key,
+        value,
+        pad_q=pad_q,
+        pad_kv=pad_kv,
+    )
+    # Deal with non-standard `scale_factor`
+    if scale_factor is not None:
+        diff = scale_factor * math.sqrt(head_size)
+        if not (0.999 < diff < 1.001):
+            query = query * diff
+
+    return query, key, value, extend_kv, enable_gqa, pad_q, pad_kv
+
+
 def _sdpa_flexatt_helper(
     flexatt_args: FlexAttentionArgs,
     query: torch.Tensor,
@@ -776,28 +838,19 @@ def _sdpa_flexatt_helper(
     head_size: int,
     is_prefill: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool, bool, int, int]:
-    if enable_gqa and extend_kv:
-        key = repeat_interleave(key, n_head)
-        value = repeat_interleave(value, n_head)
-        enable_gqa = False
-        extend_kv = True
-    else:
-        extend_kv = False
-    # Padding due to kv_len, q_len transformations
-    query, key, value, pad_q, pad_kv = pad_arguments(
-        flexatt_args,
-        query,
-        key,
-        value,
-        is_prefill=is_prefill,
+    pad_q, pad_kv = _pad_q_kv_from_args(flexatt_args, query, key, is_prefill)
+    return _sdpa_flexatt_helper_given_pad_args(
+        query=query,
+        key=key,
+        value=value,
+        scale_factor=scale_factor,
+        extend_kv=extend_kv,
+        enable_gqa=enable_gqa,
+        n_head=n_head,
+        head_size=head_size,
+        pad_q=pad_q,
+        pad_kv=pad_kv,
     )
-    # Deal with non-standard `scale_factor`
-    if scale_factor is not None:
-        diff = scale_factor * math.sqrt(head_size)
-        if not (0.999 < diff < 1.001):
-            query = query * diff
-
-    return query, key, value, extend_kv, enable_gqa, pad_q, pad_kv
 
 
 def scaled_dot_product_attention_flexatt(
