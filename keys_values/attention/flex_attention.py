@@ -156,7 +156,6 @@ class FlexAttnManager:
 
     def __init__(self, separate_compile_caches: bool = False):
         self._entries = dict()
-        self.num_hits = dict()
         self.separate_compile_caches = separate_compile_caches
 
     def _use_kv_lens(self) -> bool:
@@ -247,21 +246,7 @@ class FlexAttnManager:
             extend_kv = True if self._entries else False
             result = (attn_fn, extend_kv)
             self._entries[args] = result
-            self.num_hits[args] = 1
-        else:
-            self.num_hits[args] = self.num_hits[args] + 1
         return result
-
-    def report(self) -> str:
-        parts = [
-            self._args_to_str(*args) + f": {num_hits}"
-            for args, num_hits in sorted(
-                self.num_hits.items(),
-                key=lambda x: x[1],
-                reverse=True,
-            )
-        ]
-        return "\n".join(parts)
 
 
 def transform_len(
@@ -723,24 +708,6 @@ class FlexAttentionArgs:
 
     def transform_q_len(self, q_len: int) -> int:
         return self.attn_chunk_manager.transform_q_len(q_len)
-
-    def report(self) -> str:
-        parts = []
-        if self.attn_prefill_manager.num_hits:
-            parts.extend(
-                [
-                    "FlexAttention: attn_fn graphs and usage for prefill:",
-                    self.attn_prefill_manager.report(),
-                ]
-            )
-        if self.attn_chunk_manager.num_hits:
-            parts.extend(
-                [
-                    "FlexAttention: attn_fn graphs and usage for chunks:",
-                    self.attn_chunk_manager.report(),
-                ]
-            )
-        return "\n".join(parts)
 
 
 def pad_arguments(
