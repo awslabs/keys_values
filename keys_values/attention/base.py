@@ -43,7 +43,7 @@ from keys_values.attention.sdpa_wrapper import (
 )
 from keys_values.config import Config
 from keys_values.pos_encoding import position_encoding_factory, PositionEncoding
-from keys_values.rope_utils import ContextWidthType
+from keys_values.rope_utils import ContextWidthType, ConstantOrVector
 
 
 class KeysAndValues:
@@ -483,8 +483,13 @@ class MultiHeadSelfAttention:
         else:
             return SDPA_IMPL_QPADDED_PYTORCH
 
-    def get_scale_factor(self):
-        return self.pos_encoding.sdpa_scale_factor()
+    # TODO: `ConstantOrVector` coming from `pos_encoding.sdpa_scale_factor` is
+    # converted to `float` here, which leads to graph breaks when
+    # `torch.compile` is used. It would be better to pass it on and deal with
+    # it.
+    def get_scale_factor(self) -> float:
+        result = self.pos_encoding.sdpa_scale_factor()
+        return result.item() if isinstance(result, torch.Tensor) else result
 
     def tmp_array_limit_gb_value(self) -> Optional[float]:
         return None if self._tmp_array_limit_gb is None else self._tmp_array_limit_gb()
@@ -694,7 +699,7 @@ def eager_scaled_dot_product_attention(
 def scaled_dot_product_attention_in_blocks(
     query: torch.Tensor,
     k_and_v: KeysAndValues,
-    scale_factor: float,
+    scale_factor: ConstantOrVector,
     return_attn_weights: bool,
     input_pos: InputPosNoFlagType,
     token_positions: Optional[torch.Tensor],

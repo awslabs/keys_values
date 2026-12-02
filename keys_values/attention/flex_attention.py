@@ -36,6 +36,7 @@ from keys_values.attention.sdpa_wrapper import (
     zeropad_4d_tensor_on_left,
     nanpad_4d_tensor_on_left,
 )
+from keys_values.rope_utils import ConstantOrVector
 from keys_values.utils import repeat_interleave
 
 FlexAttnWithBlockMask = Callable[
@@ -794,7 +795,7 @@ def _sdpa_flexatt_helper_given_pad_args(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    scale_factor: Optional[float],
+    scale_factor: Optional[ConstantOrVector],
     extend_kv: bool,
     enable_gqa: bool,
     n_head: int,
@@ -820,8 +821,7 @@ def _sdpa_flexatt_helper_given_pad_args(
     # Deal with non-standard `scale_factor`
     if scale_factor is not None:
         diff = scale_factor * math.sqrt(head_size)
-        if not (0.999 < diff < 1.001):
-            query = query * diff
+        query = query * diff
 
     return query, key, value, extend_kv, enable_gqa, pad_q, pad_kv
 
@@ -831,7 +831,7 @@ def _sdpa_flexatt_helper(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    scale_factor: Optional[float],
+    scale_factor: Optional[ConstantOrVector],
     extend_kv: bool,
     enable_gqa: bool,
     n_head: int,
@@ -858,7 +858,7 @@ def scaled_dot_product_attention_flexatt(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    scale_factor: Optional[float],
+    scale_factor: Optional[ConstantOrVector],
     sliding_window_size: Optional[int],
     attention_logit_softcapping: Optional[float],
     input_pos: InputPosType,
@@ -1061,7 +1061,7 @@ def sdpa_flexatt_with_attn_weights(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    scale_factor: Optional[float],
+    scale_factor: Optional[ConstantOrVector],
     attention_logit_softcapping: Optional[float],
     input_pos: InputPosType,
     token_positions: Optional[torch.Tensor],

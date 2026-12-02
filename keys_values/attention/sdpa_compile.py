@@ -27,6 +27,7 @@ from keys_values.attention.flex_attention import (
     _sdpa_flexatt_helper_given_pad_args,
     _pad_q_kv_from_args,
 )
+from keys_values.rope_utils import ConstantOrVector
 
 # Type for basic SDPA expression used in compiled graph for inference. The
 # signature is:
@@ -35,11 +36,19 @@ from keys_values.attention.flex_attention import (
 #     query: torch.Tensor,
 #     key: torch.Tensor,
 #     value: torch.Tensor,
-#     input_pos: torch.Tensor,
 #     token_positions: torch.Tensor,
+#     input_pos: torch.Tensor,
+#     scale_factor: torch.Tensor,
 # ) -> torch.Tensor
 SDPAFunction = Callable[
-    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    [
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ],
     torch.Tensor,
 ]
 
@@ -48,7 +57,6 @@ def sdpa_for_flex_attention(
     flexatt_args: FlexAttentionArgs,
     q_shape: Tuple[int, int, int, int],
     kv_shape: Tuple[int, int, int, int],
-    scale_factor: Optional[float],
     device: torch.device,
     dtype: torch.dtype,
     is_prefill: bool,
@@ -63,7 +71,6 @@ def sdpa_for_flex_attention(
         flexatt_args: Arguments for `flex_atten
         q_shape: Shape of `query` argument
         kv_shape: Shape of `key, value` arguments
-        scale_factor: Scale factor for attention
         device: Device of arguments
         dtype: Data type of arguments
         is_prefill: Graph for prefilling?
@@ -78,7 +85,9 @@ def sdpa_for_flex_attention(
     _, n_query_groups, kv_len, _ = kv_shape
     assert n_head % n_query_groups == 0
     if is_prefill and q_len != kv_len:
-        raise ValueError(f"is_prefill == True, q_shape = {q_shape}, kv_shape = {kv_shape}")
+        raise ValueError(
+            f"is_prefill == True, q_shape = {q_shape}, kv_shape = {kv_shape}"
+        )
     if flexatt_args.forward_return_lse:
         raise ValueError("flexatt_args.forward_return_lse must be False")
     enable_gqa = n_query_groups < n_head
@@ -121,10 +130,9 @@ def sdpa_for_flex_attention(
         is_prefill=is_prefill,
     )
     return partial(
-        _sdpa_flexatt_helper_given_pad_args,
+        _sdpa_expr_for_flex_attention,
         attn_fn=attn_fn,
         extend_kv=extend_kv,
-        scale_factor=scale_factor,
         enable_gqa=_enable_gqa,
         pad_q=pad_q,
         pad_kv=pad_kv,
@@ -140,11 +148,11 @@ def _sdpa_expr_for_flex_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    input_pos: torch.Tensor,
     token_positions: torch.Tensor,
+    input_pos: torch.Tensor,
+    scale_factor: torch.Tensor,
     attn_fn: FlexAttnWithBlockMask,
     extend_kv: bool,
-    scale_factor: Optional[float],
     enable_gqa: bool,
     pad_q: int,
     pad_kv: int,
@@ -160,19 +168,19 @@ def _sdpa_expr_for_flex_attention(
         sort_if_3d=True,
     )
     # KV extension, padding, deal with `scale_factor`
-    # Adapted from `_sdpa_flexatt_helper`
-    # HIER: Resolve dependence on flexatt_args!!
-    query, key, value, extend_kv, enable_gqa, _, _ = _sdpa_flexatt_helper_given_pad_args(
-        query=query,
-        key=key,
-        value=value,
-        scale_factor=scale_factor,
-        extend_kv=extend_kv,
-        enable_gqa=enable_gqa,
-        n_head=n_head,
-        head_size=head_size,
-        pad_q=pad_q,
-        pad_kv=pad_kv,
+    query, key, value, extend_kv, enable_gqa, _, _ = (
+        _sdpa_flexatt_helper_given_pad_args(
+            query=query,
+            key=key,
+            value=value,
+            scale_factor=scale_factor,
+            extend_kv=extend_kv,
+            enable_gqa=enable_gqa,
+            n_head=n_head,
+            head_size=head_size,
+            pad_q=pad_q,
+            pad_kv=pad_kv,
+        )
     )
 
     result = attn_fn(
@@ -187,19 +195,14 @@ def _sdpa_expr_for_flex_attention(
     return result
 
 
+# TODO: `tmp_arrau_limit_gb` ??
 def sdpa_for_eager_attention(
-    scale_factor: float,
-) -> SDPAFunction:
-    return partial(_sdpa_expr_for_eager_attention, scale_factor=scale_factor)
-
-
-def _sdpa_expr_for_eager_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    input_pos: torch.Tensor,
     token_positions: torch.Tensor,
-    scale_factor: float,
+    input_pos: torch.Tensor,
+    scale_factor: torch.Tensor,
 ) -> torch.Tensor:
     return scaled_dot_product_attention_in_blocks(
         query=query,

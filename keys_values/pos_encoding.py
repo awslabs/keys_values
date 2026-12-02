@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from typing import Optional, Dict, Any, Union
+from typing import Optional, Dict, Any
 
 import torch
 
@@ -25,9 +25,8 @@ from keys_values.rope_utils import (
     apply_rope,
     get_cos_sin_for_rope,
     ContextWidthType,
+    ConstantOrVector,
 )
-
-ConstantOrVector = Union[float, torch.Tensor]
 
 
 class PositionEncoding:

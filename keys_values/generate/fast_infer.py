@@ -123,6 +123,7 @@ class SingleTokenInferenceKVCache(KVCache):
         token_positions: torch.Tensor,
         next_positions: torch.Tensor,
         input_pos: torch.Tensor,
+        scale_factor: torch.Tensor,
     ):
         assert keys.ndim == 4
         batch_size = keys.shape[0]
@@ -139,6 +140,7 @@ class SingleTokenInferenceKVCache(KVCache):
         if not torch.compiler.is_compiling() and input_pos.item() <= 0:
             raise ValueError(f"input_pos = {input_pos.item()}, must be positive")
         assert input_pos.ndim == 1 and input_pos.numel() == 1
+        assert scale_factor.ndim == 1 and scale_factor.numel() == 1
         if self._device is None:
             self._device = keys.device
         if self._dtype is None:
@@ -148,6 +150,7 @@ class SingleTokenInferenceKVCache(KVCache):
         self._next_positions = next_positions
         self._orig_token_positions = token_positions
         self._input_pos = input_pos
+        self._scale_factor = scale_factor
         self._new_key = None
         self._new_value = None
         self._new_token_positions = None
@@ -240,8 +243,9 @@ class SingleTokenInferenceKVCache(KVCache):
             query,
             updated_keys,
             updated_values,
-            self._input_pos,
             self._new_token_positions,
+            self._input_pos,
+            self._scale_factor,
         )
         return attn_outputs.reshape(self.batch_size, num, -1)
 
@@ -298,6 +302,9 @@ def single_token_forward(
     n_layer = keys.shape[0]
     config = model.config
     assert config.n_layer == n_layer
+    orig_max_seq_length = model.max_seq_length
+    model.max_seq_length = max_seq_length
+    scale_factor = model.mha.pos_encoding.sdpa_scale_factor()
     # Initialize KV caches
     kv_caches = model.get_kv_caches()
     for layer_idx, cache in enumerate(kv_caches):
@@ -308,9 +315,8 @@ def single_token_forward(
             token_positions=token_positions[layer_idx],
             next_positions=next_positions[layer_idx],
             input_pos=input_pos,
+            scale_factor=scale_factor,
         )
-    orig_max_seq_length = model.max_seq_length
-    model.max_seq_length = max_seq_length
     # Run forward pass
     logits = model(token_idx)
     model.max_seq_length = orig_max_seq_length
@@ -464,7 +470,6 @@ class SingleTokenFastInferenceDriver:
             config.head_size,
         )
         mha = self._orig_kv_caches[0].mha
-        scale_factor = mha.get_scale_factor()
         flexatt_args = mha.flexatt_args
         if flexatt_args is not None:
             # SDPA is FlexAttention
@@ -472,14 +477,13 @@ class SingleTokenFastInferenceDriver:
                 flexatt_args=flexatt_args,
                 q_shape=q_shape,
                 kv_shape=kv_shape,
-                scale_factor=scale_factor,
                 device=device,
                 dtype=dtype,
                 is_prefill=False,
             )
         else:
             # SDPA is eager implementation
-            self._sdpa = sdpa_for_eager_attention(scale_factor=scale_factor)
+            self._sdpa = sdpa_for_eager_attention
         self._kv_caches = [
             SingleTokenInferenceKVCache(
                 config=self.model.config,
@@ -499,7 +503,9 @@ class SingleTokenFastInferenceDriver:
         dtype = fst_cache.dtype
         # DEBUG:
         if device is None or dtype is None:
-            print(f"\n*** UUPS! Calling _compile_graph() with device={device}, dtype={dtype} ***")
+            print(
+                f"\n*** UUPS! Calling _compile_graph() with device={device}, dtype={dtype} ***"
+            )
         if (
             device is not None
             and dtype is not None
