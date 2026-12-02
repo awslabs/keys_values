@@ -533,6 +533,9 @@ class SingleTokenFastInferenceDriver:
         batch_size = fst_cache.batch_size
         device = fst_cache.device
         dtype = fst_cache.dtype
+        # DEBUG:
+        if device is None or dtype is None:
+            print(f"\n*** UUPS! Calling _compile_graph() with device={device}, dtype={dtype} ***")
         if (
             device is not None
             and dtype is not None
@@ -542,6 +545,7 @@ class SingleTokenFastInferenceDriver:
                 or self.batch_size != batch_size
             )
         ):
+            print("\n*** Compiling the graph ***")  # DEBUG
             # Compile the graph
             # Note: The real compilation takes place when the graph is used for
             # the first time, since only then the shapes of input arguments are
