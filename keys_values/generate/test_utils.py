@@ -68,7 +68,7 @@ def _inference_model(
 ) -> LongContextInferenceModel:
     if cache_name is None:
         cache_name = "dense-default"
-    gpt_model.max_seq_length = max_seq_length
+    gpt_model.set_max_seq_length(max_seq_length)
     gpt_model.assign_kv_caches(
         KVCacheFactory.create(
             gpt_model=gpt_model,

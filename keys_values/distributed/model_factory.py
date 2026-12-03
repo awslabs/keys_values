@@ -244,7 +244,7 @@ class GPTFullWrapper(GPTFull):
             )
         else:
             self.mha = mha
-        self.max_seq_length = config.block_size
+        self._max_seq_length = torch.tensor([config.block_size], dtype=torch.int32)
         self._start_of_layer_hook = None
         self._default_kv_cache = False
 
@@ -302,7 +302,7 @@ class GPTLoRAWrapper(GPTLoRA):
             )
         else:
             self.mha = mha
-        self.max_seq_length = config.block_size
+        self._max_seq_length = torch.tensor([config.block_size], dtype=torch.int32)
         self._start_of_layer_hook = None
         self._default_kv_cache = False
 
@@ -375,21 +375,18 @@ class GPTShardOfBlocks(GPTFull):
         else:
             self.mha = mha
         if self._has_layers():
-            self.max_seq_length = config.block_size
+            self._max_seq_length = torch.tensor([config.block_size], dtype=torch.int32)
 
     @property
-    def max_seq_length(self) -> int:
+    def max_seq_length(self) -> torch.Tensor:
         if self._has_layers():
             return self._max_seq_length
         else:
             raise NotImplementedError("Cannot be used for this model shard")
 
-    @max_seq_length.setter
-    def max_seq_length(self, value: int) -> None:
+    def set_max_seq_length(self, value: int) -> None:
         if self._has_layers():
-            # See https://gist.github.com/Susensio/979259559e2bebcd0273f1a95d7c1e79
-            # Would be best to get rid of the setter!
-            super(GPTShardOfBlocks, type(self)).max_seq_length.fset(self, value)
+            super(GPTShardOfBlocks, type(self)).set_max_seq_length(value)
         else:
             raise NotImplementedError("Cannot be used for this model shard")
 
@@ -456,7 +453,7 @@ class GPTShardCellBlock(CellBlocks):
         self._shard = shard
 
     @property
-    def max_seq_length(self) -> int:
+    def max_seq_length(self) -> torch.Tensor:
         return self._shard.max_seq_length
 
     def blocks_with_kwargs(self) -> Iterable[Tuple[int, BlockFull, Dict[str, Any]]]:

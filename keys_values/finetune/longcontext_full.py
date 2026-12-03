@@ -2116,7 +2116,7 @@ def generate_example(
         max_returned_tokens = 50
     max_returned_tokens += len(encoded)
 
-    if max_returned_tokens < gpt_model.max_seq_length:
+    if max_returned_tokens < gpt_model.max_seq_length.item():
         output = generate(
             model=model,
             prompt=encoded,
@@ -2132,7 +2132,7 @@ def generate_example(
     else:
         Fabric.print(
             f"Length of encoded instruction ({len(encoded)}) and eval.max_new_tokens ({eval.max_new_tokens}) "
-            f"exceeds model.max_seq_length ({gpt_model.max_seq_length}) used for training. Skipping example generation for efficiency. "
+            f"exceeds model.max_seq_length ({gpt_model.max_seq_length.item()}) used for training. Skipping example generation for efficiency. "
             f"The model's supported context size (post-training) is {gpt_model.config.block_size}.",
         )
 
@@ -2228,7 +2228,7 @@ def debug_compute_loss_and_gradient(
     input_ids = batch[INPUT_IDS_NAME].to(device=device)
     targets = batch["targets"].to(device=device)
     gpt_model.reset()
-    gpt_model.max_seq_length = input_ids.shape[1]
+    gpt_model.set_max_seq_length(input_ids.shape[1])
     logits = gpt_model(input_ids)
     loss_value = debug_loss_function(
         logits,

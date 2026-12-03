@@ -94,8 +94,7 @@ class GPT(nn.Module):
     def max_seq_length(self) -> torch.Tensor:
         return self._max_seq_length
 
-    @max_seq_length.setter
-    def max_seq_length(self, value: ContextWidthType) -> None:
+    def set_max_seq_length(self, value: ContextWidthType) -> None:
         """
         Calls to :meth:`forward` must be such that `idx.shape[-1] + input_pos`
         is no larger than the maximum sequence length.

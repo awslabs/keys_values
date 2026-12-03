@@ -139,7 +139,7 @@ class _Contender:
     def process_prompt(self, prompt: torch.Tensor, max_seq_length: int):
         self.activate()
         self.gpt_model.reset()
-        self.gpt_model.max_seq_length = max_seq_length
+        self.gpt_model.set_max_seq_length(max_seq_length)
         model = LongContextInferenceModel(
             gpt_model=self.gpt_model,
             head_model=None,

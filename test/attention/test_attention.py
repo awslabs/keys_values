@@ -557,7 +557,7 @@ def test_multi_head_attention_for_gemma(device, model_name, dtype):
     # Obtain RoPE parameters and compare
     with torch.device(device):
         model_new = GPT(config).to(dtype=dtype)
-    model_new.max_seq_length = T
+    model_new.set_max_seq_length(T)
     mha = model_new.mha
     pos_encoding = mha.pos_encoding
     assert isinstance(pos_encoding, LinearPositionEncoding)

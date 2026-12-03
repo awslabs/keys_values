@@ -35,7 +35,7 @@ class SingleTokenLongContextInference:
         iterates between calling :meth:`inference_for_token` and sampling a new
         batch of single tokens.
 
-    NOTE: Use `model.gpt_model.max_seq_length = X` in order to adjust the
+    NOTE: Use `model.gpt_model.set_max_seq_length(X)` in order to adjust the
     sequence length (where `X = prompt.shape[-1] + max_returned_tokens`), ideally
     before calling :meth:`process_prompt`. This is important for position
     encoding.

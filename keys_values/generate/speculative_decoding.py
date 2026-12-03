@@ -539,8 +539,8 @@ def speculative_generate_fn(
         stats = SpeculativeDecodingStats()
     target_gpt = target_model.gpt_model
     draft_gpt = draft_model.gpt_model
-    target_gpt.max_seq_length = max_returned_tokens
-    draft_gpt.max_seq_length = max_returned_tokens
+    target_gpt.set_max_seq_length(max_returned_tokens)
+    draft_gpt.set_max_seq_length(max_returned_tokens)
     target_device = _model_device(target_gpt)
     draft_device = _model_device(draft_gpt)
     out_device = prompt.device

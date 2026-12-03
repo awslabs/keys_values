@@ -301,8 +301,7 @@ def single_token_forward(
     n_layer = keys.shape[0]
     config = model.config
     assert config.n_layer == n_layer
-    orig_max_seq_length = model.max_seq_length
-    model.max_seq_length = max_seq_length
+    model.set_max_seq_length(max_seq_length)
     # Ensure that `scale_factor` is a vector of the same dtype as the arguments.
     # Otherwise, this leads to bugs downstream
     scale_factor = torch.zeros((1,), dtype=keys.dtype, device=keys.device)
@@ -321,7 +320,6 @@ def single_token_forward(
         )
     # Run forward pass
     logits = model(token_idx)
-    model.max_seq_length = orig_max_seq_length
     # Collect return arguments
     new_key = torch.cat(
         [cache.new_key().unsqueeze(0) for cache in kv_caches],
@@ -602,7 +600,7 @@ class SingleTokenFastInferenceDriver:
         self._input_pos[0] = input_pos
         if self._max_seq_length is None:
             self._max_seq_length = torch.zeros((1,), **i_kwargs)
-        self._max_seq_length[0] = self.model.max_seq_length
+        self._max_seq_length[:] = self.model.max_seq_length.item()
 
     def _set_next_positions(self):
         """

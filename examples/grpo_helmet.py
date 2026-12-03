@@ -115,7 +115,7 @@ def evaluate(
     for rec in records:
         ids = tokenizer.encode(prompt_style.apply(rec["input"]), device=fabric.device)
         prompt = ids.unsqueeze(0)
-        gpt_model.max_seq_length = int(prompt.shape[1]) + max_new
+        gpt_model.set_max_seq_length(int(prompt.shape[1]) + max_new)
         caps = [
             kvc.cache_length
             - (
