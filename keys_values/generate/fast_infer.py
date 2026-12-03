@@ -21,6 +21,7 @@ from keys_values.attention.attention_utils import (
     range_from_input_pos,
     InputPosType,
 )
+from keys_values.attention.flex_attention import FlexAttentionArgs
 from keys_values.attention.sdpa_compile import (
     SDPAExpression,
     sdpa_for_flex_attention,
@@ -474,7 +475,24 @@ class SingleTokenFastInferenceDriver:
         mha = self._orig_kv_caches[0].mha
         flexatt_args = mha.flexatt_args
         if flexatt_args is not None:
-            # SDPA is FlexAttention
+            # SDPA is FlexAttention.
+            # When kv_lens is None, FlexAttnForChunkManager uses score_mod=None,
+            # which does not convert NaN attention scores to -inf. In the "cat
+            # case" (cache not yet full), _copy_from_caches pads keys with NaN
+            # for unused slots. Those NaN keys produce NaN dot-product scores
+            # that propagate through softmax and completely corrupt the output.
+            # Setting kv_lens=[cache_length] triggers score_mod=nan_to_minus_infty,
+            # which converts NaN scores to -inf before softmax, masking the
+            # padding slots correctly.
+            print(f"\n*** flexatt_args.kv_lens = {flexatt_args.kv_lens}\n")  # DEBUG
+            if flexatt_args.kv_lens is None:
+                flexatt_args = FlexAttentionArgs(
+                    kv_lens=[self.cache_length],
+                    q_lens=flexatt_args.attn_chunk_manager.q_lens,
+                    extend_kv=flexatt_args.extend_kv,
+                    forward_return_lse=False,
+                    separate_compile_caches=flexatt_args.separate_compile_caches,
+                )
             self._sdpa = sdpa_for_flex_attention(
                 flexatt_args=flexatt_args,
                 q_shape=q_shape,
