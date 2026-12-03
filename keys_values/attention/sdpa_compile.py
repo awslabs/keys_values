@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import partial
-from typing import Callable, Tuple, Optional
+from typing import Callable, Tuple
 
 import torch
 
@@ -27,7 +27,6 @@ from keys_values.attention.flex_attention import (
     _sdpa_flexatt_helper_given_pad_args,
     _pad_q_kv_from_args,
 )
-from keys_values.rope_utils import ConstantOrVector
 
 # Type for basic SDPA expression used in compiled graph for inference. The
 # signature is:
@@ -40,7 +39,7 @@ from keys_values.rope_utils import ConstantOrVector
 #     input_pos: torch.Tensor,
 #     scale_factor: torch.Tensor,
 # ) -> torch.Tensor
-SDPAFunction = Callable[
+SDPAExpression = Callable[
     [
         torch.Tensor,
         torch.Tensor,
@@ -60,9 +59,9 @@ def sdpa_for_flex_attention(
     device: torch.device,
     dtype: torch.dtype,
     is_prefill: bool,
-) -> SDPAFunction:
+) -> SDPAExpression:
     """
-    Returns `SDPAFunction` expression to be used for FlexAttention SDPA inside
+    Returns `SDPAExpression` expression to be used for FlexAttention SDPA inside
     compiled inference graphs. This expression is directly based on a compiled
     SDPA graph returned by `flexatt_args.attn_fn`. The graph compilation is
     triggered here by calling the graph with arguments of the right shape.
@@ -133,7 +132,7 @@ def sdpa_for_flex_attention(
         _sdpa_expr_for_flex_attention,
         attn_fn=attn_fn,
         extend_kv=extend_kv,
-        enable_gqa=_enable_gqa,
+        enable_gqa=enable_gqa,  # Not `_enable_gqa`
         pad_q=pad_q,
         pad_kv=pad_kv,
     )

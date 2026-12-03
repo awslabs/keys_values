@@ -22,7 +22,7 @@ from keys_values.attention.attention_utils import (
     InputPosType,
 )
 from keys_values.attention.sdpa_compile import (
-    SDPAFunction,
+    SDPAExpression,
     sdpa_for_flex_attention,
     sdpa_for_eager_attention,
 )
@@ -95,7 +95,7 @@ class SingleTokenInferenceKVCache(KVCache):
         max_batch_size: int,
         cache_length: int,
         layer_idx: int,
-        sdpa: SDPAFunction,
+        sdpa: SDPAExpression,
         dtype: Optional[torch.dtype],
     ):
         super().__init__(
