@@ -112,6 +112,7 @@ class SingleTokenInferenceKVCache(KVCache):
         self._next_positions = None
         self._orig_token_positions = None
         self._input_pos = None
+        self._scale_factor = None
         self._new_key = None
         self._new_value = None
         self._new_token_positions = None
@@ -304,7 +305,10 @@ def single_token_forward(
     assert config.n_layer == n_layer
     orig_max_seq_length = model.max_seq_length
     model.max_seq_length = max_seq_length
-    scale_factor = model.mha.pos_encoding.sdpa_scale_factor()
+    # Ensure that `scale_factor` is a vector of the same dtype as the arguments.
+    # Otherwise, this leads to bugs downstream
+    scale_factor = torch.zeros((1,), dtype=keys.dtype, device=keys.device)
+    scale_factor[:] = model.mha.pos_encoding.sdpa_scale_factor()
     # Initialize KV caches
     kv_caches = model.get_kv_caches()
     for layer_idx, cache in enumerate(kv_caches):
