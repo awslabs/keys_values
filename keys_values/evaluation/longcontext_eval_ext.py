@@ -380,8 +380,8 @@ def main(
         out_dir = Path(_setup["out_dir"])
         model_type = _setup["model_type"]
         checkpoint_dir = _setup.get("checkpoint_dir")
-        kv_cache = _setup.get("kv_cache")
-        sdpa = _setup.get("sdpa")
+        _kv_cache = _setup.get("kv_cache")
+        _sdpa = _setup.get("sdpa")
         _eval_args = _setup.get("eval")
         print(f"\n{prefix}out_dir = {out_dir}, model_type = {model_type}")
         if checkpoint_dir is None:
@@ -441,20 +441,22 @@ def main(
                 batch_size = 2
         else:
             batch_size = _batch_size
-        if kv_cache is None:
-            kv_cache = cleanup_kvcache_kwargs(hyp_pars["kv_cache"])
+        kv_cache = cleanup_kvcache_kwargs(hyp_pars["kv_cache"])
+        if _kv_cache is not None:
+            kv_cache.update(_kv_cache)
         kv_cache = KVCacheArgs(**kv_cache)
         if kv_cache.cache_kwargs is None:
             kv_cache.cache_kwargs = dict()
         check_kv_cache(kv_cache)
-        if sdpa is None:
-            if "sdpa" in hyp_pars:
-                sdpa = hyp_pars["sdpa"]
-            else:
-                sdpa = dict(
-                    flex_attention=True,
-                    flex_extend_kv=False,
-                )
+        if "sdpa" in hyp_pars:
+            sdpa = hyp_pars["sdpa"]
+        else:
+            sdpa = dict(
+                flex_attention=True,
+                flex_extend_kv=False,
+            )
+        if _sdpa is not None:
+            sdpa.update(_sdpa)
         sdpa = SDPAArgs(**sdpa)
         if verbose is None:
             verbose = hyp_pars.get("verbose")
