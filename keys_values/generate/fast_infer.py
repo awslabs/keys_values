@@ -21,7 +21,6 @@ from keys_values.attention.attention_utils import (
     range_from_input_pos,
     InputPosType,
 )
-from keys_values.attention.flex_attention import FlexAttentionArgs
 from keys_values.attention.sdpa_compile import (
     SDPAExpression,
     sdpa_for_flex_attention,
@@ -415,9 +414,11 @@ class SingleTokenFastInferenceDriver:
         self,
         model: GPT,
         chunk_size: int,
+        use_eager_sdpa: bool,
     ):
         self.model = model
         self.chunk_size = chunk_size
+        self._use_eager_sdpa = use_eager_sdpa
         self.cache_length = None
         self.batch_size = None
         self._next_positions = None
@@ -474,25 +475,10 @@ class SingleTokenFastInferenceDriver:
         )
         mha = self._orig_kv_caches[0].mha
         flexatt_args = mha.flexatt_args
-        if flexatt_args is not None:
-            # SDPA is FlexAttention.
-            # When kv_lens is None, FlexAttnForChunkManager uses score_mod=None,
-            # which does not convert NaN attention scores to -inf. In the "cat
-            # case" (cache not yet full), _copy_from_caches pads keys with NaN
-            # for unused slots. Those NaN keys produce NaN dot-product scores
-            # that propagate through softmax and completely corrupt the output.
-            # Setting kv_lens=[cache_length] triggers score_mod=nan_to_minus_infty,
-            # which converts NaN scores to -inf before softmax, masking the
-            # padding slots correctly.
-            print(f"\n*** flexatt_args.kv_lens = {flexatt_args.kv_lens}\n")  # DEBUG
+        if flexatt_args is not None and not self._use_eager_sdpa:
+            # SDPA is FlexAttention
             if flexatt_args.kv_lens is None:
-                flexatt_args = FlexAttentionArgs(
-                    kv_lens=[self.cache_length],
-                    q_lens=flexatt_args.attn_chunk_manager.q_lens,
-                    extend_kv=flexatt_args.extend_kv,
-                    forward_return_lse=False,
-                    separate_compile_caches=flexatt_args.separate_compile_caches,
-                )
+                raise IndexError("flexatt_args.kv_lens must be set")
             self._sdpa = sdpa_for_flex_attention(
                 flexatt_args=flexatt_args,
                 q_shape=q_shape,
@@ -594,6 +580,12 @@ class SingleTokenFastInferenceDriver:
             if diff > 0:
                 _k = F.pad(_k, (0, 0, 0, diff), "constant", torch.nan)
                 _v = F.pad(_v, (0, 0, 0, diff), "constant", 0.0)
+            else:
+                # DequantizedKVCacheBuffers.k_buff is shared across layers;
+                # the next iteration will overwrite it. Clone to capture the
+                # current layer's data before that happens.
+                _k = _k.clone()
+                _v = _v.clone()
             assert _k.shape[2] == self.cache_length, (_k.shape, self.cache_length)
             assert _v.shape[2] == self.cache_length, (_v.shape, self.cache_length)
             k_parts.append(_k.unsqueeze(0))
@@ -790,11 +782,15 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         model: LongContextInferenceModel,
         chunk_size: int,
         recreate_graph: bool = False,
+        use_eager_sdpa: Optional[bool] = None,
     ):
         self._model = model
+        if use_eager_sdpa is None:
+            use_eager_sdpa = False
         self._driver = SingleTokenFastInferenceDriver(
             model=model.gpt_model,
             chunk_size=chunk_size,
+            use_eager_sdpa=use_eager_sdpa,
         )
         self._recreate_graph = recreate_graph
         self._token_idx_since_last_update = None
@@ -841,12 +837,14 @@ def create_single_token_inference(
     model: LongContextInferenceModel,
     chunk_size: Optional[int] = None,
     recreate_graph: bool = False,
+    use_eager_sdpa: Optional[bool] = None,
 ) -> SingleTokenLongContextInference:
     if chunk_size is not None and chunk_size > 0:
         return FastSingleTokenInference(
             model=model,
             chunk_size=chunk_size,
             recreate_graph=recreate_graph,
+            use_eager_sdpa=use_eager_sdpa,
         )
     else:
         return DefaultSingleTokenInference(model)

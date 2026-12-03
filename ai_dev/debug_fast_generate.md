@@ -320,3 +320,66 @@ The fix looks correct. Here's the full diagnosis:
 In `_create_sdpa_and_caches`, when `flexatt_args.kv_lens is None`, create a modified `FlexAttentionArgs` with `kv_lens=[cache_length]`. This triggers `score_mod = nan_to_minus_infty` in `FlexAttnForChunkManager`, converting NaN attention scores to `-inf` so the padding slots get zero weight after softmax.
 
 The existing `nan_to_minus_infty` mechanism was designed for NaN keys introduced by `_pad_arguments` (block-size rounding). It equally handles the trailing NaN keys from the cat case — the score_mod fires on any NaN score regardless of its origin.
+
+
+## Follow-up Question
+
+This is not the reason for the problems. I just inserted a line just above your changes
+in `keys_values/generate/fast_infer.py`:
+```python
+            print(f"\n*** flexatt_args.kv_lens = {flexatt_args.kv_lens}\n")  # DEBUG
+            if flexatt_args.kv_lens is None:
+                flexatt_args = FlexAttentionArgs(
+                    kv_lens=[self.cache_length],
+                    q_lens=flexatt_args.attn_chunk_manager.q_lens,
+                    extend_kv=flexatt_args.extend_kv,
+                    forward_return_lse=False,
+                    separate_compile_caches=flexatt_args.separate_compile_caches,
+                )
+```
+The output is:
+```
+*** flexatt_args.kv_lens = [8192, 16384, 24576, 32768]
+```
+This means that `flexatt_args.kv_lens` is properly set, and your insert does not
+change anything. Can you think of other reasons?
+
+
+## Follow-up Question
+
+Sorry, I interrupted you. Let us simplify things. I reran the experiment with
+`/home/ubuntu/runs/eval_newcode.yaml`:
+```
+- out_dir: /home/ubuntu/results/lr_4gpu_cs1024_gcs32_lr5
+  model_type: full
+  checkpoint_dir: /home/ubuntu/out/finetune/data/ms-swift-baselines/base_model_128k/clinc150_128k
+  kv_cache:
+    name: lastrec-torch-quantized8
+    cache_length: 32768
+    chunk_size: 1024
+  eval:
+    fast_generate_chunk_size: 32
+  sdpa:
+    flex_attention: False
+```
+This means FlexAttention is not being used, neither for prompt processing, nor
+for single token inference.
+
+If nothing is wrong, it should now use `keys_values.attention.sdpa_compile.sdpa_for_eager_attention`.
+This should be much simpler to trace.
+
+I am still getting similar poor results. The issue therefore happens also with
+eager SDPA.
+
+
+## Answer:
+
+The bug was in `_copy_from_caches()` in [fast_infer.py](keys_values/generate/fast_infer.py).
+
+**Root cause:** `DequantizedKVCacheBuffers.k_buff` is intentionally shared across all layers (documented at [quant_buffers.py:37-39](keys_values/kvcache/quant_buffers.py#L37-L39)). When `_copy_from_caches()` iterates over layers and calls `cache.get_keys_values()`, it gets back a **view** into the shared k_buff. When `diff == 0` (cache full: `input_pos >= cache_length`), `F.pad` is not called, so the raw view is stored in `k_parts`. On the very next iteration, `get_keys_values()` for the next layer triggers `set_quantized_cache()` which **overwrites k_buff** with the next layer's dequantized data. After all layers, `k_parts` contains N views all pointing to the same k_buff — with only the last layer's data. `torch.cat` then copies this same data for all layers.
+
+**Why tests pass:** Test caches are non-quantized (`float64`), so each layer has its own independent k_buff. No sharing, no aliasing.
+
+**Why only "cat case" (`diff > 0`) is safe:** `F.pad` always allocates a new tensor, so after padding, `_k` is independent of k_buff. Only the `diff == 0` path stored raw views.
+
+**Fix:** Add `.clone()` for the `diff == 0` path before storing in `k_parts`.

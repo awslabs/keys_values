@@ -846,6 +846,7 @@ def main(
         single_token_inference = create_single_token_inference(
             model=model,
             chunk_size=eval.fast_generate_chunk_size,
+            use_eager_sdpa=eval.fast_generate_use_eager_sdpa,
         )
     else:
         print("Evaluation metric: eval_loss (same as training loss)")

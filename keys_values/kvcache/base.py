@@ -255,6 +255,10 @@ class KVCache(torch.nn.Module):
 
     def get_keys_values(self) -> Optional[KeysAndValues]:
         """
+        ATTENTION: What is returned may be a view of internal buffers, which
+        get overwritten later on. Make sure to clone the returned tensors
+        for all but immediate use.
+
         Returns:
             :class:`KeysAndValues` object, providing access to currently stored
             keys and values tensors. If the cache is empty or has not been
