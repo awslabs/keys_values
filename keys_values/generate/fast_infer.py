@@ -142,10 +142,8 @@ class SingleTokenInferenceKVCache(KVCache):
             raise ValueError(f"input_pos = {input_pos.item()}, must be positive")
         assert input_pos.ndim == 1 and input_pos.numel() == 1
         assert scale_factor.ndim == 1 and scale_factor.numel() == 1
-        if self._device is None:
-            self._device = keys.device
-        if self._dtype is None:
-            self._dtype = keys.dtype
+        self._device = keys.device
+        self._dtype = keys.dtype
         self._orig_keys = keys
         self._orig_values = values
         self._next_positions = next_positions
