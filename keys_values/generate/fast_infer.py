@@ -414,11 +414,11 @@ class SingleTokenFastInferenceDriver:
         self,
         model: GPT,
         chunk_size: int,
-        use_eager_sdpa: bool,
+        eager_sdpa_tmp_array_limit_gb: Optional[float],
     ):
         self.model = model
         self.chunk_size = chunk_size
-        self._use_eager_sdpa = use_eager_sdpa
+        self._eager_sdpa_tmp_array_limit_gb = eager_sdpa_tmp_array_limit_gb
         self.cache_length = None
         self.batch_size = None
         self._next_positions = None
@@ -475,7 +475,7 @@ class SingleTokenFastInferenceDriver:
         )
         mha = self._orig_kv_caches[0].mha
         flexatt_args = mha.flexatt_args
-        if flexatt_args is not None and not self._use_eager_sdpa:
+        if flexatt_args is not None and self._eager_sdpa_tmp_array_limit_gb is None:
             # SDPA is FlexAttention
             if flexatt_args.kv_lens is None:
                 raise IndexError("flexatt_args.kv_lens must be set")
@@ -489,7 +489,15 @@ class SingleTokenFastInferenceDriver:
             )
         else:
             # SDPA is eager implementation
-            self._sdpa = sdpa_for_eager_attention
+            tmp_array_limit_gb = (
+                2
+                if self._eager_sdpa_tmp_array_limit_gb is None
+                else self._eager_sdpa_tmp_array_limit_gb
+            )
+            self._sdpa = partial(
+                sdpa_for_eager_attention,
+                tmp_array_limit_gb=tmp_array_limit_gb,
+            )
         self._kv_caches = [
             SingleTokenInferenceKVCache(
                 config=self.model.config,
@@ -769,6 +777,10 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
     or anything else the compiled graph depends on (except its well-defined
     inputs, which include `input_pos` and `max_seq_length`). Otherwise, the risk
     is to silently sample from the wrong model.
+
+    If `eager_sdpa_tmp_array_limit_gb` is given, we use eager SDPA in the
+    single token inference expression, independent of what kind of SDPA is
+    used otherwise. Provide the size of temporary buffers in GB.
     """
 
     def __init__(
@@ -776,15 +788,13 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         model: LongContextInferenceModel,
         chunk_size: int,
         recreate_graph: bool = False,
-        use_eager_sdpa: Optional[bool] = None,
+        eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
     ):
         self._model = model
-        if use_eager_sdpa is None:
-            use_eager_sdpa = False
         self._driver = SingleTokenFastInferenceDriver(
             model=model.gpt_model,
             chunk_size=chunk_size,
-            use_eager_sdpa=use_eager_sdpa,
+            eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
         )
         self._recreate_graph = recreate_graph
         self._token_idx_since_last_update = None
@@ -831,14 +841,14 @@ def create_single_token_inference(
     model: LongContextInferenceModel,
     chunk_size: Optional[int] = None,
     recreate_graph: bool = False,
-    use_eager_sdpa: Optional[bool] = None,
+    eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
 ) -> SingleTokenLongContextInference:
     if chunk_size is not None and chunk_size > 0:
         return FastSingleTokenInference(
             model=model,
             chunk_size=chunk_size,
             recreate_graph=recreate_graph,
-            use_eager_sdpa=use_eager_sdpa,
+            eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
         )
     else:
         return DefaultSingleTokenInference(model)

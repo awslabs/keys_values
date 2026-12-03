@@ -632,7 +632,7 @@ class EvalArgs(_EvalArgs):
     sample_metric_top_p: Optional[float] = None
     sample_metric_kwargs: Optional[Dict[str, Any]] = None
     fast_generate_chunk_size: Optional[int] = None
-    fast_generate_use_eager_sdpa: Optional[bool] = None
+    fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.micro_batch_size is not None:
@@ -650,6 +650,8 @@ class EvalArgs(_EvalArgs):
             )
         if self.fast_generate_chunk_size is not None:
             assert self.fast_generate_chunk_size > 0
+        if self.fast_generate_eager_sdpa_tmp_array_limit_gb is not None:
+            assert self.fast_generate_eager_sdpa_tmp_array_limit_gb > 0
 
     def update_sample_metric_kwargs(self) -> "EvalArgs":
         """

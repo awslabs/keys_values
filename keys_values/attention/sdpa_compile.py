@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import partial
-from typing import Callable, Tuple
+from typing import Callable, Tuple, Optional
 
 import torch
 
@@ -194,7 +194,6 @@ def _sdpa_expr_for_flex_attention(
     return result
 
 
-# TODO: `tmp_arrau_limit_gb` ??
 def sdpa_for_eager_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -202,6 +201,7 @@ def sdpa_for_eager_attention(
     token_positions: torch.Tensor,
     input_pos: torch.Tensor,
     scale_factor: torch.Tensor,
+    tmp_array_limit_gb: Optional[float] = None,
 ) -> torch.Tensor:
     return scaled_dot_product_attention_in_blocks(
         query=query,
@@ -211,5 +211,5 @@ def sdpa_for_eager_attention(
         input_pos=input_pos,
         token_positions=token_positions,
         sliding_window_size=None,
-        tmp_array_limit_gb=None,
+        tmp_array_limit_gb=tmp_array_limit_gb,
     )[0]

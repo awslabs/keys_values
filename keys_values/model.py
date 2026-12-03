@@ -125,7 +125,11 @@ class GPT(nn.Module):
         for l_ix, kv_cache in enumerate(self.get_kv_caches()):
             if kv_cache is not None:
                 kv_cache.set_seq_length(value)
-                if not torch.compiler.is_compiling() and isinstance(kv_cache, DenseKVCache) and kv_cache.cache_length < value:
+                if (
+                    not torch.compiler.is_compiling()
+                    and isinstance(kv_cache, DenseKVCache)
+                    and kv_cache.cache_length < value
+                ):
                     print(
                         f"KV cache for layer {l_ix} too small: Call 'set_kv_caches(batch_size={kv_cache.max_batch_size}, max_seq_length={value}) before inference"
                     )
