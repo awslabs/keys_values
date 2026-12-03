@@ -25,6 +25,7 @@ from keys_values.attention import (
 )
 from keys_values.attention.attention_utils import InputPosType, is_prefill
 from keys_values.attention.use_eager_kernel import transform_mha_kwargs
+from keys_values.rope_utils import ContextWidthType
 
 
 @dataclass(frozen=True)
@@ -355,7 +356,7 @@ class KVCache(torch.nn.Module):
         """
         raise NotImplementedError()
 
-    def set_seq_length(self, seq_length: int) -> None:
+    def set_seq_length(self, seq_length: ContextWidthType) -> None:
         """
         Elements of a KV cache may depend on the current sequence length, or
         the maximum sequence length (for example, the position encoding).
@@ -713,7 +714,7 @@ class DefaultKVCache(KVCache):
     def max_prefill_length(self) -> int:
         return self.cache_length  # Default
 
-    def set_seq_length(self, seq_length: int) -> None:
+    def set_seq_length(self, seq_length: ContextWidthType) -> None:
         self.mha.set_seq_length(seq_length)
 
 

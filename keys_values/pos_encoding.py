@@ -138,6 +138,8 @@ class LinearPositionEncoding(PositionEncoding):
         else:
             temp = config.head_size
         self._sdpa_scale_factor = 1.0 / math.sqrt(temp)
+        # Keeping `context_width` as tensor instead of scalar is important to
+        # prevent graph breaks in `torch.compile`
         self._context_width = torch.tensor(
             [config.block_size],
             dtype=torch.int32,
@@ -182,6 +184,8 @@ class LinearPositionEncoding(PositionEncoding):
                 f"x.shape = {x.shape}, must be at least 2D, and last dimension must be {self.n_elem}"
             )
         x_len = x.shape[-2]
+        if self._context_width.device != x.device:
+            self._context_width = self._context_width.to(device=x.device)
         input_pos_explicit = not isinstance(input_pos, tuple)
         self._device = x.device
         if not input_pos_explicit:
