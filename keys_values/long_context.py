@@ -830,7 +830,7 @@ class LongContextInferenceModel(GPTAndHeadModel):
             if self._set_max_seq_length:
                 # Adjust maximum sequence length, which may affect the position
                 # encoding
-                self.gpt_model.max_seq_length = seq_length
+                self.gpt_model.set_max_seq_length(seq_length)
         else:
             num_output_tokens = 0
         # Select chunk sizes and chunks per cell

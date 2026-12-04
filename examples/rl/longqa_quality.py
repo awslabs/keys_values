@@ -95,7 +95,7 @@ def eval_accuracy(
     for i in range(0, len(examples), batch_size):
         batch = examples[i : i + batch_size]
         prompt_ids = left_pad([e.prompt_ids for e in batch], pad_id).to(fabric.device)
-        gpt_model.max_seq_length = int(prompt_ids.shape[1]) + max_new
+        gpt_model.set_max_seq_length(int(prompt_ids.shape[1]) + max_new)
         # A processing chunk cannot exceed the cache's forward capacity. Grace
         # slots reserved by the eviction defaults reduce it (static bound:
         # cache_length - grace; max_forward_length() needs a prefilled cache).

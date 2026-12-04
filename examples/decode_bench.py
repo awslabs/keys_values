@@ -258,7 +258,7 @@ def main() -> None:
                         cache_kwargs=cache_kwargs,
                     )
                 )
-                gpt_model.max_seq_length = seq_total
+                gpt_model.set_max_seq_length(seq_total)
                 inf = create_single_token_inference(
                     model=LongContextInferenceModel(
                         gpt_model,

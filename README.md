@@ -384,7 +384,7 @@ may run fast, but token generation is typically quite slow. For each token, we
 need a forward pass through the entire model. Worse, the score values of the policy
 need to be updated in all layers, using an SDPA kernel returning attention weights.
 
-Single-token inference for token generation can be sped up a lot by setting
+Single-token inference for token generation can be sped up by setting
 `--eval.fast_generate_chunk_size 128` (say). In this case:
 
 * Tokens are internally generated in chunks of length 128. Within each chunk,
@@ -400,7 +400,21 @@ Single-token inference for token generation can be sped up a lot by setting
 
 The fast generation chunk size is set by `--eval.fast_generate_chunk_size X`. In
 principle, larger values can lead to more speed-up, but outcomes can differ more
-from the default way of single token inference.
+from the default way of single token inference. Note:
+
+* Results can be worse with the new feature. This is because KV cache decisions
+  are made up front for each chunk. With policies such as H2O, it can pay off to
+  make decisions more frequently, based on scores which are updated after each
+  token.
+* This feature needs additional GPU memory. If you see CUDA out of memory errors
+  after switching this on, try to activate CPU offloading of the KV cache buffers
+  by `--kv_cache.cpu_offload True`.
+* By default, single token inference uses FlexAttention SDPA if it is available.
+  But if `--eval.fast_generate_eager_sdpa_tmp_array_limit_gb 2` is set, we use
+  eager SDPA for the single token inference instead. Here, "2" is the size of
+  temporary memory buffers for eager SDPA (in GB). Eager SDPA leads to a simpler
+  expression to be compiled. Since `q_len == 1` for single token inference,
+  FlexAttention has no speed advantage.
 
 
 ## Long Context Fine-tuning

@@ -83,17 +83,22 @@ class GPT(nn.Module):
             config,
             **transform_mha_kwargs(mha_kwargs, config),
         )
-        self.max_seq_length = config.block_size
+        # Maintaining `max_seq_length` as tensor prevents graph breaks when
+        # using `torch.compile`
+        self._max_seq_length = torch.tensor([config.block_size], dtype=torch.int32)
         self._start_of_layer_hook = None
         # Have dense KV caches been created by `set_kv_caches`?
         self._default_kv_cache = False
 
     @property
-    def max_seq_length(self) -> ContextWidthType:
+    def max_seq_length(self) -> torch.Tensor:
         return self._max_seq_length
 
     @max_seq_length.setter
     def max_seq_length(self, value: ContextWidthType) -> None:
+        raise NotImplementedError("Use set_max_seq_length to change max_seq_length")
+
+    def set_max_seq_length(self, value: ContextWidthType) -> None:
         """
         Calls to :meth:`forward` must be such that `idx.shape[-1] + input_pos`
         is no larger than the maximum sequence length.
@@ -116,16 +121,18 @@ class GPT(nn.Module):
         """
         from keys_values.kvcache.basics import DenseKVCache
 
-        if not isinstance(value, torch.Tensor) and value <= 0:
-            raise ValueError(f"value = {value}, must be positive")
-        self._max_seq_length = value
+        self._max_seq_length[:] = value
         # KV caches and sequence length.
         # We do not change them here, but output a warning if default caches are
         # too small
         for l_ix, kv_cache in enumerate(self.get_kv_caches()):
             if kv_cache is not None:
                 kv_cache.set_seq_length(value)
-                if isinstance(kv_cache, DenseKVCache) and kv_cache.cache_length < value:
+                if (
+                    not torch.compiler.is_compiling()
+                    and isinstance(kv_cache, DenseKVCache)
+                    and kv_cache.cache_length < value
+                ):
                     print(
                         f"KV cache for layer {l_ix} too small: Call 'set_kv_caches(batch_size={kv_cache.max_batch_size}, max_seq_length={value}) before inference"
                     )
@@ -200,7 +207,7 @@ class GPT(nn.Module):
         if self.are_kv_caches_assigned() and not self._default_kv_cache:
             raise ValueError("Model has KV caches assigned already")
         if max_seq_length is None:
-            max_seq_length = self.max_seq_length
+            max_seq_length = self.max_seq_length.item()
         if isinstance(max_seq_length, torch.Tensor):
             raise IndexError(
                 "This method works only if 'max_seq_length' is not a tensor"
@@ -341,13 +348,8 @@ class GPT(nn.Module):
                 f"idx must be 1D or 2D tensor, but idx.shape = {idx.shape}"
             )
         num = idx.size(1)
-        if (
-            not isinstance(self.max_seq_length, torch.Tensor)
-            and self.max_seq_length < num
-        ):
-            raise ValueError(
-                f"Cannot forward sequence of length {num}, max seq length is only {self.max_seq_length}."
-            )
+        if self._max_seq_length.device != idx.device:
+            self._max_seq_length = self._max_seq_length.to(device=idx.device)
 
         x = self.transformer.wte(idx)  # (batch_size, num, n_embd)
         if self.config.scale_embeddings:

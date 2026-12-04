@@ -415,7 +415,7 @@ def main() -> None:
         scores = []
         for rec in eval_records:
             ids = encode(rec).unsqueeze(0)
-            gpt_model.max_seq_length = int(ids.shape[1]) + args.max_new_tokens
+            gpt_model.set_max_seq_length(int(ids.shape[1]) + args.max_new_tokens)
             inf = create_single_token_inference(
                 model=LongContextInferenceModel(
                     gpt_model,

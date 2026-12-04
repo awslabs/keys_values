@@ -200,7 +200,7 @@ def main() -> None:
             full = full_seqs[i].unsqueeze(0).to(fabric.device)
             tgt = tgt_seqs[i].unsqueeze(0).to(fabric.device)
             gpt_model.eval()  # forward pass caches run in inference layout
-            gpt_model.max_seq_length = int(full.shape[1])
+            gpt_model.set_max_seq_length(int(full.shape[1]))
             head = CrossEntropyOnLogits(gpt_model.config)
             grad_model = LongContextGradientModel(
                 gpt_model=gpt_model,

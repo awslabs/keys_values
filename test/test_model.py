@@ -1665,7 +1665,7 @@ def test_sdpa_choice_kv_cache(config):
     try:
         with torch.device("cuda"):
             model = GPT(config)
-            model.max_seq_length = 16
+            model.set_max_seq_length(16)
             model.set_kv_caches(2)
             x = torch.randint(0, 10, (2, 10), dtype=torch.int32)
     except torch.cuda.OutOfMemoryError:

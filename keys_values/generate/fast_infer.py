@@ -12,36 +12,67 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import partial
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
-from keys_values.config import Config
 from keys_values.attention.attention_utils import (
     range_from_input_pos,
     InputPosType,
 )
-from keys_values.attention.base import (
-    MultiHeadSelfAttention,
-    DefaultKeysAndValues,
-    SDPA_IMPL_QPADDED_PYTORCH,
-    SDPA_IMPL_EAGER_BLOCKS,
-    SDPA_IMPL_FLEXATTENTION,
+from keys_values.attention.sdpa_compile import (
+    SDPAExpression,
+    sdpa_for_flex_attention,
+    sdpa_for_eager_attention,
 )
 from keys_values.attention.sdpa_op import scatter_on_buffers
+from keys_values.config import Config
 from keys_values.generate.single_token import (
     SingleTokenLongContextInference,
     DefaultSingleTokenInference,
 )
-from keys_values.kvcache.base import DefaultKVCache
+from keys_values.kvcache.base import KVCache, DefaultKVCache
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
+from keys_values.rope_utils import ContextWidthType
 from keys_values.utils import index_to_3d
 
 
-class SingleTokenInferenceKVCache(DefaultKVCache):
+def update_keys_values(
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    next_positions: torch.Tensor,
+    new_key: torch.Tensor,
+    new_value: torch.Tensor,
+    in_place: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    num = new_key.shape[-2]
+    index = next_positions
+    if index.shape[-1] > num:
+        assert index.shape[-1] == num + 1, (index.shape, num)
+        positions = index[..., num:]
+        index = index[..., :num]
+    else:
+        if index.shape[-1] < num:
+            raise ValueError(
+                f"Number of tokens {num} != {index.shape[-1]} = next_positions.shape[-1]"
+            )
+        positions = None
+    result_keys, result_values = scatter_on_buffers(
+        new_key,
+        new_value,
+        keys,
+        values,
+        index,
+        positions=positions,
+        in_place=in_place,
+    )
+    return result_keys, result_values, index, positions
+
+
+class SingleTokenInferenceKVCache(KVCache):
     """
     Specific :class:`DefaultKVCache` implementation used to build the single
     token inference graph in :class:`SingleTokenFastInferenceDriver`. What is
@@ -64,8 +95,7 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         max_batch_size: int,
         cache_length: int,
         layer_idx: int,
-        mha: MultiHeadSelfAttention,
-        cat_mode: bool,
+        sdpa: SDPAExpression,
         dtype: Optional[torch.dtype],
     ):
         super().__init__(
@@ -74,37 +104,18 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
             cache_length=cache_length,
             block_idx=layer_idx,
             dtype=dtype,
-            mha=mha,
         )
+        self._sdpa = sdpa
+        self._device = None  # Unassigned so far
         self._orig_keys = None
         self._orig_values = None
         self._next_positions = None
         self._orig_token_positions = None
         self._input_pos = None
-        self._new_keys = None
-        self._new_values = None
+        self._scale_factor = None
+        self._new_key = None
+        self._new_value = None
         self._new_token_positions = None
-        if self.mha._get_sliding_window_size(layer_idx) is not None:
-            raise ValueError("config.sliding_window_size is not supported")
-        # Choice of SDPA kernel:
-        # - If FlexAttn is available: Use that (SDPA_IMPL_FLEXATTENTION)
-        # - Otherwise, use SDPA_IMPL_QPADDED_PYTORCH in "scatter" mode
-        #   (cache full, no padding) or SDPA_IMPL_EAGER_BLOCKS in "cat" mode.
-        #
-        # For both SDPA_IMPL_FLEXATTENTION and SDPA_IMPL_EAGER_BLOCKS (but not
-        # for SDPA_IMPL_QPADDED_PYTORCH), we map NaN -> minus infinity before
-        # sending scores into softmax. This is how we implement the "cat" mode
-        # with inputs of fixed shape.
-        if self.mha.has_flex_attention:
-            sdpa_mode = SDPA_IMPL_FLEXATTENTION
-        elif cat_mode:
-            sdpa_mode = SDPA_IMPL_EAGER_BLOCKS
-        else:
-            sdpa_mode = SDPA_IMPL_QPADDED_PYTORCH
-        self._sdpa_kwargs = dict(
-            sdpa_mode=sdpa_mode,
-            sliding_window_size=None,
-        )
 
     def initialize(
         self,
@@ -113,6 +124,7 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         token_positions: torch.Tensor,
         next_positions: torch.Tensor,
         input_pos: torch.Tensor,
+        scale_factor: torch.Tensor,
     ):
         assert keys.ndim == 4
         batch_size = keys.shape[0]
@@ -129,14 +141,22 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         if not torch.compiler.is_compiling() and input_pos.item() <= 0:
             raise ValueError(f"input_pos = {input_pos.item()}, must be positive")
         assert input_pos.ndim == 1 and input_pos.numel() == 1
+        assert scale_factor.ndim == 1 and scale_factor.numel() == 1
+        self._device = keys.device
+        self._dtype = keys.dtype
         self._orig_keys = keys
         self._orig_values = values
         self._next_positions = next_positions
         self._orig_token_positions = token_positions
         self._input_pos = input_pos
-        self._new_keys = None
-        self._new_values = None
+        self._scale_factor = scale_factor
+        self._new_key = None
+        self._new_value = None
         self._new_token_positions = None
+
+    @property
+    def device(self) -> Optional[torch.device]:
+        return self._device
 
     def _check_is_initialized(self):
         if self._orig_keys is None:
@@ -152,10 +172,6 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         self._check_is_initialized()
         return self._input_pos, False
 
-    def _forward_check_args(self, query, key, value, token_idx):
-        if not torch.compiler.is_compiling():
-            super()._forward_check_args(query, key, value, token_idx)
-
     def token_positions(self) -> torch.Tensor:
         self._check_is_initialized()
         if self._new_token_positions is None:
@@ -163,15 +179,15 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         else:
             return self._new_token_positions
 
-    def keys(self) -> torch.Tensor:
-        if self._new_keys is None:
+    def new_key(self) -> torch.Tensor:
+        if self._new_key is None:
             raise IndexError("Call 'forward' first")
-        return self._new_keys
+        return self._new_key
 
-    def values(self) -> torch.Tensor:
-        if self._new_values is None:
+    def new_value(self) -> torch.Tensor:
+        if self._new_value is None:
             raise IndexError("Call 'forward' first")
-        return self._new_values
+        return self._new_value
 
     def forward(
         self,
@@ -181,35 +197,21 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
         token_idx: torch.Tensor,
     ) -> torch.Tensor:
         self._check_is_initialized()
-        if self._new_keys is not None:
+        if self._new_key is not None:
             raise IndexError("'forward' can be called only once")
-        self._forward_check_args(query, key, value, token_idx)
         num = token_idx.shape[-1]
-        index = self._next_positions
+        self._new_key = key
+        self._new_value = value
 
         # Update of KV cache buffers
-        # This covers both the "scatter" case (cache full) and the "cat" case.
-        # For the latter, `_orig_keys` are filled with minus infinity on the
-        # right for masking.
-        if index.shape[-1] > num:
-            assert index.shape[-1] == num + 1, (index.shape, num)
-            positions = index[..., num:]
-            index = index[..., :num]
-        else:
-            if index.shape[-1] < num:
-                raise ValueError(
-                    f"Number of tokens {num} != {index.shape[-1]} = next_positions.shape[-1]"
-                )
-            positions = None
-        self._new_keys, self._new_values = scatter_on_buffers(
-            key,
-            value,
+        updated_keys, updated_values, index, positions = update_keys_values(
             self._orig_keys,
             self._orig_values,
-            index,
-            positions=positions,
+            self._next_positions,
+            key,
+            value,
+            in_place=False,
         )
-
         # Update `token_positions`
         new_tps = index_to_3d(
             range_from_input_pos(
@@ -236,15 +238,21 @@ class SingleTokenInferenceKVCache(DefaultKVCache):
             new_tps,
         )
 
-        attn_outputs, _ = self.mha.scaled_dot_product_attention(
-            query=query,
-            k_and_v=DefaultKeysAndValues(self._new_keys, self._new_values),
-            input_pos=self.input_pos,
-            token_positions=self._new_token_positions,
-            return_attn_weights=False,
-            **self._sdpa_kwargs,
+        attn_outputs = self._sdpa(
+            query,
+            updated_keys,
+            updated_values,
+            self._new_token_positions,
+            self._input_pos,
+            self._scale_factor,
         )
         return attn_outputs.reshape(self.batch_size, num, -1)
+
+    def set_seq_length(
+        self,
+        value: ContextWidthType,
+    ) -> None:
+        pass
 
 
 def single_token_forward(
@@ -259,6 +267,11 @@ def single_token_forward(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Expression to be compiled in :class:`SingleTokenFastInferenceDriver`.
+
+    For the returned arguments, `new_key, new_value` are keys and values for
+    the new tokens, shape `(n_layer, batch_size, n_query_groups, num, head_size)`,
+    while `new_token_positions` is the updated index of the same shape as
+    the `token_positions` input.
 
     Args:
         token_idx: New input tokens, `(batch_size, num)`
@@ -276,7 +289,7 @@ def single_token_forward(
             :class:`SingleTokenInferenceKVCache` objects
 
     Returns:
-         `(logits, new_keys, new_values, new_token_positions)`
+         `logits, new_key, new_value, new_token_positions`
 
     """
     assert (
@@ -288,6 +301,11 @@ def single_token_forward(
     n_layer = keys.shape[0]
     config = model.config
     assert config.n_layer == n_layer
+    model.set_max_seq_length(max_seq_length)
+    # Ensure that `scale_factor` is a vector of the same dtype as the arguments.
+    # Otherwise, this leads to bugs downstream
+    scale_factor = torch.zeros((1,), dtype=keys.dtype, device=keys.device)
+    scale_factor[:] = model.mha.pos_encoding.sdpa_scale_factor()
     # Initialize KV caches
     kv_caches = model.get_kv_caches()
     for layer_idx, cache in enumerate(kv_caches):
@@ -298,46 +316,24 @@ def single_token_forward(
             token_positions=token_positions[layer_idx],
             next_positions=next_positions[layer_idx],
             input_pos=input_pos,
+            scale_factor=scale_factor,
         )
-    orig_max_seq_length = model.max_seq_length
-    model.max_seq_length = max_seq_length
     # Run forward pass
     logits = model(token_idx)
-    # Collect new tensors to be returned
-    model.max_seq_length = orig_max_seq_length
-    new_keys = torch.cat(
-        [cache.keys().unsqueeze(0) for cache in kv_caches],
+    # Collect return arguments
+    new_key = torch.cat(
+        [cache.new_key().unsqueeze(0) for cache in kv_caches],
         dim=0,
     )
-    new_values = torch.cat(
-        [cache.values().unsqueeze(0) for cache in kv_caches],
+    new_value = torch.cat(
+        [cache.new_value().unsqueeze(0) for cache in kv_caches],
         dim=0,
     )
     new_token_positions = torch.cat(
         [cache.token_positions().unsqueeze(0) for cache in kv_caches],
         dim=0,
     )
-    return logits, new_keys, new_values, new_token_positions
-
-
-def _get_mha_kwargs(mha: MultiHeadSelfAttention) -> Dict[str, Any]:
-    return dict(
-        config=mha.config,
-        pos_encoding=mha.pos_encoding,
-        sdpa_kernels=mha.sdpa_kernels,
-        use_eager_sdpa_always=mha.use_eager_sdpa_always,
-        tmp_array_limit_gb=mha._tmp_array_limit_gb,
-        use_eager_kernel=mha._use_eager_kernel,
-        filter_sdpa_kernels=mha._do_filter_kernels,
-        flexatt_args=mha.flexatt_args,
-        sort_if_3d=mha._sort_if_3d,
-        use_flashinfer=mha._use_flashinfer,
-        use_flexattn_for_prefill=mha._use_flexattn_for_prefill,
-    )
-
-
-def _zero_tensor(shape: Tuple[int, ...], **kwargs) -> torch.Tensor:
-    return torch.zeros((1,) * len(shape), **kwargs).expand(*shape)
+    return logits, new_key, new_value, new_token_positions
 
 
 class SingleTokenFastInferenceDriver:
@@ -356,10 +352,8 @@ class SingleTokenFastInferenceDriver:
       overwrite next) are done at chunk boundaries only.
 
     Choices:
-    - The inference graph returns the updated KV buffers as outputs, and they
-      replace the tensors used as input. An alternative would be to only return
-      the new keys, values and write them into existing buffers (in place).
-      TODO: Could compare w.r.t. speed and peak GPU memory usage.
+    - The inference graph only returns the new keys, values. These are then
+      used to update the KV buffers in place. This requires less GPU memory.
     - Once `chunk_size` tokens are sampled, we need to update the KV caches (not
       just the buffer nodes replicated here) and make decisions for the next
       `chunk_size` slots. This is done by running a normal forward pass through
@@ -418,9 +412,11 @@ class SingleTokenFastInferenceDriver:
         self,
         model: GPT,
         chunk_size: int,
+        eager_sdpa_tmp_array_limit_gb: Optional[float],
     ):
         self.model = model
         self.chunk_size = chunk_size
+        self._eager_sdpa_tmp_array_limit_gb = eager_sdpa_tmp_array_limit_gb
         self.cache_length = None
         self.batch_size = None
         self._next_positions = None
@@ -431,46 +427,16 @@ class SingleTokenFastInferenceDriver:
         self._input_pos = None
         self._max_seq_length = None
         self._current_length = None
-        self._has_flex_attention = None
         self._check_init_args()
-        # `_mha`, `_kv_caches`, `_inference_graph` are dictionaries with
-        # keys `False` and `True`, used in "scatter" and "cat" mode
-        # respectively. If `_has_flex_attention == True`, values are the same.
-        # Otherwise, they use different SDPA kernels.
-        # `_mha`, `_kv_caches` are created at construction, while
-        # `_inference_graph` is created with the first :meth:`initialize` call.
-        self._mha = None
         self._orig_kv_caches = model.get_kv_caches()
+        # `_sdpa`, `_kv_caches`, `_inference_graph` are created with the first
+        # :meth:`initialize` call.
+        self._sdpa = None
         self._kv_caches = None
         self._inference_graph = None
-        self._create_members()
-
-    def _create_members(self):
-        self._mha = dict()
-        self._kv_caches = dict()
-        orig_mha = self.model.get_kv_caches()[0].mha
-        for cat_mode in (False, True):
-            self._mha[cat_mode] = MultiHeadSelfAttention(**_get_mha_kwargs(orig_mha))
-            self._kv_caches[cat_mode] = [
-                SingleTokenInferenceKVCache(
-                    config=self.model.config,
-                    max_batch_size=cache.max_batch_size,
-                    cache_length=self.cache_length,
-                    layer_idx=layer_idx,
-                    mha=self._mha[cat_mode],
-                    cat_mode=cat_mode,
-                    dtype=cache.dtype,
-                )
-                for layer_idx, cache in enumerate(self.model.get_kv_caches())
-            ]
-            if self._has_flex_attention:
-                self._mha[True] = self._mha[False]
-                self._kv_caches[True] = self._kv_caches[False]
-                break
 
     def _check_init_args(self):
         self.cache_length = None
-        self._has_flex_attention = None
         for block_idx, cache in enumerate(self.model.get_kv_caches()):
             if not isinstance(cache, NextPositionsMixin):
                 raise TypeError(
@@ -482,23 +448,17 @@ class SingleTokenFastInferenceDriver:
                 )
             if self.cache_length is None:
                 self.cache_length = cache.cache_length
-                self._has_flex_attention = cache.mha.has_flex_attention
             elif cache.cache_length != self.cache_length:
                 raise ValueError(
                     f"Block {block_idx}: cache_length = {cache.cache_length}, must all be the same (but also {self.cache_length})"
                 )
-            elif cache.mha.has_flex_attention != self._has_flex_attention:
-                raise ValueError("All KV caches must either support FlexAttn or not")
 
-    def _prepare_mha(
+    def _create_sdpa_and_caches(
         self,
-        cat_mode: bool,
         dtype: torch.dtype,
         device: torch.device,
     ):
         config = self.model.config
-        d_kwargs = dict(dtype=dtype, device=device)
-        i_kwargs = dict(dtype=torch.int32, device=device)
         q_shape = (
             self.batch_size,
             config.n_head,
@@ -511,20 +471,42 @@ class SingleTokenFastInferenceDriver:
             self.cache_length,
             config.head_size,
         )
-        self._mha[cat_mode](
-            query=_zero_tensor(q_shape, **d_kwargs),
-            k_and_v=DefaultKeysAndValues(
-                keys=_zero_tensor(kv_shape, **d_kwargs),
-                values=_zero_tensor(kv_shape, **d_kwargs),
-            ),
-            block_idx=0,
-            input_pos=self.cache_length // 2 if cat_mode else self.cache_length,
-            return_attn_weights=False,
-            token_positions=index_to_3d(
-                torch.arange(self.cache_length, **i_kwargs),
-                *kv_shape[:2],
-            ),
-        )
+        mha = self._orig_kv_caches[0].mha
+        flexatt_args = mha.flexatt_args
+        if flexatt_args is not None and self._eager_sdpa_tmp_array_limit_gb is None:
+            # SDPA is FlexAttention
+            if flexatt_args.kv_lens is None:
+                raise IndexError("flexatt_args.kv_lens must be set")
+            self._sdpa = sdpa_for_flex_attention(
+                flexatt_args=flexatt_args,
+                q_shape=q_shape,
+                kv_shape=kv_shape,
+                device=device,
+                dtype=dtype,
+                is_prefill=False,
+            )
+        else:
+            # SDPA is eager implementation
+            tmp_array_limit_gb = (
+                2
+                if self._eager_sdpa_tmp_array_limit_gb is None
+                else self._eager_sdpa_tmp_array_limit_gb
+            )
+            self._sdpa = partial(
+                sdpa_for_eager_attention,
+                tmp_array_limit_gb=tmp_array_limit_gb,
+            )
+        self._kv_caches = [
+            SingleTokenInferenceKVCache(
+                config=self.model.config,
+                max_batch_size=cache.max_batch_size,
+                cache_length=self.cache_length,
+                layer_idx=layer_idx,
+                sdpa=self._sdpa,
+                dtype=cache.dtype,
+            )
+            for layer_idx, cache in enumerate(self._orig_kv_caches)
+        ]
 
     def _compile_graph(self, recreate_graph: bool = False):
         fst_cache = self._orig_kv_caches[0]
@@ -545,27 +527,18 @@ class SingleTokenFastInferenceDriver:
             # the first time, since only then the shapes of input arguments are
             # determined. This is why we don't have to create buffers here.
             self.batch_size = batch_size
-            self._inference_graph = dict()
-            for cat_mode in (False, True):
-                # By running forward on `_mha`, we ensure that if the SDPA kernel
-                # involves graph compilation for the current shape, this is done
-                # here
-                self._prepare_mha(cat_mode, dtype=dtype, device=device)
-                # Note: This assignment of caches to `model` is not sufficient,
-                # since the graph is really only compiled upon first usage. See
-                # :meth:`forward`.
-                self.model.assign_kv_caches(self._kv_caches[cat_mode])
-                torch._dynamo.reset()
-                torch.compiler.reset()
-                self._inference_graph[cat_mode] = torch.compile(
-                    partial(single_token_forward, model=self.model),
-                    fullgraph=True,
-                    dynamic=False,
-                )
-                if self._has_flex_attention:
-                    # If FlexAttn is available: Use the same graph in both cases
-                    self._inference_graph[True] = self._inference_graph[False]
-                    break
+            self._create_sdpa_and_caches(dtype=dtype, device=device)
+            # Note: This assignment of caches to `model` is not sufficient,
+            # since the graph is really only compiled upon first usage. See
+            # :meth:`forward`.
+            self.model.assign_kv_caches(self._kv_caches)
+            torch._dynamo.reset()
+            torch.compiler.reset()
+            self._inference_graph = torch.compile(
+                partial(single_token_forward, model=self.model),
+                fullgraph=True,
+                dynamic=False,
+            )
             # Restore original assignment
             self.model.assign_kv_caches(self._orig_kv_caches)
 
@@ -607,6 +580,12 @@ class SingleTokenFastInferenceDriver:
             if diff > 0:
                 _k = F.pad(_k, (0, 0, 0, diff), "constant", torch.nan)
                 _v = F.pad(_v, (0, 0, 0, diff), "constant", 0.0)
+            else:
+                # DequantizedKVCacheBuffers.k_buff is shared across layers;
+                # the next iteration will overwrite it. Clone to capture the
+                # current layer's data before that happens.
+                _k = _k.clone()
+                _v = _v.clone()
             assert _k.shape[2] == self.cache_length, (_k.shape, self.cache_length)
             assert _v.shape[2] == self.cache_length, (_v.shape, self.cache_length)
             k_parts.append(_k.unsqueeze(0))
@@ -621,7 +600,7 @@ class SingleTokenFastInferenceDriver:
         self._input_pos[0] = input_pos
         if self._max_seq_length is None:
             self._max_seq_length = torch.zeros((1,), **i_kwargs)
-        self._max_seq_length[0] = self.model.max_seq_length
+        self._max_seq_length[:] = self.model.max_seq_length.item()
 
     def _set_next_positions(self):
         """
@@ -703,17 +682,11 @@ class SingleTokenFastInferenceDriver:
             )
         cp = self._pos_in_chunk
         next_positions = self._next_positions[:, :, :, cp : (cp + 1)]
-        cat_mode = self._current_length < self.cache_length
         # This assignment of caches to `model` here is important. The compilation
-        # of `inference_graph[cat_mode]` may happen only here (JIT), and we need
-        # the right caches to be assigned then.
-        self.model.assign_kv_caches(self._kv_caches[cat_mode])
-        (
-            logits,
-            self._keys_buffers,
-            self._values_buffers,
-            self._token_positions,
-        ) = self._inference_graph[cat_mode](
+        # of `inference_graph` may happen only here (JIT), and we need the right
+        # caches to be assigned then.
+        self.model.assign_kv_caches(self._kv_caches)
+        logits, new_key, new_value, self._token_positions = self._inference_graph(
             token_idx=token_idx,
             keys=self._keys_buffers,
             values=self._values_buffers,
@@ -722,9 +695,20 @@ class SingleTokenFastInferenceDriver:
             input_pos=self._input_pos,
             max_seq_length=self._max_seq_length,
         )
+        # Update `_keys_buffers, _values_buffers` in-place.
+        # This could probably be done with a single call for all layers.
+        for block_idx in range(next_positions.shape[0]):
+            update_keys_values(
+                keys=self._keys_buffers[block_idx],
+                values=self._values_buffers[block_idx],
+                next_positions=next_positions[block_idx],
+                new_key=new_key[block_idx],
+                new_value=new_value[block_idx],
+                in_place=True,
+            )
         self._input_pos[0] += 1
         self._pos_in_chunk += 1
-        if cat_mode:
+        if self._current_length < self.cache_length:
             self._current_length += 1
         self.model.assign_kv_caches(self._orig_kv_caches)  # Restore
         return logits
@@ -781,6 +765,20 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
     """
     Wraps :class:`SingleTokenFastInferenceDriver`. The driver object is
     created here.
+
+    If `recreate_graph == True`, the driver is initialized with graph
+    recompilation with each call of :meth:`process_prompt`. This is safe, but
+    can be slow.
+
+    For the default `recreate_graph == False`, it is important to call
+    :meth:`reset` whenever there are changes to the model (e.g., its weights)
+    or anything else the compiled graph depends on (except its well-defined
+    inputs, which include `input_pos` and `max_seq_length`). Otherwise, the risk
+    is to silently sample from the wrong model.
+
+    If `eager_sdpa_tmp_array_limit_gb` is given, we use eager SDPA in the
+    single token inference expression, independent of what kind of SDPA is
+    used otherwise. Provide the size of temporary buffers in GB.
     """
 
     def __init__(
@@ -788,11 +786,13 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         model: LongContextInferenceModel,
         chunk_size: int,
         recreate_graph: bool = False,
+        eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
     ):
         self._model = model
         self._driver = SingleTokenFastInferenceDriver(
             model=model.gpt_model,
             chunk_size=chunk_size,
+            eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
         )
         self._recreate_graph = recreate_graph
         self._token_idx_since_last_update = None
@@ -804,6 +804,9 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
     def _initialize_driver(self):
         self._driver.initialize(recreate_graph=self._recreate_graph)
         self._token_idx_since_last_update = []
+
+    def reset(self):
+        self._driver._compile_graph(recreate_graph=True)
 
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
         logits = self._model(prompt, targets=None)
@@ -836,12 +839,14 @@ def create_single_token_inference(
     model: LongContextInferenceModel,
     chunk_size: Optional[int] = None,
     recreate_graph: bool = False,
+    eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
 ) -> SingleTokenLongContextInference:
     if chunk_size is not None and chunk_size > 0:
         return FastSingleTokenInference(
             model=model,
             chunk_size=chunk_size,
             recreate_graph=recreate_graph,
+            eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
         )
     else:
         return DefaultSingleTokenInference(model)

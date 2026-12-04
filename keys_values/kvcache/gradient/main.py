@@ -991,7 +991,7 @@ class LongContextGradientModel(LongContextInferenceModel):
         if self.verbose is not VerbosityLevels.NONE:
             lines = [
                 f"\nbatch_size      = {self.batch_size}",
-                f"seq_length      = {self.gpt_model.max_seq_length}",
+                f"seq_length      = {self.gpt_model.max_seq_length.item()}",
             ]
             # Caches can have different lengths
             cache_lengths = [

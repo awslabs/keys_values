@@ -194,7 +194,7 @@ def _dense_baseline_backward(
         # Free the (now detached) sparse cache buffers for the duration of
         # the dense pass. They are reallocated lazily on the next forward.
         deallocate_kv_cache_buffers_of_model(gpt_model)
-        gpt_model.max_seq_length = int(model_input_ids.shape[1])
+        gpt_model.set_max_seq_length(int(model_input_ids.shape[1]))
         if activation_checkpointing:
             for block in blocks:
                 block.forward = functools.partial(
@@ -484,7 +484,7 @@ def grpo_step(
 
     # 1. Generation (chunked KV-cache decode) + old log-prob capture.
     gpt_model.eval()
-    gpt_model.max_seq_length = prompt_len + max_new_tokens
+    gpt_model.set_max_seq_length(prompt_len + max_new_tokens)
     inference = create_single_token_inference(
         model=LongContextInferenceModel(
             gpt_model=gpt_model,

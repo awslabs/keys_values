@@ -63,7 +63,7 @@ def _make_model_and_data(config: Config):
 def _plain_forward(gpt_model: GPT, input_ids: torch.Tensor) -> torch.Tensor:
     """Reference: plain causal forward without KV caches."""
     gpt_model.assign_kv_caches([None] * gpt_model.config.n_layer)
-    gpt_model.max_seq_length = input_ids.shape[1]
+    gpt_model.set_max_seq_length(input_ids.shape[1])
     with torch.no_grad():
         return gpt_model(input_ids)
 
@@ -182,7 +182,7 @@ def test_non_logits_head_gets_normed_outputs(chunk_size):
     targets = token_ids[:, -NUM_TARGETS:]
 
     gpt_model.assign_kv_caches([None] * config.n_layer)
-    gpt_model.max_seq_length = token_ids.shape[1]
+    gpt_model.set_max_seq_length(token_ids.shape[1])
     with torch.no_grad():
         outputs_ref = gpt_model(token_ids, skip_lm_head=True)
 
