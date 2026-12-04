@@ -155,8 +155,13 @@ class FlexAttnManager:
     are required initially only.
     """
 
-    def __init__(self, separate_compile_caches: bool = False):
+    def __init__(
+        self,
+        separate_compile_caches: bool = False,
+        count_hits: bool = False,
+    ):
         self._entries = dict()
+        self.num_hits = dict() if count_hits else None
         self.separate_compile_caches = separate_compile_caches
 
     def _use_kv_lens(self) -> bool:
@@ -247,8 +252,24 @@ class FlexAttnManager:
             extend_kv = True if self._entries else False
             result = (attn_fn, extend_kv)
             self._entries[args] = result
+            if self.num_hits is not None:
+                self.num_hits[args] = 1
+        elif self.num_hits is not None:
+            self.num_hits[args] = self.num_hits[args] + 1
         return result
 
+    def report(self) -> str:
+        if self.num_hits is None:
+            raise IndexError("Not supported. Create with 'count_hits=True'")
+        parts = [
+            self._args_to_str(*args) + f": {num_hits}"
+            for args, num_hits in sorted(
+                self.num_hits.items(),
+                key=lambda x: x[1],
+                reverse=True,
+            )
+        ]
+        return "\n".join(parts)
 
 def transform_len(
     orig_len: int,
@@ -300,8 +321,9 @@ class FlexAttnForPrefillManager(FlexAttnManager):
         self,
         kv_lens: Optional[List[int]] = None,
         separate_compile_caches: bool = False,
+        count_hits: bool = False,
     ):
-        super().__init__(separate_compile_caches)
+        super().__init__(separate_compile_caches, count_hits)
         self.kv_lens = prepare_lens(kv_lens, "kv_lens")
 
     def transform_kv_len(self, kv_len: int) -> int:
@@ -444,8 +466,9 @@ class FlexAttnForChunkManager(FlexAttnManager):
         q_lens: Optional[List[int]] = None,
         forward_return_lse: bool = False,
         separate_compile_caches: bool = False,
+        count_hits: bool = False,
     ):
-        super().__init__(separate_compile_caches)
+        super().__init__(separate_compile_caches, count_hits)
         self.kv_lens = prepare_lens(kv_lens, "kv_lens")
         self.q_lens = prepare_lens(q_lens, "q_lens")
         self.forward_return_lse = forward_return_lse
@@ -622,6 +645,9 @@ class FlexAttentionArgs:
             order in which graphs are called. Use this in tests which compare
             the logits of two code paths. Defaults to `False`, where all
             graphs share one cache.
+        count_hits: If `True`, we count how many times each compiled graph is
+            being used. Do not use this in the context of graph compilation:
+            the extra members imply graph breaks.
     """
 
     def __init__(
@@ -631,16 +657,19 @@ class FlexAttentionArgs:
         extend_kv: bool = False,
         forward_return_lse: bool = False,
         separate_compile_caches: bool = False,
+        count_hits: bool = False,
     ):
         self.attn_prefill_manager = FlexAttnForPrefillManager(
             kv_lens,
             separate_compile_caches,
+            count_hits,
         )
         self.attn_chunk_manager = FlexAttnForChunkManager(
             kv_lens,
             q_lens,
             forward_return_lse,
             separate_compile_caches,
+            count_hits,
         )
         self.extend_kv = extend_kv
         self.forward_return_lse = forward_return_lse
@@ -709,6 +738,26 @@ class FlexAttentionArgs:
 
     def transform_q_len(self, q_len: int) -> int:
         return self.attn_chunk_manager.transform_q_len(q_len)
+
+    def report(self) -> str:
+        if self.attn_prefill_manager.num_hits is None:
+            raise IndexError("Not supported. Create with 'count_hits=True'")
+        parts = []
+        if self.attn_prefill_manager.num_hits:
+            parts.extend(
+                [
+                    "FlexAttention: attn_fn graphs and usage for prefill:",
+                    self.attn_prefill_manager.report(),
+                ]
+            )
+        if self.attn_chunk_manager.num_hits:
+            parts.extend(
+                [
+                    "FlexAttention: attn_fn graphs and usage for chunks:",
+                    self.attn_chunk_manager.report(),
+                ]
+            )
+        return "\n".join(parts)
 
 
 def _pad_arguments(
