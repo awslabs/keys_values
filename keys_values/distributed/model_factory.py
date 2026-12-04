@@ -389,7 +389,7 @@ class GPTShardOfBlocks(GPTFull):
 
     def set_max_seq_length(self, value: ContextWidthType) -> None:
         if self._has_layers():
-            super(GPTShardOfBlocks, type(self)).set_max_seq_length(value)
+            super().set_max_seq_length(value)
         else:
             raise NotImplementedError("Cannot be used for this model shard")
 
