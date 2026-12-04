@@ -279,3 +279,19 @@ def string_match_all(
         raise ValueError("targets must not be empty")
     response = response.lower()
     return sum(target.lower() in response for target in targets) / len(targets)
+
+
+def string_match_part(
+    response: str,
+    targets: List[str],
+) -> float:
+    """
+    Metric used by RULER for its QA tasks (`qa_1`, `qa_2`): 1.0 if any entry
+    of `targets` is contained in `response`, ignoring case, else 0.0. See
+    `string_match_part` in `scripts/eval/synthetic/constants.py` of
+    [https://github.com/NVIDIA/RULER].
+    """
+    if not targets:
+        raise ValueError("targets must not be empty")
+    response = response.lower()
+    return 1.0 if any(target.lower() in response for target in targets) else 0.0
