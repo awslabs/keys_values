@@ -311,8 +311,17 @@ def test_token_pos_and_pos_log(device, dtype):
         atol=1e-4,
         rtol=0.0005,
     )
-    next_positions = scores.argsort(dim=-1)
-    torch.testing.assert_close(next_positions, kv_cache.next_positions(pos))
+    # The cache sorts its own scores, which are only close to `scores`, so
+    # near-ties may be ordered differently. Check that the cache's order is
+    # a permutation of the slots and sorts `scores` up to the tolerance above.
+    next_positions = kv_cache.next_positions(pos).clone()
+    torch.testing.assert_close(
+        next_positions.sort(dim=-1).values,
+        torch.arange(pos, device=device).expand(*shape, -1),
+    )
+    sorted_scores = scores.gather(-1, next_positions)
+    tol = 2 * (1e-4 + 0.0005 * scores.abs().max())
+    assert (sorted_scores[..., 1:] >= sorted_scores[..., :-1] - tol).all()
     # Insert chunk and evict due to scores
     num = 4
     data_part = range_from_args(data, pos, pos + num)
