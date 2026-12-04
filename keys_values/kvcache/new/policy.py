@@ -44,18 +44,16 @@ class DefaultKVCachePolicy(KVCachePolicy):
         config: Config,
         cache_length: int,
         use_replay_logging: bool = True,
-        replay_log: Optional[KVCacheReplayLog] = None,
     ):
         """
+        Note: `replay_log` is for internal use, it is called by
+        :meth:`clone_for_replay`.
+
         Args:
             config: Configuration object
             cache_length: Cache length
             use_replay_logging: Whether to use replay logging (so
                 `replay_log_status != "none"`)
-            replay_log: If given, we start with
-                `replay_log_status = "play"`, replaying from this log.
-                Otherwise, we start with `replay_log_status = "record"`
-                and an empty log.
 
         """
         super().__init__()
@@ -68,13 +66,8 @@ class DefaultKVCachePolicy(KVCachePolicy):
         self._replay_log_status: KVCacheReplayLogStatus = "none"
         self._replay_log_nextpos = None
         if use_replay_logging:
-            if replay_log is None:
-                self._replay_log = KVCacheReplayLog()
-                self._replay_log_status = "record"
-            else:
-                self._replay_log = replay_log
-                self._replay_log_status = "play"
-                self._replay_log_nextpos = 0
+            self._replay_log = KVCacheReplayLog()
+            self._replay_log_status = "record"
 
     @property
     def cache_length(self) -> int:
@@ -116,25 +109,49 @@ class DefaultKVCachePolicy(KVCachePolicy):
     ) -> Tuple[int, Dict[str, int]]:
         return 0, dict()
 
+    @property
     def replay_log_status(self) -> KVCacheReplayLogStatus:
         return self._replay_log_status
 
-    def reset(self, replay_log_status: KVCacheReplayLogStatus):
-        if replay_log_status != self.replay_log_status and (
-            self.replay_log_status == "none" or replay_log_status == "none"
-        ):
+    def _setup_for_replay(self, replay_log: KVCacheReplayLog, input_pos: int) -> None:
+        chunk_idx = replay_log.chunk_idx(input_pos)
+        if chunk_idx is None:
             raise ValueError(
-                f"Cannot switch replay_log_status from '{self.replay_log_status}' to '{replay_log_status}'"
+                f"input_pos = {input_pos} is not the start of a logged "
+                "chunk"
             )
-        if replay_log_status == "play":
-            self._replay_log_nextpos = 0
-        elif replay_log_status == "record":
-            self._replay_log_nextpos = None
-            self._replay_log = KVCacheReplayLog()
+        self._replay_log = replay_log
+        self._replay_log_status = "play"
+        self._replay_log_nextpos = 0
         self._input_pos = 0
+        # Replay until `input_pos` is reached
+        while self._input_pos < input_pos:
+            entry = replay_log[self._replay_log_nextpos]
+            token_idx = entry.token_idx
+            if self._input_pos == 0:
+                self._prefill(
+                    query=None,
+                    key=None,
+                    value=None,
+                    token_idx=token_idx,
+                )
+            else:
+                self._forward(
+                    query=None,
+                    key=None,
+                    value=None,
+                    token_idx=token_idx,
+                    positions=entry.positions,
+                )
+            self._replay_log_nextpos += 1
+            self._input_pos += token_idx.shape[-1]
 
-    def get_replay_log(self) -> Optional[KVCacheReplayLog]:
-        return copy.copy(self._replay_log)
+    def clone_for_replay(self, input_pos: int = 0) -> "KVCachePolicy":
+        if self.replay_log_status != "record":
+            raise IndexError(f"replay_log_status = '{self.replay_log_status}', must be 'record'.")
+        replay_policy = self.clone()
+        replay_policy._setup_for_replay(self._replay_log, input_pos)
+        return replay_policy
 
     def _get_next_replay_entry(self) -> Optional[KVCacheReplayLogEntry]:
         if self._replay_log_status == "play":
@@ -166,6 +183,8 @@ class DefaultKVCachePolicy(KVCachePolicy):
         value: torch.Tensor,
         token_idx: torch.Tensor,
     ):
+        if self._replay_log_status == "play" and self._input_pos != 0:
+            raise IndexError("Cannot call 'prefill' to reset for a replaying policy")
         self._validate_token_idx(token_idx)
         self._batch_size = token_idx.shape[0]
         self._input_pos = 0
@@ -177,11 +196,17 @@ class DefaultKVCachePolicy(KVCachePolicy):
 
     def _prefill(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: Optional[torch.Tensor],
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         token_idx: torch.Tensor,
     ):
+        """
+        If `query, key, value` are given, this does the work of :meth:`prefill`.
+        Otherwise, this is called by :meth:`_setup_for_replay` for updating
+        the part of the state not given in the replay log.
+
+        """
         raise NotImplementedError
 
     def forward(
@@ -212,30 +237,6 @@ class DefaultKVCachePolicy(KVCachePolicy):
         )
         self._input_pos += token_idx.shape[-1]
         return positions
-
-    def skip_replay_until(self, input_pos: int):
-        assert input_pos >= 0
-        if self._replay_log_status != "play":
-            raise IndexError("Need replay_log_status == 'play'. Use 'reset'")
-        if input_pos < self._input_pos:
-            raise ValueError(f"input_pos = {input_pos}, self._input_pos = {self._input_pos}")
-        while self._input_pos < input_pos:
-            next_entry = self._get_next_replay_entry()
-            token_idx = next_entry.token_idx
-            self._forward(
-                query=None,
-                key=None,
-                value=None,
-                token_idx=token_idx,
-                positions=next_entry.positions,
-            )
-            self._input_pos += token_idx.shape[-1]
-            if self._replay_log_nextpos >= self._replay_log.num_chunks:
-                break
-        if self._input_pos != input_pos:
-            raise ValueError(
-                f"input_pos = {input_pos} does not map to start of a token chunk"
-            )
 
     def _append_to_replay_log(
         self,
@@ -282,9 +283,8 @@ class DenseKVCachePolicy(DefaultKVCachePolicy):
         config: Config,
         cache_length: int,
         use_replay_logging: bool = True,
-        replay_log: Optional[KVCacheReplayLog] = None,
     ):
-        super().__init__(config, cache_length, use_replay_logging, replay_log)
+        super().__init__(config, cache_length, use_replay_logging)
 
     def token_positions(self) -> torch.Tensor:
         if self.batch_size is None:
@@ -297,9 +297,9 @@ class DenseKVCachePolicy(DefaultKVCachePolicy):
 
     def _forward(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: Optional[torch.Tensor],
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         token_idx: torch.Tensor,
         positions: Optional[PositionsNewEntriesType] = None,
     ) -> PositionsNewEntriesType:
@@ -320,9 +320,9 @@ class DenseKVCachePolicy(DefaultKVCachePolicy):
 
     def _prefill(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: Optional[torch.Tensor],
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         token_idx: torch.Tensor,
     ):
         pass
@@ -397,13 +397,13 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
 
     def _forward(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: Optional[torch.Tensor],
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         token_idx: torch.Tensor,
         positions: Optional[PositionsNewEntriesType] = None,
     ) -> PositionsNewEntriesType:
-        num = key.shape[2]
+        num = token_idx.shape[-1]
         start = self.init_grace_tokens
         device = self._device_internal()
         ind_kwargs = dict(device=device, dtype=torch.int)
@@ -446,9 +446,9 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
 
     def _prefill(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: Optional[torch.Tensor],
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         token_idx: torch.Tensor,
     ):
         init_length = token_idx.shape[-1]
@@ -490,7 +490,3 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
     ) -> Tuple[int, Dict[str, int]]:
         tk_p = params.cache_length * bits_for_torch_dtype(torch.int)
         return tk_p, {"token_pos": tk_p}
-
-    def reset(self, replay_log_status: KVCacheReplayLogStatus):
-        super().reset(replay_log_status)
-        self._current_length = 0

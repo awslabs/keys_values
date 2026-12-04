@@ -33,7 +33,7 @@ class KVCacheReplayLogEntry:
 class KVCacheReplayLog:
     entries: List[KVCacheReplayLogEntry] = field(default_factory=list)
 
-    def __getitem__(self, item):
+    def __getitem__(self, item) -> KVCacheReplayLogEntry:
         return self.entries[item]
 
     def __len__(self) -> int:
@@ -48,6 +48,16 @@ class KVCacheReplayLog:
 
     def copy(self) -> "KVCacheReplayLog":
         return KVCacheReplayLog(entries=self.entries.copy())
+
+    def chunk_idx(self, input_pos: int) -> Optional[int]:
+        _pos = 0
+        for idx, entry in enumerate(self.entries):
+            if _pos == input_pos:
+                return idx
+            elif _pos > input_pos:
+                break
+            _pos += entry.token_idx.shape[-1]
+        return None
 
 
 KVCacheReplayLogStatus = Literal["none", "record", "play"]
@@ -68,13 +78,22 @@ class KVCachePolicy(torch.nn.Module):
 
     If a policy is configured for replaying (decided at construction),
     `(token_idx, positions)` values encountered in :meth:`forward` and
-    :meth:`prefill` are recorded in a log (if `replay_log_status == "record"`).
-    If `replay_log_status == "play"`, then these entries are replayed:
-    `token_idx` is compared to what is passed to the methods (must be the same),
-    and `positions` is taken from the record, instead of being determined in
-    `forward`. If a KV cache logic computes scores in order to determine
-    `positions` in :meth:`forward`, this effort is skipped when replaying.
-    See :class:`DefaultKVCachePolicy` for a concrete implementation.
+    :meth:`prefill` are recorded in a log. This is done if
+    `replay_log_status == "record"`, which is the status for a policy in this
+    case.
+
+    For a recording policy, :meth:`clone_for_replay` can be called to obtain
+    a clone of the policy which simply replays what has been recorded before.
+    Here, `input_pos` can be passed as token position from where to replay
+    from (must be start of a chunk). Such a policy can replay only once.
+
+    For replaying, `token_idx` is compared to what is passed to the methods
+    (must be the same), and `positions` is taken from the record, instead of
+    being determined in `forward`. If a KV cache logic computes scores in
+    order to determine `positions` in :meth:`forward`, this effort is skipped
+    when replaying. It is custom to implement recording and replaying variant
+    in the same class, but different classes can be used as well. See
+    :class:`DefaultKVCachePolicy` for a concrete implementation.
     """
 
     def __init__(self):
@@ -246,45 +265,23 @@ class KVCachePolicy(torch.nn.Module):
     ) -> Tuple[int, Dict[str, int]]:
         raise NotImplementedError
 
+    @property
     def replay_log_status(self) -> KVCacheReplayLogStatus:
         raise NotImplementedError
 
-    def reset(self, replay_log_status: KVCacheReplayLogStatus):
+    def clone_for_replay(self, input_pos: int = 0) -> "KVCachePolicy":
         """
-        Call this to switch replay log status between "record" and "play".
-        This also resets everything, like :meth:`prefill`. This is done
-        even if the replay log status stays the same. The replay log is
-        reset to empty if `replay_log_status == "record"`, but is left
-        unchanged if `replay_log_status == "play"`. This means we can use
-        the same KV cache policy object to first record, then replay what
-        was recorded.
-
-        Note: In order to reuse a cache with the same replay log status,
-        this method need not be called. :meth:`prefill` automatically resets.
+        Can be called for a policy if `replay_log_status == "record"`.
+        Returns a clone of the policy which replays from the log, so that
+        `replay_log_status == "play"`. See header comment.
 
         Args:
-            replay_log_status: New replay log status. You can flip
-                "record" to "play" and back, but "none" cannot be changed.
-                Also, cannot change non-"none" to "none".
+            input_pos: Token position to start replaying from. Must be at
+                the start of a chunk
 
-        """
-        raise NotImplementedError
-
-    def get_replay_log(self) -> Optional[KVCacheReplayLog]:
-        """
         Returns:
-            Cache replay log which is required for gradient computations.
-            If `replay_log_status == "none"`, `None` is returned.
-
-        """
-        raise NotImplementedError
-
-    def skip_replay_until(self, input_pos: int):
-        """
-        Step over chunks in the replay log until `input_pos` tokens have
-        been processed. Requires `replay_log_status == "play"` and current
-        input position `<= input_pos`. The target position must be attained
-        exactly.
+            Policy which behaves like the present one, but replaying from
+            the recorded log.
 
         """
         raise NotImplementedError

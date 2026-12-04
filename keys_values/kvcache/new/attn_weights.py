@@ -117,13 +117,12 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
         cache_length: int,
         max_batch_size: int,
         use_replay_logging: bool = True,
-        replay_log: Optional[KVCacheReplayLog] = None,
         grace_period: int = 0,
         detach_attn_weights: bool = False,
         keep_initial_fraction: Optional[float] = None,
         max_chunk_size: Optional[int] = None,
     ):
-        super().__init__(config, cache_length, use_replay_logging, replay_log)
+        super().__init__(config, cache_length, use_replay_logging)
         if not (0 <= grace_period < cache_length):
             raise ValueError(
                 f"Must have 0 <= grace_period < {cache_length}, but grace_period = {grace_period}"
@@ -190,18 +189,23 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
             raise IndexError("Cache is not initialized, call 'prefill' first")
         return self.token_pos[: self.batch_size, :, : self._current_length]
 
-    # We initialize score buffers here even if `replay_log_status == "play"`,
-    # so that scores are not updated down the line.
     def _forward(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: Optional[torch.Tensor],
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         token_idx: torch.Tensor,
         positions: Optional[PositionsNewEntriesType] = None,
     ) -> PositionsNewEntriesType:
-        num = key.shape[2]
+        """
+        We call :meth:`_update_score_buffers_in_forward`only if
+        `positions is None`, since otherwise we are replaying and scores are
+        not needed.
+
+        """
+        num = token_idx.shape[-1]
         device = self._device_internal()
+        is_replay = self.replay_log_status == "play"
         if self._use_initial_rule is None or (
             not self._use_initial_rule and self.next_positions(num=1) is None
         ):
@@ -215,11 +219,11 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
                 # good solution for this. We don't know which `num - diff` slots to
                 # evict, because we did not compute scores so far.
                 raise ValueError(
-                    f"key.shape[2] = {num}, must be <= {diff} as long as the cache is not full"
+                    f"token_idx.shape[-1] = {num}, must be <= {diff} as long as the cache is not full"
                 )
             else:
                 raise ValueError(
-                    f"key.shape[2] = {num}, must be in [1, {self.max_forward_length()}]"
+                    f"token_idx.shape[-1] = {num}, must be in [1, {self.max_forward_length()}]"
                 )
         if self._use_initial_rule:
             # Set `_next_positions` according to the initial rule
@@ -239,10 +243,13 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
             )
             # Only use once:
             self._use_initial_rule = False
-        # We need to know how score buffers are initialized for new content. By
-        # default, they are filled with 0. But other initial values for scores
-        # can be passed via `_initial_scores_in_forward`.
-        init_score_values = self._initial_scores_in_forward(key, value)
+        if not is_replay:
+            # We need to know how score buffers are initialized for new content. By
+            # default, they are filled with 0. But other initial values for scores
+            # can be passed via `_initial_scores_in_forward`.
+            init_score_values = self._initial_scores_in_forward(key, value)
+        else:
+            init_score_values = None
         if positions is None:
             # Positions (from last recent `update`) where new content is to be
             # written to:
@@ -299,14 +306,15 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
                     raise ValueError(
                         f"extra_pos:\n{extra_pos} -- {extra_pos.shape}\nshould_be:\n{should_be} -- {should_be.shape}\nShould be the same!"
                     )
-            # Update score buffers
-            self._update_score_buffers_in_forward(
-                grace_period_case=True,
-                positions=extra_pos,
-                index=index,
-                init_score_values=init_score_values,
-                num1=num1,
-            )
+            if not is_replay:
+                # Update score buffers
+                self._update_score_buffers_in_forward(
+                    grace_period_case=True,
+                    positions=extra_pos,
+                    index=index,
+                    init_score_values=init_score_values,
+                    num1=num1,
+                )
             if num1 == 0:
                 # Increment in round-robin fashion (only if num <= grace_period)
                 self.next_grace_pos = (
@@ -320,14 +328,15 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
                 raise ValueError(
                     f"positions.shape = {positions.shape}, num = {num}: must be same length"
                 )
-            # Update score buffers
-            self._update_score_buffers_in_forward(
-                grace_period_case=False,
-                positions=None,
-                index=index,
-                init_score_values=init_score_values,
-                num1=None,
-            )
+            if not is_replay:
+                # Update score buffers
+                self._update_score_buffers_in_forward(
+                    grace_period_case=False,
+                    positions=None,
+                    index=index,
+                    init_score_values=init_score_values,
+                    num1=None,
+                )
 
         self._next_positions = None  # Set by next :meth:`update` call
         self._current_length = min(self._input_pos + num, self.cache_length)
@@ -403,7 +412,7 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
         return dict()
 
     def requires_attn_weights(self) -> bool:
-        return self.replay_log_status() != "play"
+        return self.replay_log_status != "play"
 
     def pass_attn_weights(
         self,
@@ -476,9 +485,9 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
 
     def _prefill(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: Optional[torch.Tensor],
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         token_idx: torch.Tensor,
     ):
         """
@@ -511,7 +520,8 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
             # First slot to move out once the cache is full
             self.next_grace_pos = self.cache_length - self.grace_period
         self.prefill_length = init_length
-        self._initial_scores_in_prefill(key, value)
+        if self.replay_log_status != "play":
+            self._initial_scores_in_prefill(key, value)
 
     def _initial_scores_in_prefill(
         self,
@@ -556,9 +566,6 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
             max_chunk_size=self.max_chunk_size,
         )
 
-    def clone(self) -> KVCachePolicy:
-        return AttnWeightsKVCachePolicy(**self._base_kwargs_for_clone())
-
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:
         tk_p = bitsize_of(self.token_pos)
         return tk_p, {"token_pos": tk_p}
@@ -596,19 +603,6 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
         """
         raise NotImplementedError()
 
-    # TODO: Is this still needed? Lightning Fabric was removed!
-    def fix_dtype_of_score_buffers(self):
-        """
-        Iterates over registered score buffers. If any does not have
-        `dtype == float32`, it is replaced by one with that `dtype`.
-
-        This special method is needed because `Lightning Fabric` has the
-        annoying property of changing `dtype` of registered buffers if
-        a model is wrapped with `fabric.setup`.
-
-        """
-        raise NotImplementedError
-
     def _set_next_positions_to_free_slots(self):
         """
         If `current_length < cache_length`, this method sets `_next_positions`
@@ -625,10 +619,3 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
                 self.batch_size,
                 self.n_query_groups,
             )
-
-    # Note: We refrain from doing more than setting `current_length = 0`.
-    # The next valid call must be :meth:`prefill`, which does a proper
-    # reset (this may need its args).
-    def reset(self, replay_log_status: KVCacheReplayLogStatus):
-        super().reset(replay_log_status)
-        self._current_length = 0
