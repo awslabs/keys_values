@@ -271,6 +271,7 @@ class FlexAttnManager:
         ]
         return "\n".join(parts)
 
+
 def transform_len(
     orig_len: int,
     lens: Optional[List[int]],
