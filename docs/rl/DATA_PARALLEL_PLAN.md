@@ -7,7 +7,8 @@ Implemented (branch `rl-longproc`, phase 1 of (f)):
 - `keys_values/rl/runtime.py::Distributed` next to `SingleDevice` (same
   interface; `SingleDevice` has no-op `barrier`, `all_reduce_grads_`,
   `broadcast_params_`, `all_gather_object`, `close`, so the driver has one
-  code path). NCCL on cuda, gloo on cpu, 6 h collective timeout.
+  code path). NCCL on cuda, gloo on cpu, collective timeout set by the
+  driver's `--dist-timeout-hours` (default 6 h; 24 for cutoffs >= 48k).
 - `examples/rl/grpo_rlvr.py --distributed`: torchrun launch, static
   micro-batch split, SUM all-reduce with `grad_scale = 1/PPU` unchanged,
   rank-0 output, done-file eval wait. Run guide:
@@ -157,7 +158,9 @@ The `timeout` covers the only NCCL waits in the loop: the gradient all-reduce
 and the metrics gather, which ranks reach minutes to a few hours apart (one
 group runs to 30k tokens while another stops at 8k; dense steps span 2.1-5.6 h
 in the A100 log). The NCCL default (10 min) would kill the job; 6 h covers
-the step skew. The eval wait is a file poll, see (a), so the 15-30 h eval
+the step skew at 32k. At a 64k cutoff it does not (dense, H100: one rank was
+still generating after the others had waited 6 h), so the driver exposes it
+as `--dist-timeout-hours` (default 6, use 24 for cutoffs >= 48k). The eval wait is a file poll, see (a), so the 15-30 h eval
 never sits inside a collective. `SingleDevice` gets `rank = 0`,
 `world_size = 1`, `is_main() = True`, no-op `all_reduce_grads_`, so the
 driver has one code path.
