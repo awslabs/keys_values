@@ -104,11 +104,46 @@ TRAIN_SETS = {
         "answer",
     ),  # has "difficulty" = k/8 solved by the ref model
 }
+_SCI_NOTATION = re.compile(r"^\s*(-?\d+(?:\.\d+)?)[eE]([+-]?\d+)\s*$")
+
+
+def _minerva_answer(r: dict) -> str:
+    """Minerva gold answers use Python float notation for 58/272 rows
+    ("4.5e33"); math-verify reads that as 4.5 * e * 33, so rewrite it as
+    LaTeX (``4.5 \\times 10^{33}``), the form a boxed model answer takes."""
+    ans = str(r["answer"])
+    m = _SCI_NOTATION.match(ans)
+    return f"{m.group(1)} \\times 10^{{{int(m.group(2))}}}" if m else ans
+
+
+def _olympiadbench_answer(r: dict) -> str | None:
+    """The single final answer of an OlympiadBench row, without the ``$``
+    delimiters and trailing period; None (row dropped) for multi-answer
+    problems, which the single-boxed-answer reward cannot score."""
+    if r["is_multiple_answer"] or len(r["final_answer"]) != 1:
+        return None
+    return r["final_answer"][0].strip().rstrip(".").strip("$").strip()
+
+
+# (HF repo, config, split, problem column, answer column). The answer column
+# may be a function of the row returning the gold string, or None to drop it.
 EVAL_SETS = {
     "math500": ("HuggingFaceH4/MATH-500", None, "test", "problem", "answer"),
     "aime24": ("HuggingFaceH4/aime_2024", None, "train", "problem", "answer"),
     "aime25": ("yentinglin/aime_2025", "default", "train", "problem", "answer"),
     "amc23": ("math-ai/amc23", None, "test", "question", "answer"),
+    "aime26": ("MathArena/aime_2026", "default", "train", "problem", "answer"),
+    "hmmt25": ("MathArena/hmmt_feb_2025", "default", "train", "problem", "answer"),
+    # English, text-only, open-ended competition maths (674 rows; 581 after
+    # dropping multi-answer problems)
+    "olympiadbench": (
+        "Hothan/OlympiadBench",
+        "OE_TO_maths_en_COMP",
+        "train",
+        "question",
+        _olympiadbench_answer,
+    ),
+    "minerva": ("math-ai/minervamath", "default", "test", "question", _minerva_answer),
 }
 
 
@@ -124,15 +159,19 @@ def load_problems(
     ds = (
         load_dataset(repo, cfg, split=split) if cfg else load_dataset(repo, split=split)
     )
-    recs = [
-        {
-            "problem": r[q_col],
-            "answer": str(r[a_col]),
-            "id": f"{key}:{i}",
-            "difficulty": r.get("difficulty"),
-        }
-        for i, r in enumerate(ds)
-    ]
+    recs = []
+    for i, r in enumerate(ds):
+        gold = a_col(r) if callable(a_col) else str(r[a_col])
+        if gold is None:
+            continue
+        recs.append(
+            {
+                "problem": r[q_col],
+                "answer": gold,
+                "id": f"{key}:{i}",
+                "difficulty": r.get("difficulty"),
+            }
+        )
     if difficulty_max:
         # Polaris: "k/8" = reference-model solve rate; keep the hard end.
         def hard(r):
@@ -289,7 +328,9 @@ def main() -> None:
     p.add_argument(
         "--eval-sets",
         default="math500,aime24,aime25,amc23",
-        help="Comma-separated subset of " + ",".join(sorted(EVAL_SETS)),
+        help="Comma-separated subset of " + ",".join(sorted(EVAL_SETS)) + ". "
+        "aime26 (30), hmmt25 (30), olympiadbench (581) and minerva (272) are "
+        "extra sets beyond the Sparrow protocol; see docs/rl/RUNNING_RL.md.",
     )
     p.add_argument(
         "--n-eval",

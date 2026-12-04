@@ -168,6 +168,33 @@ inside `<think>`. Eval is slow: one AIME set (n=30) at a 32k cutoff takes
 several hours, which is why the recipe below evaluates every 100 steps and
 skips the step-0 eval.
 
+Eval sets (`--eval-sets`, comma-separated; default
+`math500,aime24,aime25,amc23`, the Sparrow protocol). All are public Hub
+datasets. `--n-eval N` takes the same seeded random subset of N problems
+for every set.
+
+| Name | Hub dataset (config, split) | Problems |
+|---|---|---|
+| `math500` | `HuggingFaceH4/MATH-500` (test) | 500 |
+| `aime24` | `HuggingFaceH4/aime_2024` (train) | 30 |
+| `aime25` | `yentinglin/aime_2025` (default, train) | 30 |
+| `amc23` | `math-ai/amc23` (test) | 40 |
+| `aime26` | `MathArena/aime_2026` (default, train) | 30 |
+| `hmmt25` | `MathArena/hmmt_feb_2025` (default, train), HMMT February 2025 | 30 |
+| `olympiadbench` | `Hothan/OlympiadBench` (`OE_TO_maths_en_COMP`, train) | 581 of 674 |
+| `minerva` | `math-ai/minervamath` (default, test), Minerva Math / OCWCourses | 272 |
+
+`olympiadbench` keeps only the problems with a single final answer
+(`is_multiple_answer` false); the 93 multi-answer problems are dropped
+because the reward scores one boxed answer. `minerva` gold answers in Python
+float notation (`4.5e33`, 58 rows) are rewritten as `4.5 \times 10^{33}`,
+because math-verify parses `4.5e33` as 4.5·e·33. Every gold answer of the
+new sets parses with math-verify and its boxed form scores 1.0. For a few
+the parse does not cover the whole string (`minerva` 9 of 272, e.g.
+`np.arcsin(10/13)` or a trailing unit as in `\frac{37}{4} m`;
+`olympiadbench` 5 of 581, e.g. `t(0,4]`); those rows are kept, but an
+equivalent answer written differently from the gold may be scored 0.
+
 ## 3. The current recipe ("aa3z32k") and its arms
 
 Qwen3-1.7B, Polaris problems with difficulty 1/8 to 2/8 (the hard end the
