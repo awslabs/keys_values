@@ -209,7 +209,7 @@ def grpo_step(
 
     # 1. Generation (chunked KV-cache decode) + old log-prob capture.
     gpt_model.eval()
-    gpt_model.max_seq_length = prompt_len + max_new_tokens
+    gpt_model.set_max_seq_length(prompt_len + max_new_tokens)
     inference = create_single_token_inference(
         model=LongContextInferenceModel(
             gpt_model=gpt_model,

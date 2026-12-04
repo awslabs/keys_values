@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from typing import Optional, Dict, Any, Union
+from typing import Optional, Dict, Any
 
 import torch
 
@@ -25,9 +25,8 @@ from keys_values.rope_utils import (
     apply_rope,
     get_cos_sin_for_rope,
     ContextWidthType,
+    ConstantOrVector,
 )
-
-ConstantOrVector = Union[float, torch.Tensor]
 
 
 class PositionEncoding:
@@ -77,7 +76,7 @@ class PositionEncoding:
         raise NotImplementedError
 
     @property
-    def context_width(self) -> ContextWidthType:
+    def context_width(self) -> torch.Tensor:
         """
         Returns:
             Current context width
@@ -110,7 +109,6 @@ class LinearPositionEncoding(PositionEncoding):
         self,
         config: Config,
         device: Optional[torch.device] = None,
-        do_set_context_width: bool = True,
     ):
         """
         Fixed scale factor in `config.rope_adjustments['factor']`, fixed
@@ -140,21 +138,20 @@ class LinearPositionEncoding(PositionEncoding):
         else:
             temp = config.head_size
         self._sdpa_scale_factor = 1.0 / math.sqrt(temp)
-        self._context_width = config.block_size
-        if do_set_context_width:
-            self.set_context_width(self._context_width)
+        # Keeping `context_width` as tensor instead of scalar is important to
+        # prevent graph breaks in `torch.compile`
+        self._context_width = torch.tensor(
+            [config.block_size],
+            dtype=torch.int32,
+            device=device,
+        )
 
     @property
-    def context_width(self) -> ContextWidthType:
+    def context_width(self) -> torch.Tensor:
         return self._context_width
 
     def set_context_width(self, width: ContextWidthType):
-        if not isinstance(width, torch.Tensor):
-            if width <= 0:
-                raise ValueError(f"width = {width}: Must be positive")
-        elif width.shape != (1,):
-            raise ValueError(f"width.shape = {width.shape}: Must be (1,)")
-        self._context_width = width
+        self._context_width[:] = width
 
     def sdpa_scale_factor(self) -> ConstantOrVector:
         return self._sdpa_scale_factor
@@ -166,8 +163,6 @@ class LinearPositionEncoding(PositionEncoding):
     def _factor(self) -> ConstantOrVector:
         if self._fixed_factor is not None:
             return self._fixed_factor
-        elif not isinstance(self.context_width, torch.Tensor):
-            return max(1.0, self.context_width / self.train_context_width)
         else:
             return torch.maximum(
                 self.context_width / self.train_context_width,
@@ -189,13 +184,9 @@ class LinearPositionEncoding(PositionEncoding):
                 f"x.shape = {x.shape}, must be at least 2D, and last dimension must be {self.n_elem}"
             )
         x_len = x.shape[-2]
+        if self._context_width.device != x.device:
+            self._context_width = self._context_width.to(device=x.device)
         input_pos_explicit = not isinstance(input_pos, tuple)
-        if input_pos_explicit and (
-            input_pos < 0 or input_pos + x_len > self.context_width
-        ):
-            raise ValueError(
-                f"input_pos = {input_pos}, x_len = {x_len} (x.shape = {x.shape}), must have 0 <= input_pos, input_pos + x_len <= {self.context_width}"
-            )
         self._device = x.device
         if not input_pos_explicit:
             input_pos = input_pos[0]
@@ -267,7 +258,7 @@ class AdjustedPositionEncoding(LinearPositionEncoding):
             config (Config): Configuration of model
 
         """
-        super().__init__(config, device, do_set_context_width=False)
+        super().__init__(config, device)
         if config.rope_adjustments is None:
             raise ValueError("config.rope_adjustments must be given")
         self.train_context_width = config.rope_adjustments.get("original_max_seq_len")
@@ -293,8 +284,7 @@ class AdjustedPositionEncoding(LinearPositionEncoding):
         else:
             temp = config.head_size
         self._sdpa_scale_factor = 1.0 / math.sqrt(temp)
-        self._context_width = int(self._fixed_factor * self.train_context_width)
-        self.set_context_width(self._context_width)
+        self.set_context_width(int(self._fixed_factor * self.train_context_width))
 
     def _cos_sin_extra_config(self) -> Dict[str, Any]:
         return {
@@ -335,7 +325,7 @@ class YaRNPositionEncoding(LinearPositionEncoding):
             beta (float): YaRN parameter, must have `0 < alpha < beta`
 
         """
-        super().__init__(config, device, do_set_context_width=False)
+        super().__init__(config, device)
         self.head_size = config.head_size
         if config.attention_scores_scalar is not None:
             print(
@@ -372,7 +362,7 @@ class YaRNPositionEncoding(LinearPositionEncoding):
         if train_context_width is not None:
             self.train_context_width = train_context_width
         if factor is not None:
-            self._context_width = int(factor * self.train_context_width)
+            self.set_context_width(int(factor * self.train_context_width))
         if alpha is None:
             alpha = DEFAULT_YARN_ALPHA
         if beta is None:
@@ -385,7 +375,6 @@ class YaRNPositionEncoding(LinearPositionEncoding):
         self.beta = beta
         self._sdpa_scale_factor = None
         self._fixed_factor = None
-        self.set_context_width(self._context_width)
 
     def _cos_sin_extra_config(self) -> Dict[str, Any]:
         return {

@@ -25,6 +25,7 @@ from keys_values.attention import (
 )
 from keys_values.attention.attention_utils import InputPosType, is_prefill
 from keys_values.attention.use_eager_kernel import transform_mha_kwargs
+from keys_values.rope_utils import ContextWidthType
 
 
 @dataclass(frozen=True)
@@ -254,6 +255,10 @@ class KVCache(torch.nn.Module):
 
     def get_keys_values(self) -> Optional[KeysAndValues]:
         """
+        ATTENTION: What is returned may be a view of internal buffers, which
+        get overwritten later on. Make sure to clone the returned tensors
+        for all but immediate use.
+
         Returns:
             :class:`KeysAndValues` object, providing access to currently stored
             keys and values tensors. If the cache is empty or has not been
@@ -355,7 +360,7 @@ class KVCache(torch.nn.Module):
         """
         raise NotImplementedError()
 
-    def set_seq_length(self, seq_length: int) -> None:
+    def set_seq_length(self, seq_length: ContextWidthType) -> None:
         """
         Elements of a KV cache may depend on the current sequence length, or
         the maximum sequence length (for example, the position encoding).
@@ -713,7 +718,7 @@ class DefaultKVCache(KVCache):
     def max_prefill_length(self) -> int:
         return self.cache_length  # Default
 
-    def set_seq_length(self, seq_length: int) -> None:
+    def set_seq_length(self, seq_length: ContextWidthType) -> None:
         self.mha.set_seq_length(seq_length)
 
 

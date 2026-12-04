@@ -156,7 +156,7 @@ def generate_fn(
         max_returned_tokens > prompt_size
     ), f"Not enough space for {prompt_size} prompt tokens in a context length of {max_returned_tokens}."
     gpt_model = inference.model.gpt_model
-    gpt_model.max_seq_length = max_returned_tokens
+    gpt_model.set_max_seq_length(max_returned_tokens)
 
     # Yield the prompt if include_prompt is True
     if include_prompt:
@@ -381,10 +381,10 @@ def _batched_generate_impl(
     # first token below. Chunk size does not matter, just must be nonzero.
     gpt_model = inference.model.gpt_model
     if is_logits:
-        gpt_model.max_seq_length = input_pos + max_returned_tokens
+        gpt_model.set_max_seq_length(input_pos + max_returned_tokens)
         logits_final_position = prompts
     else:
-        gpt_model.max_seq_length = prompt_len + max_returned_tokens
+        gpt_model.set_max_seq_length(prompt_len + max_returned_tokens)
         logits_final_position = inference.process_prompt(prompts)
     assert logits_final_position.ndim == 3 and logits_final_position.shape[1] == 1, (
         logits_final_position.shape,

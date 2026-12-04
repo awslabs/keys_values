@@ -50,7 +50,7 @@ def test_generate():
     )
     gpt_model = GPT(config)
     max_new_tokens = 20
-    gpt_model.max_seq_length = T + max_new_tokens
+    gpt_model.set_max_seq_length(T + max_new_tokens)
     gpt_model.set_kv_caches(batch_size=1)
     model = LongContextInferenceModel(
         gpt_model=gpt_model,
@@ -123,7 +123,7 @@ def test_generate_different_results_with_different_top_p():
         rotary_percentage=1,
     )
     gpt_model = GPT(config)
-    gpt_model.max_seq_length = 50
+    gpt_model.set_max_seq_length(50)
     gpt_model.set_kv_caches(batch_size=1)
     model = LongContextInferenceModel(
         gpt_model=gpt_model,

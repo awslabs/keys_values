@@ -231,7 +231,7 @@ def test_generate_several_times(
     for i, inputs in enumerate(batches):
         data_idx[0] = i
         num_targets = targets_batches[i].shape[-1]
-        model.gpt_model.max_seq_length = inputs.shape[-1]
+        model.gpt_model.set_max_seq_length(inputs.shape[-1])
         init_logits = model(inputs[:, :-num_targets], targets=None)
         all_results = []
         for _ in range(num_comp):
@@ -298,7 +298,7 @@ def test_generate_old_new(
     for i, inputs in enumerate(batches):
         data_idx[0] = i
         num_targets = targets_batches[i].shape[-1]
-        model.gpt_model.max_seq_length = inputs.shape[-1]
+        model.gpt_model.set_max_seq_length(inputs.shape[-1])
         init_logits = model(inputs[:, :-num_targets], targets=None)
         wrapper.switch_status(True)
         generated_logits.clear()
@@ -341,7 +341,7 @@ def test_generate_old_new(
         data_idx[0] = i
         gpt_model.reset()
         num_targets = targets_batches[i].shape[-1]
-        gpt_model.max_seq_length = inputs.shape[-1]
+        gpt_model.set_max_seq_length(inputs.shape[-1])
         generated_logits.clear()
         with mock.patch("keys_values.generate.base.batched_sample", forced_sample):
             list(

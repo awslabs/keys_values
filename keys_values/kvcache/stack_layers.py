@@ -32,7 +32,7 @@ class CellBlocks:
         self.config = config
 
     @property
-    def max_seq_length(self) -> int:
+    def max_seq_length(self) -> torch.Tensor:
         raise NotImplementedError
 
     def forward(
@@ -50,9 +50,9 @@ class CellBlocks:
             raise ValueError(
                 f"idx.shape = {idx.shape}, must be {(batch_size, chunk_len)}"
             )
-        if chunk_len > self.max_seq_length:
+        if not torch.compiler.is_compiling() and chunk_len > self.max_seq_length.item():
             raise ValueError(
-                f"Cannot forward chunk of length {chunk_len}, max seq length is only {self.max_seq_length}"
+                f"Cannot forward chunk of length {chunk_len}, max seq length is only {self.max_seq_length.item()}"
             )
         for block_idx, cache in self.get_kv_caches():
             self._check_kv_cache(cache, block_idx, batch_size, chunk_len)
@@ -141,7 +141,7 @@ class DefaultCellBlocks(CellBlocks):
         self._num_layers = num_layers
 
     @property
-    def max_seq_length(self) -> int:
+    def max_seq_length(self) -> torch.Tensor:
         return self._model.max_seq_length
 
     def blocks_with_kwargs(self) -> Iterable[Tuple[int, Block, Dict[str, Any]]]:

@@ -43,7 +43,7 @@ def _make_inference_model(batch_size: int, max_seq_length: int):
     with torch.device("cpu"):
         gpt_model = GPT(config)
     gpt_model.eval()
-    gpt_model.max_seq_length = max_seq_length
+    gpt_model.set_max_seq_length(max_seq_length)
     gpt_model.set_kv_caches(batch_size=batch_size)
     model = LongContextInferenceModel(
         gpt_model=gpt_model,

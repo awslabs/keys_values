@@ -955,7 +955,7 @@ class LayerInputQuantizedCheckpoints(LayerInputCheckpoints):
             raise ValueError(
                 f"pin_memory = {pin_memory}, layer_numbers = {layer_numbers}: Must have same length"
             )
-        self.max_seq_length = model.max_seq_length
+        self.max_seq_length = model.max_seq_length.item()
         max_cell_length = max(end - start for start, end in cell_ranges)
         # Create quantization buffer to be used
         cache_params = replace(
