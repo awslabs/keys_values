@@ -20,7 +20,12 @@ import torch.nn as nn
 from litgpt.lora import LoRALinear, create_lora_linear
 
 from keys_values.attention import MultiHeadSelfAttention
+from keys_values.attention.use_eager_kernel import transform_mha_kwargs
 from keys_values.config import Config as ConfigFull
+from keys_values.distributed.module_wrapper import (
+    AccessWeightsGradients,
+    FlatVectors,
+)
 from keys_values.kvcache.stack_layers import CellBlocks
 from keys_values.lora import (
     GPT as GPTLoRA,
@@ -28,11 +33,7 @@ from keys_values.lora import (
     Config as ConfigLoRA,
 )
 from keys_values.model import GPT as GPTFull, Block as BlockFull
-from keys_values.distributed.module_wrapper import (
-    AccessWeightsGradients,
-    FlatVectors,
-)
-from keys_values.attention.use_eager_kernel import transform_mha_kwargs
+from keys_values.rope_utils import ContextWidthType
 
 
 class BlockComponentName:
@@ -376,6 +377,8 @@ class GPTShardOfBlocks(GPTFull):
             self.mha = mha
         if self._has_layers():
             self._max_seq_length = torch.tensor([config.block_size], dtype=torch.int32)
+        else:
+            self._max_seq_length = None
 
     @property
     def max_seq_length(self) -> torch.Tensor:
@@ -384,7 +387,7 @@ class GPTShardOfBlocks(GPTFull):
         else:
             raise NotImplementedError("Cannot be used for this model shard")
 
-    def set_max_seq_length(self, value: int) -> None:
+    def set_max_seq_length(self, value: ContextWidthType) -> None:
         if self._has_layers():
             super(GPTShardOfBlocks, type(self)).set_max_seq_length(value)
         else:
