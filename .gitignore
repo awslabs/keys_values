@@ -17,4 +17,4 @@ out/
 checkpoints/
 test_tokenizer/
 keyval_venv/
-./eval-*.yaml
+eval_*.yaml
