@@ -454,7 +454,18 @@ def main() -> None:
         "--prompts-per-update must be divisible by N. Rank 0 alone prints, "
         "evaluates and writes history.json / final.pt / step<N>.pt.",
     )
+    p.add_argument(
+        "--dist-timeout-hours",
+        type=float,
+        default=6.0,
+        help="Timeout of the collectives (gradient all-reduce, metrics "
+        "gather) with --distributed, in hours: ranks reach them hours apart "
+        "when one group's rollouts run much longer than the others', so use "
+        "24 at 64k generation cutoffs. Ignored without --distributed.",
+    )
     args = p.parse_args()
+    if not args.dist_timeout_hours > 0:
+        p.error(f"--dist-timeout-hours must be > 0, got {args.dist_timeout_hours}")
 
     if args.distributed and args.eval_only:
         raise ValueError(
@@ -471,7 +482,7 @@ def main() -> None:
     random.seed(args.seed)
     dtype = torch.float32 if args.device == "cpu" else torch.bfloat16
     fabric = (
-        Distributed.create(args.device)
+        Distributed.create(args.device, timeout_hours=args.dist_timeout_hours)
         if args.distributed
         else SingleDevice.create(args.device)
     )

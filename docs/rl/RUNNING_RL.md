@@ -298,7 +298,8 @@ torchrun --standalone --nproc_per_node 4 examples/rl/grpo_rlvr.py $COMMON \
 ```
 
 `--standalone` and `--nproc_per_node` are torchrun options; `--distributed`
-is the only new driver flag. Design and rationale: `docs/rl/DATA_PARALLEL_PLAN.md`.
+(plus `--dist-timeout-hours`, below) are the only new driver flags. Design and
+rationale: `docs/rl/DATA_PARALLEL_PLAN.md`.
 
 - `--prompts-per-update` must be divisible by `--nproc_per_node`. Otherwise
   the driver stops before any download with
@@ -327,10 +328,14 @@ is the only new driver flag. Design and rationale: `docs/rl/DATA_PARALLEL_PLAN.m
   run keeps today's RNG stream (one `torch.manual_seed(--seed)` at start-up)
   unless `KV_GRPO_SEED_PER_PROMPT=1` is set, which applies the same reseed
   rule and makes its rollouts comparable with an N-GPU run.
-- The collectives (gradient all-reduce, metrics gather) have a 6 h timeout
-  instead of NCCL's 10 min: ranks reach them hours apart when one group runs
-  to 30k tokens while another stops at 8k. The eval wait is a file poll, not
-  a collective, so a 15-30 h eval never sits inside a timeout.
+- The collectives (gradient all-reduce, metrics gather) have a timeout of
+  `--dist-timeout-hours` (default 6 h) instead of NCCL's 10 min: ranks reach
+  them hours apart when one group runs to 30k tokens while another stops at
+  8k. Use `--dist-timeout-hours 24` for `--max-new-tokens` >= 48k: on H100,
+  dense Qwen3-1.7B at a 64k cutoff with 4 ranks, rank 0 was still generating
+  step 11 after the other ranks had waited 6 h at the all-reduce, and NCCL
+  aborted the run. The eval wait is a file poll, not a collective, so a
+  15-30 h eval never sits inside a timeout.
 - `--eval-only` cannot be combined with `--distributed`.
 
 ### GPU smoke test

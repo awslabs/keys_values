@@ -26,7 +26,9 @@ rank equals the single-process gradient. Rollouts are made identical by
 
 import math
 import os
+import sys
 import time
+from datetime import timedelta
 
 import pytest
 import torch
@@ -41,6 +43,7 @@ from keys_values.rl.grpo.data_parallel import (
 from keys_values.rl.grpo.loop import grpo_step
 from keys_values.rl.runtime import Distributed, SingleDevice
 from test.rl.grpo.test_loop import _make_model_with_caches
+from test.rl.grpo.test_rlvr_overlong import _load_driver
 
 PPU = 4
 GROUP_SIZE = 2
@@ -296,6 +299,51 @@ def test_distributed_create_requires_torchrun_env(monkeypatch):
         monkeypatch.delenv(key, raising=False)
     with pytest.raises(RuntimeError, match="torchrun"):
         Distributed.create("cpu")
+
+
+class _InitCalled(Exception):
+    pass
+
+
+def _driver_init_timeout(monkeypatch, extra_args):
+    """Run the driver's `main()` with `--device cpu --distributed` plus
+    `extra_args` up to `init_process_group`, and return the `timeout` it
+    received (the mock raises to stop the driver there)."""
+    seen = {}
+
+    def fake_init_process_group(backend, **kwargs):
+        seen["backend"] = backend
+        seen["timeout"] = kwargs["timeout"]
+        raise _InitCalled
+
+    for key, value in (("RANK", "0"), ("WORLD_SIZE", "1"), ("LOCAL_RANK", "0")):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(dist, "init_process_group", fake_init_process_group)
+    monkeypatch.setattr(
+        sys, "argv", ["grpo_rlvr.py", "--device", "cpu", "--distributed", *extra_args]
+    )
+    with pytest.raises(_InitCalled):
+        _load_driver().main()
+    assert seen["backend"] == "gloo"
+    return seen["timeout"]
+
+
+def test_driver_dist_timeout_hours_reaches_init_process_group(monkeypatch):
+    timeout = _driver_init_timeout(monkeypatch, ["--dist-timeout-hours", "24"])
+    assert timeout == timedelta(hours=24)
+
+
+def test_driver_dist_timeout_hours_default_is_6h(monkeypatch):
+    assert _driver_init_timeout(monkeypatch, []) == timedelta(hours=6)
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_driver_dist_timeout_hours_must_be_positive(monkeypatch, value):
+    monkeypatch.setattr(
+        sys, "argv", ["grpo_rlvr.py", "--device", "cpu", "--dist-timeout-hours", value]
+    )
+    with pytest.raises(SystemExit):
+        _load_driver().main()
 
 
 @requires_gloo
