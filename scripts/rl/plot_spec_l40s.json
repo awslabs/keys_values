@@ -1,0 +1,54 @@
+{
+  "name": "l40s",
+  "description": "L40S runs (one L40S 48 GB per run): Qwen3-1.7B on Polaris math, 32k generation cutoff (recipe aa3z32k, docs/rl/RUNNING_RL.md section 3).",
+  "palette": {"dense": "#D55E00", "h2o_cmap": "YlGnBu", "h2o_k_range": [8192, 65536]},
+  "experiments": [
+    {
+      "id": "l40s_math32k",
+      "short": "Polaris math 32k (L40S)",
+      "title": "Polaris math (difficulty 1-2/8), 32k generation cutoff, Qwen3-1.7B (one L40S 48 GB per run)",
+      "driver": "grpo_rlvr",
+      "device": "L40S 48 GB",
+      "device_mem_gib": 45.0,
+      "reward_label": "Training reward\n(correctness only)",
+      "smooth": 10,
+      "eval_sets": [
+        {"id": "aime24", "label": "AIME24 avg@4"},
+        {"id": "aime25", "label": "AIME25 avg@4"}
+      ],
+      "primary_eval": "aime24",
+      "base_reference": {"aime24": 0.483, "aime25": 0.383},
+      "base_reference_label": "base model (32k)",
+      "arms": [
+        {
+          "id": "dense", "kind": "dense", "label": "Dense", "cache": "dense, 33792", "steps": 100,
+          "runs": [{"name": "aa3z32k_train_qwen3-1.7b_dense_polaris_s0", "seed": 0, "slow_decode": true}]
+        },
+        {
+          "id": "h2o8192", "kind": "h2o", "K": 8192, "label": "H2O K=8192", "cache": "H2O, 8192", "steps": 200,
+          "runs": [{"name": "aa3z32k_train_qwen3-1.7b_h2o8192_polaris_s0", "seed": 0, "expected_incomplete": true, "status_note": "killed"}]
+        },
+        {
+          "id": "h2o8192lp", "kind": "h2o", "K": 8192, "label": "H2O K=8192 + len. penalty", "cache": "H2O, 8192", "steps": 200,
+          "linestyle": "--", "marker": "s", "marker_fill": "none", "color": "#7B5EA7", "tick": "H2O 8k\n+len. pen.",
+          "runs": [{"name": "aa5lc32k_train_qwen3-1.7b_h2o8192_polaris_s0", "seed": 0}]
+        },
+        {
+          "id": "h2o16384", "kind": "h2o", "K": 16384, "label": "H2O K=16384", "cache": "H2O, 16384", "steps": 200,
+          "runs": [{"name": "aa3z32kmb_train_qwen3-1.7b_h2o16384_polaris_s0", "seed": 0}]
+        },
+        {
+          "id": "h2o32768", "kind": "h2o", "K": 32768, "label": "H2O K=32768", "cache": "H2O, 32768", "steps": 200,
+          "runs": [{"name": "aa4k32_train_qwen3-1.7b_h2o32768_polaris_s0", "seed": 0}]
+        }
+      ],
+      "extra_evals": [
+        {"run": "aa1eval_dense", "arm": "dense"},
+        {"run": "aa1eval_h2o16384", "arm": "h2o16384"},
+        {"run": "aa1eval_h2o32768", "arm": "h2o32768"},
+        {"run": "aa1eval_refbase_dense", "arm": "base"}
+      ],
+      "notes": ["The dense run trained 100 steps, the H2O runs 200 (eval every 100 steps, no step-0 eval). H2O K=8192 is the failure case: completions grew to the cutoff and the run was killed at step 109. H2O K=8192 + length penalty (purple, dashed, open squares in the eval figure) collapsed; it is colored apart from the K-palette because it changes the reward, not the cache. The dense run decoded with the pre-fix dense kernel, which inflates its wall-clock and step time only. Base-model reference at 32k: AIME24 0.483, AIME25 0.383."]
+    }
+  ]
+}
