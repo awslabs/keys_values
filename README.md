@@ -402,6 +402,10 @@ The fast generation chunk size is set by `--eval.fast_generate_chunk_size X`. In
 principle, larger values can lead to more speed-up, but outcomes can differ more
 from the default way of single token inference. Note:
 
+* Results can be worse with the new feature. This is because KV cache decisions
+  are made up front for each chunk. With policies such as H2O, it can pay off to
+  make decisions more frequently, based on scores which are updated after each
+  token.
 * This feature needs additional GPU memory. If you see CUDA out of memory errors
   after switching this on, try to activate CPU offloading of the KV cache buffers
   by `--kv_cache.cpu_offload True`.
