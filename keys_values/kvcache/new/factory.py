@@ -21,10 +21,11 @@ from keys_values.kvcache.base import (
     KVCache,
     KVCacheParams,
 )
-from keys_values.kvcache.consts import split_name
+from keys_values.kvcache.consts import split_name, SUPPORTED_QUANTIZERS
 from keys_values.kvcache.factory import (
     create_single_quantized_buffer,
     create_multiple_quantized_buffers,
+    KVCacheFactory as KVCacheFactory_old,
 )
 from keys_values.kvcache.new import (
     GenericKVCache,
@@ -38,6 +39,7 @@ from keys_values.kvcache.new import (
     QuantizedVLengthH2OKVCachePolicy,
     H2OOriginalKVCachePolicy,
 )
+from keys_values.kvcache.offloading import KVCacheOffloader
 from keys_values.kvcache.qh2o import (
     DEFAULT_COMBINATION_CONSTANT,
     DEFAULT_SCRATCH_BLOCKSIZE,
@@ -54,6 +56,13 @@ _SUPPORTED_POLICIES = {
     "qh2o-vlen": QuantizedVLengthH2OKVCachePolicy,
     "h2o-orig": H2OOriginalKVCachePolicy,
 }
+
+SUPPORTED_CACHE_NAMES = [
+    f"{name}-{quant}"
+    for quant in SUPPORTED_QUANTIZERS.keys()
+    for name in _SUPPORTED_POLICIES.keys()
+    if quant != "default" or "qh2o" not in name
+]
 
 
 def _extract_policy_kwargs(
@@ -114,7 +123,6 @@ def _extract_policy_kwargs(
     return result
 
 
-# TODO: Static methods from old `KVCacheFactory` is missing here
 class KVCacheFactory:
     """
     Replacement for :class:`keys_values.kvcache.KVCacheFactory`: we create KV
@@ -276,3 +284,116 @@ class KVCacheFactory:
             kv_caches.append(GenericKVCache(policy=policy, driver=driver))
 
         return kv_caches
+
+    @staticmethod
+    def create_cpu_offloading(
+        gpt_model: GPT,
+        name: str,
+        max_batch_size: int,
+        cache_length: int,
+        dtype: torch.dtype,
+        device: Optional[torch.device] = None,
+        cache_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[KVCache], KVCacheOffloader]:
+        """
+        Same as :meth:`create`, but with CPU offloading of KV cache buffers.
+        This is currently available only if:
+
+        - All caches have the same length
+        - Ranges over caches of all layers
+        - KV cache buffers are quantized
+
+        Args:
+            gpt_model: GPT model for which KV caches are to be created
+            name: Determines cache and buffers type, must be in
+                :const:`SUPPORTED_CACHES`. Buffers must be quantized.
+            max_batch_size: Maximum batch size for caches
+            cache_length: Number of slots in caches. Must be the same for
+                all caches
+            dtype: Data type for cache buffers (de-quantized)
+            device: Device for cache objects. If not given, this is determined
+                with first usage
+            cache_kwargs: Additional keyword arguments for cache creation
+
+        Returns:
+            KV cache objects, offloading manager
+
+        """
+        config = gpt_model.config
+        cname, qname = split_name(name)
+        if qname == "default":
+            raise ValueError(
+                f"name = {name}: Offloading does not support default buffers, must be quantized"
+            )
+        if cname not in _SUPPORTED_POLICIES:
+            raise ValueError(f"name = {name}: Policy is not supported")
+
+        max_num_ranges = cache_kwargs.get("max_num_ranges")
+        if max_num_ranges is not None:
+            cache_kwargs.pop("max_num_ranges")
+        allocate_buffers = cache_kwargs.get("allocate_buffers")
+        if allocate_buffers is not None:
+            cache_kwargs.pop("allocate_buffers")
+        else:
+            allocate_buffers = False
+        dequant_kwargs = dict(max_num_ranges=max_num_ranges)
+        offloader = KVCacheOffloader(
+            config=config,
+            cache_length=cache_length,
+            max_batch_size=max_batch_size,
+            qname=qname,
+            dtype=dtype,
+            device=device,
+            cache_kwargs=cache_kwargs,
+            dequant_kwargs=dequant_kwargs,
+            allocate_buffers=allocate_buffers,
+        )
+        policy_kwargs = _extract_policy_kwargs(cname, cache_kwargs)
+        kv_caches = [
+            GenericKVCache(
+                policy=_SUPPORTED_POLICIES[cname](
+                    config=config,
+                    cache_length=cache_length,
+                    **policy_kwargs,
+                ),
+                driver=KVCacheDriverWithBuffers(
+                    config=config,
+                    buffers=buffers,
+                    block_idx=i,
+                ),
+            )
+            for i, buffers in enumerate(offloader.cache_buffers)
+        ]
+        return kv_caches, offloader
+
+    @staticmethod
+    def supported_names() -> List[str]:
+        return SUPPORTED_CACHE_NAMES
+
+    @staticmethod
+    def size_estimate(
+        model_or_caches: Union[GPT, List[KVCache]],
+    ) -> Tuple[int, Dict[str, int]]:
+        return KVCacheFactory_old.size_estimate(model_or_caches)
+
+    @staticmethod
+    def size_estimate_apriori(
+        name: str,
+        config: Config,
+        max_batch_size: int,
+        cache_length: int,
+        dtype: torch.dtype,
+        cache_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, Dict[str, int]]:
+        return KVCacheFactory_old.size_estimate_apriori(
+            name=name,
+            config=config,
+            max_batch_size=max_batch_size,
+            cache_length=cache_length,
+            dtype=dtype,
+            cache_kwargs=cache_kwargs,
+        )
+
+    @staticmethod
+    def needs_attn_weights(name: str) -> bool:
+        return KVCacheFactory_old.needs_attn_weights(name)

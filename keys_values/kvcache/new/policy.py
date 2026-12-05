@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import copy
 from typing import Optional, Tuple, Dict, Any, List
 
 import torch
@@ -37,6 +36,9 @@ class DefaultKVCachePolicy(KVCachePolicy):
     """
     Abstract implementation of :class:`KVCachePolicy`, contains common
     code. In particular, replay logging is implemented generically.
+
+    Provides a default implementation of a replaying policy. If this does
+    not work for subclasses, :meth:`clone_for_replay` must be overwritten.
     """
 
     def __init__(
@@ -64,7 +66,7 @@ class DefaultKVCachePolicy(KVCachePolicy):
         self._input_pos = 0
         self._replay_log: Optional[KVCacheReplayLog] = None
         self._replay_log_status: KVCacheReplayLogStatus = "none"
-        self._replay_log_nextpos = None
+        self._replay_log_nextpos = None  # Only used when replaying
         if use_replay_logging:
             self._replay_log = KVCacheReplayLog()
             self._replay_log_status = "record"
@@ -94,6 +96,8 @@ class DefaultKVCachePolicy(KVCachePolicy):
             Keyword arguments for calling the constructor in :meth:`clone`
 
         """
+        if self.replay_log_status == "play":
+            raise IndexError("Cannot clone a replaying policy")
         return dict(
             config=self._config,
             cache_length=self._cache_length,
@@ -112,6 +116,9 @@ class DefaultKVCachePolicy(KVCachePolicy):
     @property
     def replay_log_status(self) -> KVCacheReplayLogStatus:
         return self._replay_log_status
+
+    def get_replay_log(self) -> Optional[KVCacheReplayLog]:
+        return self._replay_log
 
     def _setup_for_replay(self, replay_log: KVCacheReplayLog, input_pos: int) -> None:
         chunk_idx = replay_log.chunk_idx(input_pos)
@@ -305,7 +312,7 @@ class DenseKVCachePolicy(DefaultKVCachePolicy):
     ) -> PositionsNewEntriesType:
         if positions is None:
             np = self._input_pos
-            num = key.shape[2]
+            num = token_idx.shape[-1]
             positions = index_to_3d(
                 torch.arange(
                     np,
@@ -357,10 +364,9 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
         config: Config,
         cache_length: int,
         use_replay_logging: bool = True,
-        replay_log: Optional[KVCacheReplayLog] = None,
         init_grace_tokens: Optional[int] = None,
     ):
-        super().__init__(config, cache_length, use_replay_logging, replay_log)
+        super().__init__(config, cache_length, use_replay_logging)
         if init_grace_tokens is None:
             init_grace_tokens = min(
                 DEFAULT_INIT_GRACE_TOKENS,

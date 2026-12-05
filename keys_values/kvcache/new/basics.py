@@ -269,6 +269,9 @@ class KVCachePolicy(torch.nn.Module):
     def replay_log_status(self) -> KVCacheReplayLogStatus:
         raise NotImplementedError
 
+    def get_replay_log(self) -> Optional[KVCacheReplayLog]:
+        raise NotImplementedError
+
     def clone_for_replay(self, input_pos: int = 0) -> "KVCachePolicy":
         """
         Can be called for a policy if `replay_log_status == "record"`.

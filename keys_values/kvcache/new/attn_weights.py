@@ -70,18 +70,6 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
     buffers not to be initialized with 0, :meth:`_initial_scores_in_forward`
     needs to be implemented.
 
-    Replay log:
-
-    Replay logging is required for gradient computation (fine-tuning), but not
-    for inference. It is (de)activated by :meth:`switch_replay_logging`. If
-    active, we maintain the slot positions for all tokens at positions
-    `>= cache_length`, as well as all `token_idx` values passed to
-    :meth:`forward`. These positions depend on batch and head index. They are
-    stored on the same device as the cache buffers, as list of `uint32`
-    tensors of shape `(batch_size, n_query_groups, replay_log_blocksize)`.
-    These slot positions allow for re-playing all insert decisions later on,
-    which is required for gradient computations.
-
     First :meth:`forward` call when cache is full:
 
     In general, the initial (prefill) call fills up the cache, while not
@@ -419,37 +407,38 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
         attn_weights: torch.Tensor,
         query_length: int,
     ):
-        if not isinstance(query_length, int) or query_length <= 0:
-            raise TypeError("query_length argument needs to be positive int")
-        if attn_weights.device != self.device:
-            raise ValueError(
-                f"attn_weights.device = {attn_weights.device}, self.device = {self.device}. Must be the same"
-            )
-        shape = (self.batch_size, self.n_query_groups, self._current_length)
-        if attn_weights.shape != shape:
-            raise ValueError(
-                f"Shape of attn_weights must be {shape}, but attn_weights.shape = {attn_weights.shape}"
-            )
-        # Block gradients
-        if self._detach_attn_weights:
-            attn_weights = attn_weights.detach()
-        attn_weights = attn_weights.to(dtype=torch.float32)
+        if self.replay_log_status != "play":
+            if not isinstance(query_length, int) or query_length <= 0:
+                raise TypeError("query_length argument needs to be positive int")
+            if attn_weights.device != self.device:
+                raise ValueError(
+                    f"attn_weights.device = {attn_weights.device}, self.device = {self.device}. Must be the same"
+                )
+            shape = (self.batch_size, self.n_query_groups, self._current_length)
+            if attn_weights.shape != shape:
+                raise ValueError(
+                    f"Shape of attn_weights must be {shape}, but attn_weights.shape = {attn_weights.shape}"
+                )
+            # Block gradients
+            if self._detach_attn_weights:
+                attn_weights = attn_weights.detach()
+            attn_weights = attn_weights.to(dtype=torch.float32)
 
-        # Set `next_positions`
-        scores = self._compute_scores(attn_weights, query_length)
-        if self._current_length < self.cache_length:
-            self._set_next_positions_to_free_slots()
-        elif self.max_chunk_size is None:
-            self._next_positions = scores.argsort(dim=-1)
-        else:
-            # If `debug_next_positions`, we use `sorted=True` to be able
-            # to compare against not using `max_chunk_size`
-            self._next_positions = scores.topk(
-                k=self.max_chunk_size,
-                dim=-1,
-                largest=False,
-                sorted=self.debug_next_positions is not None,
-            )[1]
+            # Set `next_positions`
+            scores = self._compute_scores(attn_weights, query_length)
+            if self._current_length < self.cache_length:
+                self._set_next_positions_to_free_slots()
+            elif self.max_chunk_size is None:
+                self._next_positions = scores.argsort(dim=-1)
+            else:
+                # If `debug_next_positions`, we use `sorted=True` to be able
+                # to compare against not using `max_chunk_size`
+                self._next_positions = scores.topk(
+                    k=self.max_chunk_size,
+                    dim=-1,
+                    largest=False,
+                    sorted=self.debug_next_positions is not None,
+                )[1]
 
     def _compute_scores(
         self,

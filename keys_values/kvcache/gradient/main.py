@@ -459,7 +459,7 @@ class LongContextGradientModel(LongContextInferenceModel):
         self.accumulator = None
         self._input_ids = None
         self._targets = None
-        self._replay_logs = None
+        self._replay_logs = None  # Only for old code
         self._record_gpu_memory_snapshots = None
         self._record_gpu_memory_kind = None
         self._profile_records = [] if profile_steps else None
@@ -1018,6 +1018,8 @@ class LongContextGradientModel(LongContextInferenceModel):
             for kv_cache in self.gpt_model.get_kv_caches():
                 if not use_new_kvcache_code(kv_cache):
                     kv_cache.switch_replay_logging(True)
+                elif kv_cache.policy.replay_log_status != "record":
+                    raise IndexError("All KV caches must be recording replay logs")
             # Run inference forward pass. Layer inputs are checkpointed.
             # Mean reduction over batch dimension.
             loss_full = self._forward_internal(
@@ -1031,7 +1033,7 @@ class LongContextGradientModel(LongContextInferenceModel):
             self.gpt_model = gpt_model_old
 
         # Replay logs from KV caches are required in
-        # :meth:`_backward_accumulate_gradients`.
+        # :meth:`_backward_accumulate_gradients` (in old code only).
         if self._use_new_code:
             self._replay_logs = None
         else:

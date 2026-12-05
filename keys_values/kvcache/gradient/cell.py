@@ -22,7 +22,10 @@ from keys_values.config import Config
 
 from keys_values.attention import DefaultKeysAndValues
 from keys_values.tools.debug_utils import for_debug
-from keys_values.kvcache.base import DefaultKVCache
+from keys_values.kvcache.base import (
+    DefaultKVCache,
+    KVCacheReplayLog as KVCacheReplayLog_old,
+)
 from keys_values.kvcache.factory import get_grace_period
 from keys_values.kvcache.gradient.autograd_hooks import CellComputationAutogradHooks
 from keys_values.kvcache.gradient.train_attn_weights_replay import (
@@ -32,12 +35,7 @@ from keys_values.kvcache.gradient.train_replay_new import TrainingReplayKVCacheD
 from keys_values.kvcache.new.basics import GenericKVCache
 from keys_values.kvcache.new.driver import DefaultKVCacheDriver
 from keys_values.kvcache.stack_layers import CellBlocks
-from keys_values.kvcache.test_shadow import (
-    use_new_kvcache_code,
-    use_new_replay_log,
-    get_chunks_from_log,
-    KVCacheReplayLog_oldornew,
-)
+from keys_values.kvcache.test_shadow import use_new_kvcache_code, get_chunks_from_log
 
 GetInputSlice = Callable[[int, int], torch.Tensor]
 
@@ -115,7 +113,7 @@ class CellComputation(nn.Module):
         self,
         model_part: CellBlocks,
         autograd_hooks: Optional[CellComputationAutogradHooks],
-        replay_logs: List[KVCacheReplayLog_oldornew],
+        replay_logs: Optional[List[KVCacheReplayLog_old]],
         batch_size: int,
         debug_tensors: Optional[Dict[str, torch.Tensor]] = None,
         **cache_kwargs,
@@ -127,7 +125,8 @@ class CellComputation(nn.Module):
                 KV caches with training replay caches.
             autograd_hooks: Maintains the autograd saved tensors hooks. This is
                 optional, cell computations can be done without the hooks
-            replay_logs: KV cache replay logs for layers treated here
+            replay_logs: KV cache replay logs for layers treated here. Only for
+                old code (TODO: Remove with old code)
             batch_size: Batch size
 
         """
@@ -138,13 +137,13 @@ class CellComputation(nn.Module):
             replay_logs,
             batch_size,
         )
-        if model_part.num_layers != len(replay_logs):
+        _use_new_code = replay_logs is None
+        if not _use_new_code and model_part.num_layers != len(replay_logs):
             raise ValueError(
                 f"model_part.num_layers = {model_part.num_layers} != {len(replay_logs)} = len(replay_logs)"
             )
         # Only while old and new code co-exist:
         use_new_code = use_new_kvcache_code(model_part.get_kv_caches()[0][1])
-        _use_new_code = use_new_replay_log(replay_logs[0])
         if use_new_code != _use_new_code:
             raise ValueError(
                 "Mismatch using old and new KVCache code: "
@@ -153,7 +152,7 @@ class CellComputation(nn.Module):
         self.model_part = model_part
         self.config = model_part.config
         self.autograd_hooks = autograd_hooks
-        self.replay_logs = replay_logs
+        self.replay_logs = replay_logs  # Always None for new code
         self.batch_size = batch_size
         self._debug_intermediates = cache_kwargs.get("debug_intermediates")
         if self._debug_intermediates is not None:
@@ -186,7 +185,7 @@ class CellComputation(nn.Module):
                     )
                 )
             # Still missing here:
-            # - replay_log
+            # - replay_log (old code)
             # - start_input_pos
             # - num_chunks
             self._train_cache_kwargs.append(
@@ -199,8 +198,13 @@ class CellComputation(nn.Module):
                 )
             )
 
+        if use_new_code:
+            log0 = model_part.get_kv_caches()[0][1].policy.get_replay_log()
+        else:
+            log0 = replay_logs[0]
+        self._token_chunks = get_chunks_from_log(log0)
         self._token_pos_per_chunk = [0] + list(
-            accumulate(idx.shape[-1] for idx in get_chunks_from_log(replay_logs[0]))
+            accumulate(idx.shape[-1] for idx in self._token_chunks)
         )
         self._debug_tensors = debug_tensors
 
@@ -208,7 +212,7 @@ class CellComputation(nn.Module):
     def check_args(
         config: Config,
         autograd_hooks: Optional[CellComputationAutogradHooks],
-        replay_logs: List[KVCacheReplayLog_oldornew],
+        replay_logs: Optional[List[KVCacheReplayLog_old]],
         batch_size: int,
     ):
         if autograd_hooks is not None:
@@ -222,24 +226,25 @@ class CellComputation(nn.Module):
             ):
                 raise ValueError(f"config and autograd_hooks not consistent")
 
-        def chunks_equal(a: List[torch.Tensor], b: List[torch.Tensor]) -> bool:
-            return len(a) == len(b) and all(xa.equal(xb) for xa, xb in zip(a, b))
+        # Only for old code:
+        if replay_logs is not None:
+            def chunks_equal(a: List[torch.Tensor], b: List[torch.Tensor]) -> bool:
+                return len(a) == len(b) and all(xa.equal(xb) for xa, xb in zip(a, b))
 
-        chunks_0 = get_chunks_from_log(replay_logs[0])
-        for i, log in enumerate(replay_logs):
-            chunks_i = get_chunks_from_log(log)
-            if not chunks_equal(chunks_i, chunks_0):
-                raise ValueError(
-                    "All replay_logs must have the same chunk sequence:\n"
-                    f"0: {chunks_0}\n"
-                    f"{i}: {chunks_i}"
-                )
+            chunks_0 = get_chunks_from_log(replay_logs[0])
+            for i, log in enumerate(replay_logs):
+                chunks_i = get_chunks_from_log(log)
+                if not chunks_equal(chunks_i, chunks_0):
+                    raise ValueError(
+                        "All replay_logs must have the same chunk sequence:\n"
+                        f"0: {chunks_0}\n"
+                        f"{i}: {chunks_i}"
+                    )
 
     def _create_train_replay_caches(
         self,
         first_chunk_idx: int,
         num_chunks: int,
-        use_new_code: bool = False,
     ) -> List[Union[TrainingAttnWeightsReplayCache, GenericKVCache]]:
         start_input_pos = self._token_pos_per_chunk[first_chunk_idx]
         more_kwargs = dict(
@@ -247,7 +252,8 @@ class CellComputation(nn.Module):
             num_chunks=num_chunks,
             debug_tensors=self._debug_tensors,
         )
-        if not use_new_code:
+        if self.replay_logs is not None:
+            # Old code
             return [
                 TrainingAttnWeightsReplayCache(
                     **kwargs,
@@ -257,26 +263,25 @@ class CellComputation(nn.Module):
                 for replay_log, kwargs in zip(self.replay_logs, self._train_cache_kwargs)
             ]
         else:
+            # New code: Replay policy cloned from the policy coming with
+            # the original cache (where events were recorded)
             kv_caches = [c for _, c in self.model_part.get_kv_caches()]
             if not all(isinstance(c, GenericKVCache) for c in kv_caches):
                 raise TypeError("All KV caches of model_part must be GenericKVCache")
             return [
                 GenericKVCache(
-                    policy=cache.policy,
+                    policy=cache.policy.clone_for_replay(start_input_pos),
                     driver=TrainingReplayKVCacheDriver(
                         **kwargs,
-                        replay_log=replay_log,
+                        first_chunk_idx=first_chunk_idx,
                         **more_kwargs,
                     )
                 )
-                for replay_log, kwargs, cache in zip(self.replay_logs, self._train_cache_kwargs, kv_caches)
+                for kwargs, cache in zip(self._train_cache_kwargs, kv_caches)
             ]
 
     def get_input_pos(self, first_chunk_idx: int) -> int:
-        return sum(
-            idx.shape[-1]
-            for idx in get_chunks_from_log(self.replay_logs[0])[:first_chunk_idx]
-        )
+        return self._token_pos_per_chunk[first_chunk_idx]
 
     def forward(
         self,
@@ -309,6 +314,7 @@ class CellComputation(nn.Module):
             (outputs, k_buffers, v_buffers)
 
         """
+        use_new_code = self.replay_logs is None
         num_layers = self.model_part.num_layers
         if first_chunk_idx > 0:
             if k_buffers is None or v_buffers is None:
@@ -354,11 +360,9 @@ class CellComputation(nn.Module):
         cache_lengths = [c.cache_length for _, c in kv_caches_copy]
         first_cache = kv_caches_copy[0][1]
         grace_period = get_grace_period(first_cache)
-        use_new_code = use_new_kvcache_code(first_cache)
         train_replay_caches = self._create_train_replay_caches(
             first_chunk_idx,
             num_chunks,
-            use_new_code=use_new_code,
         )
         if first_chunk_idx > 0:
             for rc, keys, values in zip(
@@ -375,8 +379,7 @@ class CellComputation(nn.Module):
 
         try:
             # Initialize autograd hooks
-            token_chunks = get_chunks_from_log(self.replay_logs[0])
-            chunk_lengths = [ch.shape[-1] for ch in token_chunks]
+            chunk_lengths = [ch.shape[-1] for ch in self._token_chunks]
             if self.autograd_hooks is not None:
                 self.autograd_hooks.initialize_cell(
                     eff_num_layers=num_layers,
@@ -390,7 +393,7 @@ class CellComputation(nn.Module):
 
             # Outer loop over chunks
             output_parts = cell_computation(
-                token_idxs=token_chunks[first_chunk_idx: (first_chunk_idx + num_chunks)],
+                token_idxs=self._token_chunks[first_chunk_idx: (first_chunk_idx + num_chunks)],
                 model_part=self.model_part,
                 get_inputs_slice=get_inputs_slice,
                 input_pos=self.get_input_pos(first_chunk_idx),

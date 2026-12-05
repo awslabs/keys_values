@@ -108,6 +108,9 @@ class DefaultKVCacheDriver(KVCacheDriver):
     def input_pos(self) -> int:
         return self._input_pos
 
+    def reset(self) -> None:
+        self._input_pos = 0
+
     def prefill(
         self,
         query: torch.Tensor,
@@ -441,6 +444,7 @@ class KVCacheDriverWithBuffers(DefaultKVCacheDriver):
         return k_and_v
 
     def reset(self) -> None:
+        super().reset()
         self.kv_buffers.reset()
 
     def get_keys_values(self) -> Optional[KeysAndValues]:

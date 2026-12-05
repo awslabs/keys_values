@@ -54,7 +54,6 @@ class H2OKVCachePolicy(AttnWeightsKVCachePolicy):
         cache_length: int,
         max_batch_size: int,
         use_replay_logging: bool = True,
-        replay_log: Optional[KVCacheReplayLog] = None,
         grace_period: int = 0,
         detach_attn_weights: bool = False,
         keep_initial_fraction: Optional[float] = None,
@@ -66,7 +65,6 @@ class H2OKVCachePolicy(AttnWeightsKVCachePolicy):
             cache_length,
             max_batch_size,
             use_replay_logging,
-            replay_log,
             grace_period,
             detach_attn_weights,
             keep_initial_fraction,
@@ -229,7 +227,6 @@ class VLengthH2OKVCachePolicy(H2OKVCachePolicy, VLengthInstantScoreMixin):
         cache_length: int,
         max_batch_size: int,
         use_replay_logging: bool = True,
-        replay_log: Optional[KVCacheReplayLog] = None,
         grace_period: int = 0,
         detach_attn_weights: bool = False,
         keep_initial_fraction: Optional[float] = None,
@@ -241,7 +238,6 @@ class VLengthH2OKVCachePolicy(H2OKVCachePolicy, VLengthInstantScoreMixin):
             cache_length,
             max_batch_size,
             use_replay_logging,
-            replay_log,
             grace_period,
             detach_attn_weights,
             keep_initial_fraction,
@@ -335,14 +331,12 @@ class H2OOriginalKVCachePolicy(AttnWeightsKVCachePolicy):
         cache_length: int,
         max_batch_size: int,
         use_replay_logging: bool = True,
-        replay_log: Optional[KVCacheReplayLog] = None,
     ):
         super().__init__(
             config,
             cache_length,
             max_batch_size,
             use_replay_logging,
-            replay_log,
         )
         # Note: `scores` has a batch dimension, even though it is not used.
         # This is because all score buffers in :class:`AttnWeightsKVCache` have

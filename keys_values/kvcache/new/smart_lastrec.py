@@ -23,8 +23,6 @@ from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.new.basics import (
     PositionsNewEntriesType,
     KVCachePolicy,
-    KVCacheReplayLog,
-    KVCacheReplayLogStatus,
 )
 from keys_values.kvcache.new.policy import DefaultKVCachePolicy
 from keys_values.kvcache.smart_lastrec import (
@@ -57,7 +55,7 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
       in the string decoded from the token sequence `token_idx[b, :]` has span
       `(start, end)`.
     * `protected_start[b] + int(max_initial_fraction * cache_length)`
-    * Chunk length `key.shape[2]`
+    * Chunk length `token_idx.shape[-1]`
 
     In other words, protected ranges are terminated by a certain string pattern
     described by `end_initial_regex`, and the pattern is included in the
@@ -95,12 +93,11 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
         max_initial_fraction: float,
         max_batch_size: int,
         use_replay_logging: bool = True,
-        replay_log: Optional[KVCacheReplayLog] = None,
         include_end_string: bool = True,
         pad_id: int = DEFAULT_PAD_ID,
         range_is_prefix: bool = True,
     ):
-        super().__init__(config, cache_length, use_replay_logging, replay_log)
+        super().__init__(config, cache_length, use_replay_logging)
         self.tokenizer = tokenizer
         if not isinstance(end_initial_regex, re.Pattern):
             end_initial_regex = re.compile(end_initial_regex)
@@ -154,13 +151,13 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
 
     def _forward(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: Optional[torch.Tensor],
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         token_idx: torch.Tensor,
         positions: Optional[PositionsNewEntriesType] = None,
     ) -> PositionsNewEntriesType:
-        total_num = key.shape[2]
+        total_num = token_idx.shape[-1]
         index_kwargs = dict(device=self.device, dtype=torch.int)
         use_range = self._update_protected_ranges(token_idx)
         if positions is None:
@@ -295,9 +292,9 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
 
     def _prefill(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query: Optional[torch.Tensor],
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         token_idx: torch.Tensor,
     ):
         self.protected_start = None
@@ -366,10 +363,3 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
             * bits_for_torch_dtype(torch.int)
         )
         return tk_p, {"token_pos": tk_p}
-
-    # Note: We refrain from doing more than setting `current_length = 0`.
-    # The next valid call must be :meth:`prefill`, which does a proper
-    # reset (this may need its args).
-    def reset(self, replay_log_status: KVCacheReplayLogStatus):
-        super().reset(replay_log_status)
-        self._current_length = 0
