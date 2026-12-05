@@ -44,8 +44,9 @@ if [[ $SYNC -eq 1 ]]; then
     aws s3 sync "$BUCKET/$prefix/" "$DATA/$prefix/" --exclude '*.pt' \
       --only-show-errors
   done
-  # Every run named in the specs (training runs and eval-only jobs) that is
-  # not already present below data_dir, if it exists in S3.
+  # Every run named in the specs (training runs and eval-only jobs) that was
+  # not just synced under one of SYNC_PREFIXES, if it exists in S3. Runs at
+  # the top level are re-synced (incrementally) on every invocation.
   NAMES="$("$PYTHON" - "${SPECS[@]}" <<'EOF'
 import json, sys
 names = []
@@ -59,9 +60,14 @@ EOF
 )"
   while IFS= read -r name; do
     [[ -z "$name" ]] && continue
-    if [[ -n "$(find "$DATA" -type d -name "$name" -print -quit)" ]]; then
-      continue
-    fi
+    in_prefix=0
+    for prefix in ${SYNC_PREFIXES:-}; do
+      if [[ -d "$DATA/$prefix/$name" ]]; then
+        in_prefix=1
+        break
+      fi
+    done
+    [[ $in_prefix -eq 1 ]] && continue
     if aws s3 ls "$BUCKET/$name/" >/dev/null 2>&1; then
       aws s3 sync "$BUCKET/$name/" "$DATA/$name/" --exclude '*.pt' \
         --only-show-errors

@@ -1,6 +1,6 @@
 {
   "name": "p5b",
-  "description": "H100 80 GB runs on two 8-GPU hosts (A and B), Qwen3-1.7B, one GPU per run.",
+  "description": "H100 80 GB runs on two 8-GPU hosts (A and B), Qwen3-1.7B, one GPU per run except Polaris math 64k (4 GPUs per run, data parallel).",
   "palette": {"dense": "#D55E00", "h2o_cmap": "YlGnBu", "h2o_k_range": [8192, 65536]},
   "experiments": [
     {
