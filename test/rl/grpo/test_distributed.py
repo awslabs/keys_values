@@ -39,6 +39,7 @@ from keys_values.rl.grpo.data_parallel import (
     aggregate_step_metrics,
     local_micro_indices,
     rollout_seed,
+    step_has_signal,
 )
 from keys_values.rl.grpo.loop import grpo_step
 from keys_values.rl.runtime import Distributed, SingleDevice
@@ -478,3 +479,56 @@ def test_gloo_all_reduced_gradient_matches_single_process(world_size, tmp_path):
 @requires_gloo
 def test_gloo_broadcast_params_copies_rank0(tmp_path):
     _spawn(_broadcast_worker, 2, tmp_path)
+
+
+# --------------------------------------------------------------------------
+# (i): no optimizer step without signal, decided identically on all ranks
+# --------------------------------------------------------------------------
+
+
+def _rank_record(stds):
+    return {"micro_metrics": [{"advantage_std": s} for s in stds]}
+
+
+def test_step_has_signal_over_all_ranks():
+    assert not step_has_signal([_rank_record([0.0, 0.0])])
+    assert not step_has_signal([_rank_record([0.0]), _rank_record([5e-7])])
+    # Signal on one rank only: every rank must step
+    assert step_has_signal([_rank_record([0.0]), _rank_record([0.0, 0.8])])
+    assert step_has_signal([_rank_record([0.8]), _rank_record([0.0])])
+
+
+# Local advantage std per rank: (signal on rank 0 only) and (no signal)
+_SIGNAL_CASES = {"rank0_only": [0.7, 0.0], "none": [0.0, 0.0]}
+
+
+def _skip_worker(rank, world_size, init_file):
+    """The driver's sequence after the micro loop: all-reduce (every rank),
+    all-gather the records, `step_has_signal` on the gathered list, step.
+    Rank 1 has no local signal in either case; it must still take rank 0's
+    decision, so the replicated weights stay identical."""
+    _set_dist_env(rank, world_size)
+    fabric = Distributed.create("cpu", init_method=f"file://{init_file}")
+    try:
+        for case, stds in _SIGNAL_CASES.items():
+            p = torch.nn.Parameter(torch.zeros(3))
+            optimizer = torch.optim.SGD([p], lr=1.0)
+            p.grad = torch.full((3,), float(rank + 1))
+            fabric.all_reduce_grads_([p])
+            gathered = fabric.all_gather_object(_rank_record([stds[rank]]))
+            stepped = step_has_signal(gathered)
+            if stepped:
+                optimizer.step()
+            views = fabric.all_gather_object((stepped, p.detach().tolist()))
+            assert all(v == views[0] for v in views), (case, views)
+            assert stepped == (case == "rank0_only"), case
+            expected = -3.0 if stepped else 0.0  # grad sums to 1 + 2
+            assert p.detach().tolist() == [expected] * 3, case
+        fabric.barrier()
+    finally:
+        fabric.close()
+
+
+@requires_gloo
+def test_gloo_skip_decision_identical_on_all_ranks(tmp_path):
+    _spawn(_skip_worker, 2, tmp_path)

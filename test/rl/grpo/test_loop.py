@@ -23,7 +23,7 @@ import pytest
 import torch
 
 from keys_values.config import Config
-from keys_values.rl.grpo.loop import compute_group_advantages, grpo_step
+from keys_values.rl.grpo.loop import compute_group_advantages, grpo_step, has_signal
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.model import GPT
 
@@ -49,6 +49,26 @@ def test_compute_group_advantages_constant_group():
     adv = compute_group_advantages(rewards, group_size=4)
     assert torch.isfinite(adv).all()
     assert adv.abs().max().item() < 1e-3
+
+
+@pytest.mark.parametrize("mode", ["grpo", "rloo"])
+def test_compute_group_advantages_identical_rewards_exactly_zero(mode):
+    """Eight identical non-dyadic rewards (em_f1 = 1.2) must give exactly
+    zero advantage. Before the fix, float rounding gave std ~1.3e-7 > eps and
+    a common GRPO advantage of +0.8674 on CPU. Other groups are unaffected."""
+    signal = torch.tensor([0.0, 1.2, 0.2, 1.0, 0.0, 0.0, 1.2, 0.04])
+    rewards = torch.cat([torch.full((8,), 1.2), signal])
+    adv = compute_group_advantages(rewards, group_size=8, mode=mode)
+    assert torch.equal(adv[:8], torch.zeros(8))
+    expected = compute_group_advantages(signal, group_size=8, mode=mode)
+    assert torch.equal(adv[8:], expected)
+    assert adv[8:].abs().max().item() > 0.1
+
+
+def test_has_signal():
+    assert not has_signal([])
+    assert not has_signal([{"advantage_std": 0.0}, {"advantage_std": 1e-7}])
+    assert has_signal([{"advantage_std": 0.0}, {"advantage_std": 0.5}])
 
 
 def _make_model_with_caches(batch_size, cache_length, dtype=torch.float32):

@@ -35,7 +35,7 @@ is the reason to use KeysAndValues for RL in the first place.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, Iterable, Tuple
 
 import functools
 import os
@@ -59,6 +59,12 @@ from keys_values.rl.logprobs import compute_logprobs
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 from keys_values.utils import VerbosityLevels
+
+# Groups whose rewards span at most this much get exactly zero advantage
+IDENTICAL_REWARD_TOL = 1e-6
+
+# An update has signal iff some group's advantage std exceeds this
+ADV_SIGNAL_EPS = 1e-6
 
 
 @contextmanager
@@ -126,7 +132,29 @@ def compute_group_advantages(
         mean = grouped.mean(dim=-1, keepdim=True)
         std = grouped.std(dim=-1, keepdim=True)
         advantages = (grouped - mean) / (std + eps)
+    # Identical rewards carry no signal. With non-dyadic rewards (1.2,
+    # 1.044, ...) float rounding gives std ~1e-7 > eps and a common GRPO
+    # advantage of ~0.87 instead of 0 (measured on CPU, G=8); RLOO leaves
+    # ~1e-7 residues the same way.
+    spread = (
+        grouped.max(dim=-1, keepdim=True).values
+        - grouped.min(dim=-1, keepdim=True).values
+    )
+    advantages = advantages.masked_fill(spread <= IDENTICAL_REWARD_TOL, 0.0)
     return advantages.reshape(-1)
+
+
+def has_signal(micro_metrics: Iterable[Dict[str, Any]]) -> bool:
+    """
+    Whether an update carries any policy gradient: ``True`` iff some
+    ``grpo_step`` of the update returned ``advantage_std > ADV_SIGNAL_EPS``.
+    Groups with identical rewards get exactly zero advantage
+    (:func:`compute_group_advantages`), so an update without signal has a
+    zero gradient, and the drivers skip ``optimizer.step()`` for it: Adam's
+    momentum would otherwise keep moving the weights (measured on CPU,
+    Qwen3-1.7B, lr 5e-6: ||dW|| 0.17 -> 0.29 on a zero-advantage step).
+    """
+    return any(m["advantage_std"] > ADV_SIGNAL_EPS for m in micro_metrics)
 
 
 def _dense_baseline_backward(
@@ -194,7 +222,9 @@ def _dense_baseline_backward(
         # Free the (now detached) sparse cache buffers for the duration of
         # the dense pass. They are reallocated lazily on the next forward.
         deallocate_kv_cache_buffers_of_model(gpt_model)
-        gpt_model.set_max_seq_length(int(model_input_ids.shape[1]))
+        # The width stays at the rollout's `prompt_len + max_new_tokens`
+        # (set in `grpo_step`, >= the input length here), so the position
+        # encoding is the one the completions were sampled under.
         if activation_checkpointing:
             for block in blocks:
                 block.forward = functools.partial(
@@ -534,6 +564,7 @@ def grpo_step(
                     chunk_size=chunk_size,
                     temperature=temperature,
                     verbose=verbose,
+                    set_max_seq_length=False,
                 )
 
     # 5. Policy gradient via memory-bounded chunked backward.
@@ -576,6 +607,10 @@ def grpo_step(
         verbose=verbose,
         train_cache_kwargs=train_cache_kwargs,
         autograd_hooks_kwargs=autograd_hooks_kwargs,
+        # Keep the rollout's width `prompt_len + max_new_tokens` (set above):
+        # resetting it to the input length would change a width-dependent
+        # position encoding between sampling and gradient.
+        set_max_seq_length=False,
         **_grad_limit_kwargs,
     )
     grad_model.train()

@@ -90,9 +90,12 @@ from keys_values.rl.grpo.data_parallel import (
     aggregate_step_metrics,
     local_micro_indices,
     rollout_seed,
+    step_has_signal,
 )
 from keys_values.rl.grpo.loop import grpo_step
 from keys_values.rl.grpo.rollout import generate_completions
+from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_position_encoding
 from keys_values.utils import VerbosityLevels
 
 # Standard RLVR instruction (DeepSeek-R1 / DeepScaleR / Polaris all use a
@@ -463,6 +466,15 @@ def main() -> None:
         "when one group's rollouts run much longer than the others', so use "
         "24 at 64k generation cutoffs. Ignored without --distributed.",
     )
+    p.add_argument(
+        "--dump-rollouts",
+        type=int,
+        default=0,
+        help="Append the first N decoded training completions of every "
+        "step (lowest global micro-batches first, across ranks with "
+        "--distributed), with gold answer and reward, to "
+        "<out-dir>/rollouts.jsonl (each cut to 2000 chars). 0 = off.",
+    )
     args = p.parse_args()
     if not args.dist_timeout_hours > 0:
         p.error(f"--dist-timeout-hours must be > 0, got {args.dist_timeout_hours}")
@@ -602,10 +614,13 @@ def main() -> None:
         device=fabric.device,
     )
     with fabric.init_module(empty_init=True):
+        # Standard RoPE at every width (no linear interpolation beyond
+        # block_size), the same in rollout, gradient pass and eval
+        pos_encoding = rl_position_encoding(config)
         gpt_model = (
-            GPTLoRA(config, **mha_kwargs)
+            GPTLoRA(config, pos_encoding=pos_encoding, **mha_kwargs)
             if args.lora_r > 0
-            else GPT(config, **mha_kwargs)
+            else GPT(config, pos_encoding=pos_encoding, **mha_kwargs)
         )
     load_checkpoint(
         gpt_model, checkpoint_dir / LIT_MODEL_FNAME, strict=(args.lora_r == 0)
@@ -726,6 +741,8 @@ def main() -> None:
 
         optimizer = bnb.optim.PagedAdamW8bit(trainable, lr=args.lr)
 
+    # Rows are collected on every rank and written by rank 0 only.
+    dumper = RolloutDumper(out_dir, args.dump_rollouts)
     # Non-main ranks keep an unused history (they never write it).
     history = (
         [] if args.skip_initial_eval else [{"step": 0, "eval": gated_eval("step 0", 0)}]
@@ -747,15 +764,21 @@ def main() -> None:
 
             def reward_fn(p_ids, completion_ids):
                 vals = []
+                texts = []
                 for row in completion_ids:
                     overlong = is_overlong(row, pad_id, args.max_new_tokens, eos_id)
                     step_overlong.append(1.0 if overlong else 0.0)
                     row = row[row != pad_id]
                     step_len.append(int(row.numel()))
-                    r = answer_reward(tokenizer.decode(row), rec["answer"])
+                    text = tokenizer.decode(row)
+                    texts.append(text)
+                    r = answer_reward(text, rec["answer"])
                     step_raw.append(float(r))
                     vals.append(overlong_reward(r, overlong, args.overlong_penalty))
                 step_spread.append(1.0 if max(vals) - min(vals) > 1e-9 else 0.0)
+                dumper.add(
+                    texts, vals, gold=str(rec["answer"]), micro=micro, problem=rec["id"]
+                )
                 return torch.tensor(vals, dtype=torch.float32)
 
             if reseed_rollouts:
@@ -775,11 +798,9 @@ def main() -> None:
                     pad_token_id=pad_id,
                     advantage_mode=args.adv_mode,
                     zero_grad=(k == 0),
-                    optimizer_step=(
-                        False
-                        if accumulate_only
-                        else micro == args.prompts_per_update - 1
-                    ),
+                    # The driver steps the optimizer below, if the update
+                    # has signal.
+                    optimizer_step=False,
                     # Unchanged across world sizes: rank r accumulates
                     # (1/PPU) * sum of its micro gradients, the SUM
                     # all-reduce below yields the single-process gradient.
@@ -793,8 +814,8 @@ def main() -> None:
                 )
             )
         if accumulate_only:
+            # Every rank, with or without signal, so the collective matches
             fabric.all_reduce_grads_(trainable)
-            optimizer.step()
         # No-op with one process (returns [dict]); otherwise every rank
         # receives every rank's per-micro records.
         gathered = fabric.all_gather_object(
@@ -806,16 +827,32 @@ def main() -> None:
                 "step_spread": step_spread,
                 "step_overlong": step_overlong,
                 "step_raw": step_raw,
+                "rollouts": dumper.take(),
             }
         )
+        # No optimizer step without signal: the gradient is zero, but Adam's
+        # momentum would still move the weights. Decided from the gathered
+        # records, identical on every rank, so all ranks agree.
+        stepped = step_has_signal(gathered)
+        if stepped:
+            optimizer.step()
         # After the gather: rank 0's `sec` includes the wait for the slowest
         # rank, i.e. the true step time.
         dt = time.perf_counter() - t0
         if fabric.is_main():
+            # Lowest global micro-batches first, across ranks
+            dumper.write(
+                step,
+                sorted(
+                    (row for rec in gathered for row in rec["rollouts"]),
+                    key=lambda row: (row["micro"], row["index"]),
+                ),
+            )
             # Today's formulas (sorted by global micro index); appends the
             # `problems` and `prompt_rewards` keys after the existing ones.
             agg = aggregate_step_metrics(gathered)
             entry = {"step": step, "reward": agg.pop("reward"), "sec": dt, **agg}
+            entry["optimizer_step"] = int(stepped)
             msg = (
                 f" | len {entry['mean_len']:.0f} spread {entry['spread']:.2f}"
                 f" overlong_frac {entry['overlong_frac']:.2f}"

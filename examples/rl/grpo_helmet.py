@@ -65,8 +65,10 @@ from keys_values.rl.grpo.attention import (
     attention_mha_kwargs,
     gradient_train_cache_kwargs,
 )
-from keys_values.rl.grpo.loop import grpo_step
+from keys_values.rl.grpo.loop import grpo_step, has_signal
 from keys_values.rl.grpo.rollout import generate_completions
+from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_position_encoding
 from keys_values.utils import VerbosityLevels
 
 
@@ -240,6 +242,14 @@ def main() -> None:
         default=0,
         help="Use fast single token inference with this chunk size",
     )
+    p.add_argument(
+        "--dump-rollouts",
+        type=int,
+        default=0,
+        help="Append the first N decoded training completions of every "
+        "step, with gold answer and reward, to <out-dir>/rollouts.jsonl "
+        "(each cut to 2000 chars). 0 = off.",
+    )
     args = p.parse_args()
 
     if args.disable_flashinfer:
@@ -317,7 +327,9 @@ def main() -> None:
         device=fabric.device,
     )
     with fabric.init_module(empty_init=True):
-        gpt_model = GPT(config, **mha_kwargs)
+        # Standard RoPE at every width (no linear interpolation beyond
+        # block_size), the same in rollout, gradient pass and eval
+        gpt_model = GPT(config, pos_encoding=rl_position_encoding(config), **mha_kwargs)
     load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
     gpt_model.to(fabric.device)
     # Application-level cache tuning (factory defaults stay simple upstream):
@@ -354,11 +366,12 @@ def main() -> None:
     ) -> torch.Tensor:
         rec = reward_fn.current_record
         tgts = targets_of(rec)
-        vals = [
-            shaped_reward(decode_row(tokenizer, row, pad_id), tgts, args.reward)
-            for row in completion_ids
-        ]
+        texts = [decode_row(tokenizer, row, pad_id) for row in completion_ids]
+        vals = [shaped_reward(text, tgts, args.reward) for text in texts]
+        dumper.add(texts, vals, gold=tgts, record=reward_fn.current_index)
         return torch.tensor(vals, dtype=torch.float32)
+
+    dumper = RolloutDumper(out_dir, args.dump_rollouts)
 
     # Initial eval.
     acc0 = evaluate(
@@ -387,6 +400,7 @@ def main() -> None:
         for k in range(K):
             i = rng.randrange(len(train_records))
             reward_fn.current_record = train_records[i]
+            reward_fn.current_index = i
             prompt_ids = enc[i].unsqueeze(0).to(fabric.device)
             micro.append(
                 grpo_step(
@@ -402,13 +416,19 @@ def main() -> None:
                     eos_token_id=eos_id,
                     pad_token_id=pad_id,
                     zero_grad=(k == 0),
-                    optimizer_step=(k == K - 1),
+                    optimizer_step=False,
                     grad_scale=1.0 / K,
                     advantage_mode=args.adv_mode,
                     train_cache_kwargs=train_cache_kwargs,
                 )
             )
             micro[-1]["prompt_len"] = int(prompt_ids.shape[1])
+        # No optimizer step without signal: the gradient is zero, but Adam's
+        # momentum would still move the weights.
+        stepped = has_signal(micro)
+        if stepped:
+            optimizer.step()
+        dumper.flush(step)
         m = {
             "step": step,
             "mean_reward": sum(x["mean_reward"] for x in micro) / K,
@@ -422,7 +442,8 @@ def main() -> None:
         m["step_time_s"] = round(time.perf_counter() - t0, 2)
         # An update where every group has zero reward variance produces zero
         # advantage -> no gradient. Track how often updates carry signal.
-        m["has_signal"] = int(any(x["advantage_std"] > 1e-6 for x in micro))
+        # Updates without signal also skip optimizer.step() (see above).
+        m["has_signal"] = int(stepped)
         n_signal += m["has_signal"]
         m["signal_rate"] = round(n_signal / step, 3)
         if step % args.eval_every == 0 or step == args.steps:

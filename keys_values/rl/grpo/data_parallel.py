@@ -23,6 +23,8 @@ the aggregation can be tested without a process group.
 
 from typing import Any, Dict, List
 
+from keys_values.rl.grpo.loop import has_signal
+
 
 def local_micro_indices(
     rank: int, world_size: int, prompts_per_update: int
@@ -44,6 +46,15 @@ def rollout_seed(seed: int, step: int, micro: int) -> int:
     because their micro sets are disjoint.
     """
     return seed * 1_000_003 + step * 8191 + micro
+
+
+def step_has_signal(per_rank: List[Dict[str, Any]]) -> bool:
+    """Whether the update has any signal on ANY rank (:func:`has_signal` over
+    the `micro_metrics` of every per-rank record). Computed from the
+    all-gathered records, which every rank receives identically, so all
+    ranks take the same skip decision for `optimizer.step()`; the gradient
+    all-reduce runs on every rank before it either way."""
+    return has_signal(m for rec in per_rank for m in rec["micro_metrics"])
 
 
 def aggregate_step_metrics(per_rank: List[Dict[str, Any]]) -> Dict[str, Any]:

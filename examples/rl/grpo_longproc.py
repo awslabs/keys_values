@@ -72,8 +72,10 @@ from keys_values.rl.grpo.attention import (
     attention_mha_kwargs,
     gradient_train_cache_kwargs,
 )
-from keys_values.rl.grpo.loop import grpo_step
+from keys_values.rl.grpo.loop import grpo_step, has_signal
 from keys_values.rl.grpo.rollout import generate_completions
+from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_position_encoding
 from keys_values.utils import VerbosityLevels
 
 # Primary metric per task family: the scalar the evaluator returns that we
@@ -268,6 +270,14 @@ def main() -> None:
     )
     p.add_argument("--disable-flashinfer", action="store_true")
     p.add_argument("--access-token", default=None)
+    p.add_argument(
+        "--dump-rollouts",
+        type=int,
+        default=0,
+        help="Append the first N decoded training completions of every "
+        "step, with gold output and reward, to <out-dir>/rollouts.jsonl "
+        "(each cut to 2000 chars). 0 = off.",
+    )
     args = p.parse_args()
 
     if args.disable_flashinfer:
@@ -351,10 +361,13 @@ def main() -> None:
         device=fabric.device,
     )
     with fabric.init_module(empty_init=True):
+        # Standard RoPE at every width (no linear interpolation beyond
+        # block_size), the same in rollout, gradient pass and eval
+        pos_encoding = rl_position_encoding(config)
         gpt_model = (
-            GPTLoRA(config, **mha_kwargs)
+            GPTLoRA(config, pos_encoding=pos_encoding, **mha_kwargs)
             if args.lora_r > 0
-            else GPT(config, **mha_kwargs)
+            else GPT(config, pos_encoding=pos_encoding, **mha_kwargs)
         )
     load_checkpoint(
         gpt_model, checkpoint_dir / LIT_MODEL_FNAME, strict=(args.lora_r == 0)
@@ -454,6 +467,7 @@ def main() -> None:
         optimizer = bnb.optim.PagedAdamW8bit(trainable, lr=args.lr)
 
     eval_model("step 0")
+    dumper = RolloutDumper(out_dir, args.dump_rollouts)
     history = []
     for step in range(1, args.steps + 1):
         t0 = time.perf_counter()
@@ -469,8 +483,10 @@ def main() -> None:
 
             def reward_fn(p_ids, completion_ids):
                 comps = []
+                texts = []
                 for row in completion_ids:
                     text = tokenizer.decode(row[row != pad_id])
+                    texts.append(text)
                     comps.append(score_components(eval_fn, metric, text, rec))
                 primaries = [c[0] for c in comps]
                 fmts = [c[1] for c in comps]
@@ -491,6 +507,12 @@ def main() -> None:
                 # Is there any gradient in this group? RLOO has one iff the
                 # rewards are not all identical.
                 step_spread.append(1.0 if max(vals) - min(vals) > 1e-9 else 0.0)
+                dumper.add(
+                    texts,
+                    vals,
+                    gold=str(rec.get("reference_output", "")),
+                    micro=micro,
+                )
                 return torch.tensor(vals, dtype=torch.float32)
 
             micro_metrics.append(
@@ -508,13 +530,19 @@ def main() -> None:
                     pad_token_id=pad_id,
                     advantage_mode=args.adv_mode,
                     zero_grad=(micro == 0),
-                    optimizer_step=(micro == args.prompts_per_update - 1),
+                    optimizer_step=False,
                     grad_scale=1.0 / args.prompts_per_update,
                     backward_tmp_gb=args.backward_tmp_gb,
                     dense_baseline=args.dense_baseline,
                     train_cache_kwargs=train_cache_kwargs,
                 )
             )
+        # No optimizer step without signal: the gradient is zero, but Adam's
+        # momentum would still move the weights.
+        stepped = has_signal(micro_metrics)
+        if stepped:
+            optimizer.step()
+        dumper.flush(step)
         mean_r = sum(m["mean_reward"] for m in micro_metrics) / len(micro_metrics)
         dt = time.perf_counter() - t0
         n_roll = max(len(step_primary), 1)
@@ -528,6 +556,7 @@ def main() -> None:
             "format": mean_format,
             "spread": frac_spread,
             "sec": dt,
+            "optimizer_step": int(stepped),
         }
         mem_msg = (
             f" | primary {mean_primary:.3f} fmt {mean_format:.2f}"

@@ -61,6 +61,7 @@ from keys_values.kvcache.factory import (
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 from keys_values.rl.grpo.rollout import generate_completions
+from keys_values.rl.grpo.rope import rl_position_encoding
 from keys_values.utils import VerbosityLevels
 
 
@@ -206,7 +207,8 @@ def main() -> None:
 
     check_valid_checkpoint_dir(checkpoint_dir)
     with fabric.init_module(empty_init=True):
-        gpt_model = GPT(config)
+        # Same RoPE as grpo_helmet.py training and eval (no interpolation)
+        gpt_model = GPT(config, pos_encoding=rl_position_encoding(config))
     load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
     gpt_model.to(fabric.device)
     base_sd = {k: v.detach().cpu().clone() for k, v in gpt_model.state_dict().items()}
