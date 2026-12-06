@@ -1083,6 +1083,7 @@ def choose_q_lens(
 def choose_kv_lens(
     cache_length: int,
     num_kv_lens: int,
+    min_val: Optional[int] = None,
 ) -> Optional[List[int]]:
     """
     Chooses `kv_lens` argument for :class:`FlexAttentionArgs`. Call this
@@ -1092,12 +1093,20 @@ def choose_kv_lens(
     Args:
         cache_length: Maximum `kv_len` size, is contained in `kv_lens`
         num_kv_lens: `len(kv_lens) = num_kv_lens`
+        min_val: If given, this is the smallest entry
 
     """
+    assert num_kv_lens >= 1
     if num_kv_lens < cache_length:
-        kv_lens = [
-            math.ceil(i * cache_length / num_kv_lens) for i in range(1, num_kv_lens + 1)
-        ]
+        if min_val is None or num_kv_lens == 1:
+            kv_lens = [
+                math.ceil(i * cache_length / num_kv_lens)
+                for i in range(1, num_kv_lens + 1)
+            ]
+        else:
+            assert cache_length > min_val
+            a = (cache_length - min_val) / (num_kv_lens - 1)
+            kv_lens = [round(a * x) + min_val for x in range(num_kv_lens)]
     else:
         kv_lens = None
     return kv_lens

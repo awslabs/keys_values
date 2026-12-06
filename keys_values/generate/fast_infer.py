@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import partial
-from typing import Optional, Tuple
+from typing import Optional, Tuple, List
 
 import torch
 import torch.nn.functional as F
@@ -26,6 +26,7 @@ from keys_values.attention.sdpa_compile import (
     sdpa_for_flex_attention,
     sdpa_for_eager_attention,
 )
+from keys_values.attention.flex_attention import transform_len
 from keys_values.attention.sdpa_op import scatter_on_buffers
 from keys_values.config import Config
 from keys_values.generate.single_token import (
@@ -78,22 +79,28 @@ class SingleTokenInferenceKVCache(KVCache):
     token inference graph in :class:`SingleTokenFastInferenceDriver`. What is
     special here:
 
+    - `cache_length` is the length of keys and values buffers. This can be
+      equal to the cache length, or less (the latter being the "cat" case).
     - `input_pos > 0`: A prompt must have been processed. Note that we support
       `input_pos < cache_length` (cache not yet full), in which case `keys`
-      must be set to minus infinity for slots `>= input_pos` in order for things
+      must be set to NaN for slots `>= input_pos` in order for things
       to work out.
+    - As long as `cache_length` is smaller than the real cache length (the
+      "cat" case), we must have `input_pos + num <= cache_length` (this is not
+      checked here). Namely, once `input_pos == cache_length`, we have to
+      switch to a setup with larger buffers, until the full cache length is
+      reached (the "scatter" case).
     - :meth:`forward` can be called once only, with the chunk size given by
       `next_positions` (for single token inference, this is 1).
-    - KV buffers represented by specific tensors: `_orig_keys`, `_orig_values`
-      passed at construction, and `_new_keys`, `_new_values` after the
-      update in the :meth:`forward` call.
+    - After the :meth:`forward` call, the new (extra) keys and values can be
+      obtained via :meth:`new_key`, :meth:`new_value`. KV buffers need to
+      updated outside (in place).
     """
 
     def __init__(
         self,
         config: Config,
         max_batch_size: int,
-        cache_length: int,
         layer_idx: int,
         sdpa: SDPAExpression,
         dtype: Optional[torch.dtype],
@@ -101,7 +108,7 @@ class SingleTokenInferenceKVCache(KVCache):
         super().__init__(
             config=config,
             max_batch_size=max_batch_size,
-            cache_length=cache_length,
+            cache_length=128,  # Bogus value: Set in :meth:`initialize`
             block_idx=layer_idx,
             dtype=dtype,
         )
@@ -127,11 +134,13 @@ class SingleTokenInferenceKVCache(KVCache):
         scale_factor: torch.Tensor,
     ):
         assert keys.ndim == 4
-        batch_size = keys.shape[0]
+        batch_size, _, cache_length, _ = keys.shape
+        # The cache length can be changed here
+        self._cache_length = cache_length
         shape = (
             batch_size,
             self.config.n_query_groups,
-            self.cache_length,
+            cache_length,
             self.config.head_size,
         )
         assert keys.shape == shape
@@ -400,19 +409,31 @@ class SingleTokenFastInferenceDriver:
     We allow the cache buffers not to be full when :meth:`initialize` is called.
     In this case, a chunk must end at `cache_length`. This case is tricky to
     implement, because the input shapes for the compute graph must not change.
-    In fact, all input shapes depend on `cache_length`, not on the current buffer
-    length:
 
-    - `_keys_buffers, _values_buffers, _token_positions`: Length is `cache_length`
+    If `kv_lens` is given, we maintain different graphs, one for each value
+    `kv_len`. The final entry must be `cache_length`, If `kv_lens` is not given,
+    we use `kv_lens = [cache_length]`. For :meth:`forward` calls, we use cache
+    buffers of length `kv_len`, the smallest entry in `kv_lens` so that
+    `input_pos < kv_len`. NaN padding is done up to `kv_len` then. The effective
+    chunk size is chosen such that the chunk ends at `kv_len`.
+
+    - `_keys_buffers, _values_buffers, _token_positions`: Length is `kv_len`
     - We use masking: `keys_buffers` with NaN, `_values_buffers` with zero
     - We use SDPA kernels where NaN -> -infty before the softmax
+
+    Choice of `kv_lens`: The more entries, the more graphs may be compiled.
+    Since each graph needs GPU memory, you may run out of memory (in which
+    case you cannot use the feature). It also implies overhead and spikes
+    which could affect inference latency. But more entries also mean less NaN
+    padding.
     """
 
     def __init__(
         self,
         model: GPT,
         chunk_size: int,
-        eager_sdpa_tmp_array_limit_gb: Optional[float],
+        kv_lens: Optional[List[int]] = None,
+        eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
     ):
         self.model = model
         self.chunk_size = chunk_size
@@ -427,13 +448,35 @@ class SingleTokenFastInferenceDriver:
         self._input_pos = None
         self._max_seq_length = None
         self._current_length = None
+        self._current_kv_len = None
         self._check_init_args()
+        if kv_lens is None:
+            self._kv_lens = [self.cache_length]
+        else:
+            if not all(x < y for x, y in zip(kv_lens[:-1], kv_lens[1:])):
+                raise ValueError(f"kv_lens = {kv_lens}, must be increasing")
+            if not all(0 < x <= self.cache_length for x in kv_lens):
+                raise ValueError(
+                    f"kv_lens = {kv_lens}, entries must be in (0, {self.cache_length}]"
+                )
+            if kv_lens[-1] < self.cache_length:
+                self._kv_lens = kv_lens + [self.cache_length]
+                print(
+                    f"kv_lens = {self._kv_lens} must contain cache_length = "
+                    f"{self.cache_length}. Appending this value."
+                )
+            else:
+                self._kv_lens = kv_lens.copy()
         self._orig_kv_caches = model.get_kv_caches()
         # `_sdpa`, `_kv_caches`, `_inference_graph` are created with the first
-        # :meth:`initialize` call.
-        self._sdpa = None
-        self._kv_caches = None
-        self._inference_graph = None
+        # :meth:`initialize` call. They are dictionaries, mapping `kv_len` to
+        # variants. Sharing `_sdpa`, `_kv_caches` between different
+        # `_inference_graph` entries would be possible, but would run the risk
+        # of wrong assignments when graphs are really compiled (which happens
+        # with the first usage).
+        self._sdpa = dict()
+        self._kv_caches = dict()
+        self._inference_graph = dict()
 
     def _check_init_args(self):
         self.cache_length = None
@@ -458,6 +501,7 @@ class SingleTokenFastInferenceDriver:
         dtype: torch.dtype,
         device: torch.device,
     ):
+        kv_len = self._current_kv_len
         config = self.model.config
         q_shape = (
             self.batch_size,
@@ -468,7 +512,7 @@ class SingleTokenFastInferenceDriver:
         kv_shape = (
             self.batch_size,
             config.n_query_groups,
-            self.cache_length,
+            kv_len,
             config.head_size,
         )
         mha = self._orig_kv_caches[0].mha
@@ -477,7 +521,7 @@ class SingleTokenFastInferenceDriver:
             # SDPA is FlexAttention
             if flexatt_args.kv_lens is None:
                 raise IndexError("flexatt_args.kv_lens must be set")
-            self._sdpa = sdpa_for_flex_attention(
+            self._sdpa[kv_len] = sdpa_for_flex_attention(
                 flexatt_args=flexatt_args,
                 q_shape=q_shape,
                 kv_shape=kv_shape,
@@ -492,23 +536,31 @@ class SingleTokenFastInferenceDriver:
                 if self._eager_sdpa_tmp_array_limit_gb is None
                 else self._eager_sdpa_tmp_array_limit_gb
             )
-            self._sdpa = partial(
+            self._sdpa[kv_len] = partial(
                 sdpa_for_eager_attention,
                 tmp_array_limit_gb=tmp_array_limit_gb,
             )
-        self._kv_caches = [
+        self._kv_caches[kv_len] = [
             SingleTokenInferenceKVCache(
                 config=self.model.config,
                 max_batch_size=cache.max_batch_size,
-                cache_length=self.cache_length,
                 layer_idx=layer_idx,
-                sdpa=self._sdpa,
+                sdpa=self._sdpa[kv_len],
                 dtype=cache.dtype,
             )
             for layer_idx, cache in enumerate(self._orig_kv_caches)
         ]
 
+    def _kv_len_for_input_pos(self, input_pos) -> int:
+        max_elem = self._kv_lens[-1]
+        if input_pos >= max_elem:
+            return max_elem
+        else:
+            return transform_len(input_pos + 1, self._kv_lens, "input_pos")
+
     def _compile_graph(self, recreate_graph: bool = False):
+        kv_len = self._current_kv_len
+        assert kv_len is not None  # Sanity check
         fst_cache = self._orig_kv_caches[0]
         batch_size = fst_cache.batch_size
         device = fst_cache.device
@@ -517,7 +569,8 @@ class SingleTokenFastInferenceDriver:
             device is not None
             and dtype is not None
             and (
-                recreate_graph
+                self._inference_graph.get(kv_len) is None
+                or recreate_graph
                 or self.batch_size is None
                 or self.batch_size != batch_size
             )
@@ -531,48 +584,50 @@ class SingleTokenFastInferenceDriver:
             # Note: This assignment of caches to `model` is not sufficient,
             # since the graph is really only compiled upon first usage. See
             # :meth:`forward`.
-            self.model.assign_kv_caches(self._kv_caches)
+            self.model.assign_kv_caches(self._kv_caches[kv_len])
             torch._dynamo.reset()
             torch.compiler.reset()
-            self._inference_graph = torch.compile(
+            self._inference_graph[kv_len] = torch.compile(
                 partial(single_token_forward, model=self.model),
                 fullgraph=True,
                 dynamic=False,
             )
-            # Restore original assignment
-            self.model.assign_kv_caches(self._orig_kv_caches)
-
-    def _check_is_initialized(self):
-        if self._inference_graph is None:
-            raise IndexError("Call 'initialize' to initialize the object")
+            self.model.assign_kv_caches(self._orig_kv_caches)  # Restore
 
     def _copy_from_caches(self):
+        kv_len = self._current_kv_len
+        assert kv_len is not None  # Sanity check
         kv_caches = self._orig_kv_caches
         tp_parts = []
         k_parts = []
         v_parts = []
-        # "cat" case if `diff > 0`: Needs padding
+        # `diff > 0`: Needs padding
         input_pos = kv_caches[0].input_pos
         self._current_length = min(input_pos, self.cache_length)
-        diff = self.cache_length - self._current_length
+        diff = kv_len - self._current_length
+        assert diff >= 0  # Sanity check
+        i_kwargs = None
         for cache in kv_caches:
             _tp = cache.token_positions()
+            if i_kwargs is None:
+                i_kwargs = dict(dtype=_tp.dtype, device=_tp.device)
             if diff > 0:
                 _tp = torch.cat(
                     (
                         _tp,
                         index_to_3d(
                             torch.arange(
-                                input_pos,
-                                self.cache_length,
-                                device=_tp.device,
-                                dtype=_tp.dtype,
+                                self._current_length,
+                                kv_len,
+                                **i_kwargs,
                             ),
                             *_tp.shape[:2],
                         ),
                     ),
                     dim=-1,
                 )
+            else:
+                _tp = _tp.clone()
             tp_parts.append(_tp.unsqueeze(0))
             k_and_v = cache.get_keys_values()
             _k = k_and_v.keys()
@@ -586,15 +641,13 @@ class SingleTokenFastInferenceDriver:
                 # current layer's data before that happens.
                 _k = _k.clone()
                 _v = _v.clone()
-            assert _k.shape[2] == self.cache_length, (_k.shape, self.cache_length)
-            assert _v.shape[2] == self.cache_length, (_v.shape, self.cache_length)
+            assert _k.shape[2] == kv_len, (_k.shape, kv_len)
+            assert _v.shape[2] == kv_len, (_v.shape, kv_len)
             k_parts.append(_k.unsqueeze(0))
             v_parts.append(_v.unsqueeze(0))
         self._token_positions = torch.cat(tp_parts, dim=0)
         self._keys_buffers = torch.cat(k_parts, dim=0)
         self._values_buffers = torch.cat(v_parts, dim=0)
-        tp1 = tp_parts[0]
-        i_kwargs = dict(dtype=tp1.dtype, device=tp1.device)
         if self._input_pos is None:
             self._input_pos = torch.zeros((1,), **i_kwargs)
         self._input_pos[0] = input_pos
@@ -607,10 +660,12 @@ class SingleTokenFastInferenceDriver:
         Sets `_next_positions` from current caches.
 
         """
-        # Must not extend beyond cache length:
+        kv_len = self._current_kv_len
+        assert kv_len is not None  # Sanity check
+        # Must not extend beyond buffer length:
         num = self.chunk_size
-        if self._current_length < self.cache_length:
-            num = min(num, self.cache_length - self._current_length)
+        if self._current_length < kv_len:
+            num = min(num, kv_len - self._current_length)
         parts = [
             cache.next_positions_ext(num).clone().unsqueeze(0)
             for cache in self._orig_kv_caches
@@ -654,6 +709,7 @@ class SingleTokenFastInferenceDriver:
         # Compile graph if not yet done before, or if batch size has changed.
         # This is also where `self.batch_size` is updated if it changed, or if
         # it is still `None`.
+        self._current_kv_len = self._kv_len_for_input_pos(input_pos)
         self._compile_graph(recreate_graph)
         # Copy buffers/indexes from current caches and set `next_positions`
         self._copy_from_caches()
@@ -673,20 +729,23 @@ class SingleTokenFastInferenceDriver:
               Logits for single token batch
 
         """
-        self._check_is_initialized()
         if self.num_tokens_left_in_chunk <= 0:
             raise IndexError(f"Call 'update' for another {self.chunk_size} tokens")
         if token_idx.shape != (self.batch_size, 1):
             raise ValueError(
                 f"token_idx.shape = {token_idx.shape}, must be {(self.batch_size, 1)}"
             )
+        kv_len = self._current_kv_len
+        assert kv_len is not None  # Sanity check
         cp = self._pos_in_chunk
         next_positions = self._next_positions[:, :, :, cp : (cp + 1)]
         # This assignment of caches to `model` here is important. The compilation
         # of `inference_graph` may happen only here (JIT), and we need the right
         # caches to be assigned then.
-        self.model.assign_kv_caches(self._kv_caches)
-        logits, new_key, new_value, self._token_positions = self._inference_graph(
+        self.model.assign_kv_caches(self._kv_caches[kv_len])
+        logits, new_key, new_value, self._token_positions = self._inference_graph[
+            kv_len
+        ](
             token_idx=token_idx,
             keys=self._keys_buffers,
             values=self._values_buffers,
@@ -716,10 +775,12 @@ class SingleTokenFastInferenceDriver:
     @property
     def num_tokens_left_in_chunk(self) -> int:
         assert self._token_positions is not None
+        kv_len = self._current_kv_len
+        assert kv_len is not None  # Sanity check
         result = self.chunk_size - self._pos_in_chunk
-        if self._current_length < self.cache_length:
-            result = min(result, self.cache_length - self._current_length)
-        # Cap by number of pre-computed positions remaining (may be < chunk_size in cat mode)
+        if self._current_length < kv_len:
+            result = min(result, kv_len - self._current_length)
+        # Cap by number of pre-computed positions remaining
         result = min(result, self._next_positions.shape[-1] - self._pos_in_chunk)
         return result
 
@@ -746,7 +807,6 @@ class SingleTokenFastInferenceDriver:
             token_idx: New token indices, `(batch_size, num)`
 
         """
-        self._check_is_initialized()
         if token_idx.ndim != 2 or token_idx.shape[0] != self.batch_size:
             raise ValueError(
                 f"token_idx.shape = {token_idx.shape}: Must be 2D and first axis {self.batch_size}"
@@ -755,10 +815,22 @@ class SingleTokenFastInferenceDriver:
         # Need to restore assignment to original caches first
         self.model.assign_kv_caches(self._orig_kv_caches)
         logits = self.model(token_idx)
-        # Copy new buffer/index contents from caches, set `next_positions`
+        # Copy new buffer/index contents from caches, set `next_positions`.
+        # If `kv_len` changes, a graph may have to be compiled.
+        prev_kv_len = self._current_kv_len
+        input_pos = self._orig_kv_caches[0].input_pos
+        self._current_kv_len = self._kv_len_for_input_pos(input_pos)
+        if self._current_kv_len != prev_kv_len:
+            self._compile_graph()
         self._copy_from_caches()
         self._set_next_positions()
         self._pos_in_chunk = 0
+
+    def reset(self):
+        self._current_kv_len = None
+        self._sdpa = dict()
+        self._kv_caches = dict()
+        self._inference_graph = dict()
 
 
 class FastSingleTokenInference(SingleTokenLongContextInference):
@@ -766,9 +838,12 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
     Wraps :class:`SingleTokenFastInferenceDriver`. The driver object is
     created here.
 
-    If `recreate_graph == True`, the driver is initialized with graph
-    recompilation with each call of :meth:`process_prompt`. This is safe, but
-    can be slow.
+    If `kv_lens` is given, it must be increasing with positive integers
+    `<= cache_length`. The final entry must be `cache_length` (if not, this
+    is appended). If not given, we use `kv_lens = [cache_length]`. We
+    maintain different graphs, one for each value `kv_len`, for which key and
+    value buffers have length `kv_len`. Use `kv_lens` if the prompt is often
+    less than `cache_length` tokens. It reduces the amount of padding.
 
     For the default `recreate_graph == False`, it is important to call
     :meth:`reset` whenever there are changes to the model (e.g., its weights)
@@ -785,6 +860,7 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         self,
         model: LongContextInferenceModel,
         chunk_size: int,
+        kv_lens: Optional[List[int]] = None,
         recreate_graph: bool = False,
         eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
     ):
@@ -792,6 +868,7 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         self._driver = SingleTokenFastInferenceDriver(
             model=model.gpt_model,
             chunk_size=chunk_size,
+            kv_lens=kv_lens,
             eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
         )
         self._recreate_graph = recreate_graph
@@ -806,7 +883,7 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         self._token_idx_since_last_update = []
 
     def reset(self):
-        self._driver._compile_graph(recreate_graph=True)
+        self._driver.reset()
 
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
         logits = self._model(prompt, targets=None)
@@ -838,6 +915,7 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
 def create_single_token_inference(
     model: LongContextInferenceModel,
     chunk_size: Optional[int] = None,
+    kv_lens: Optional[List[int]] = None,
     recreate_graph: bool = False,
     eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
 ) -> SingleTokenLongContextInference:
@@ -845,6 +923,7 @@ def create_single_token_inference(
         return FastSingleTokenInference(
             model=model,
             chunk_size=chunk_size,
+            kv_lens=kv_lens,
             recreate_graph=recreate_graph,
             eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
         )

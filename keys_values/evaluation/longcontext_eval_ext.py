@@ -31,6 +31,7 @@ from litgpt.utils import (
 )
 
 from keys_values.attention.attention_utils import DEFAULT_TMP_ARRAY_LIMIT_GB
+from keys_values.attention.flex_attention import choose_kv_lens
 from keys_values.config import Config as ConfigFull
 from keys_values.constants import DEFAULT_IGNORE_INDEX, DEFAULT_PAD_ID
 from keys_values.data import LongBenchV2, Helmet, Ruler, INPUT_IDS_NAME
@@ -142,6 +143,8 @@ def setup(
     skip_eval: bool = False,
     use_old_metrics: Optional[bool] = None,
     fast_generate_chunk_size: Optional[int] = None,
+    fast_generate_num_kv_lens: Optional[int] = None,
+    fast_generate_min_kv_len: Optional[int] = None,
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
     time_generate_only: bool = False,
 ) -> None:
@@ -201,6 +204,10 @@ def setup(
             "sub_exact_match" for the QA datasets (deprecated).
         fast_generate_chunk_size: Parameter for token generation. Overrides
             what comes with the checkpoint or the setup.
+        fast_generate_num_kv_lens: Parameter for token generation. Overrides
+            what comes with the checkpoint or the setup.
+        fast_generate_min_kv_len: Parameter for token generation. Overrides
+            what comes with the checkpoint or the setup.
         fast_generate_eager_sdpa_tmp_array_limit_gb: Parameter for token
             generation. Overrides what comes with the checkpoint or the setup.
         time_generate_only: If `True`, we also log the time used for token
@@ -246,6 +253,8 @@ def setup(
         skip_eval,
         use_old_metrics,
         fast_generate_chunk_size,
+        fast_generate_num_kv_lens,
+        fast_generate_min_kv_len,
         fast_generate_eager_sdpa_tmp_array_limit_gb,
         time_generate_only,
     )
@@ -268,6 +277,8 @@ def setup_internal(
     skip_eval: bool,
     use_old_metrics: Optional[bool],
     fast_generate_chunk_size: Optional[int],
+    fast_generate_num_kv_lens: Optional[int],
+    fast_generate_min_kv_len: Optional[int],
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
     time_generate_only: bool,
 ) -> None:
@@ -329,6 +340,8 @@ def setup_internal(
         skip_eval=skip_eval,
         use_old_metrics=use_old_metrics,
         fast_generate_chunk_size=fast_generate_chunk_size,
+        fast_generate_num_kv_lens=fast_generate_num_kv_lens,
+        fast_generate_min_kv_len=fast_generate_min_kv_len,
         fast_generate_eager_sdpa_tmp_array_limit_gb=fast_generate_eager_sdpa_tmp_array_limit_gb,
         time_generate_only=time_generate_only,
     )
@@ -361,6 +374,8 @@ def main(
     skip_eval: bool,
     use_old_metrics: Optional[bool],
     fast_generate_chunk_size: Optional[int],
+    fast_generate_num_kv_lens: Optional[int],
+    fast_generate_min_kv_len: Optional[int],
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
     time_generate_only: bool,
 ) -> None:
@@ -372,6 +387,8 @@ def main(
     data_init_args = None
     data = None
     _fast_generate_chunk_size = fast_generate_chunk_size
+    _fast_generate_num_kv_lens = fast_generate_num_kv_lens
+    _fast_generate_min_kv_len = fast_generate_min_kv_len
     _fast_generate_eager_sdpa_tmp_array_limit_gb = (
         fast_generate_eager_sdpa_tmp_array_limit_gb
     )
@@ -500,6 +517,18 @@ def main(
             and eval_args.fast_generate_chunk_size is not None
         ):
             fast_generate_chunk_size = eval_args.fast_generate_chunk_size
+        fast_generate_num_kv_lens = _fast_generate_num_kv_lens
+        if (
+            fast_generate_num_kv_lens is None
+            and eval_args.fast_generate_num_kv_lens is not None
+        ):
+            fast_generate_num_kv_lens = eval_args.fast_generate_num_kv_lens
+        fast_generate_min_kv_len = _fast_generate_min_kv_len
+        if (
+            fast_generate_min_kv_len is None
+            and eval_args.fast_generate_min_kv_len is not None
+        ):
+            fast_generate_min_kv_len = eval_args.fast_generate_min_kv_len
         fast_generate_eager_sdpa_tmp_array_limit_gb = (
             _fast_generate_eager_sdpa_tmp_array_limit_gb
         )
@@ -518,6 +547,10 @@ def main(
         )
         if fast_generate_chunk_size is not None:
             print(f"eval.fast_generate_chunk_size: {fast_generate_chunk_size}")
+        if fast_generate_num_kv_lens is not None:
+            print(f"eval.fast_generate_num_kv_lens: {fast_generate_num_kv_lens}")
+        if fast_generate_min_kv_len is not None:
+            print(f"eval.fast_generate_min_kv_len: {fast_generate_min_kv_len}")
         if fast_generate_eager_sdpa_tmp_array_limit_gb is not None:
             print(
                 f"eval.fast_generate_eager_sdpa_tmp_array_limit_gb: {fast_generate_eager_sdpa_tmp_array_limit_gb}"
@@ -664,6 +697,8 @@ def main(
             checkpoint_dir if eval_tasks is None else None,
             use_old_metrics,
             fast_generate_chunk_size,
+            fast_generate_num_kv_lens,
+            fast_generate_min_kv_len,
             fast_generate_eager_sdpa_tmp_array_limit_gb,
             time_generate_only,
         )
@@ -689,6 +724,8 @@ def eval_for_setup(
     checkpoint_dir: Optional[Path],
     use_old_metrics: Optional[bool],
     fast_generate_chunk_size: Optional[int],
+    fast_generate_num_kv_lens: Optional[int],
+    fast_generate_min_kv_len: Optional[int],
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
     time_generate_only: bool,
 ) -> None:
@@ -714,9 +751,20 @@ def eval_for_setup(
             sample_kwargs=sample_metric_kwargs,
         )
         print(f"Evaluation metric: {evaluator.metrics[0]}")
+        kv_lens = None
+        if (
+            fast_generate_chunk_size is not None
+            and fast_generate_num_kv_lens is not None
+        ):
+            kv_lens = choose_kv_lens(
+                cache_length=model.gpt_model.get_kv_caches()[0].cache_length,
+                num_kv_lens=fast_generate_num_kv_lens,
+                min_val=fast_generate_min_kv_len,
+            )
         single_token_inference = create_single_token_inference(
             model=model,
             chunk_size=fast_generate_chunk_size,
+            kv_lens=kv_lens,
             eager_sdpa_tmp_array_limit_gb=fast_generate_eager_sdpa_tmp_array_limit_gb,
         )
     else:
