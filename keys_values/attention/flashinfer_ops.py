@@ -248,13 +248,20 @@ def sdpa_decode(
         )
 
     # The single query token is the last position, so causal masking is a
-    # no-op: it must attend to all of the KV cache. With return_weights=True,
-    # the tiled kernels are used, which default the query position to 0 if
-    # `input_pos` is not given, so `causal=True` would mask out everything
-    # except KV position 0 (issue #96). Pass `causal=False` in this case.
-    # With return_weights=False, keep `causal=True`, since the native
-    # FlashInfer decode kernel (which treats the query as the last position)
-    # is only dispatched for causal attention.
+    # no-op: it must attend to all of the KV cache. Always pass
+    # `causal=False`:
+    # - The tiled kernels default the query position to 0 if `input_pos` is
+    #   not given, so `causal=True` would mask out everything except KV
+    #   position 0 (issue #96).
+    # - For batched input, `causal=False` selects the batched decode kernel
+    #   (`optimized_batched_decode_kernel`, grid `(batch_size, num_qo_heads)`)
+    #   for both `return_weights` values. `causal=True` without weights
+    #   selects a per-row loop over FlashInfer's single-request decode
+    #   kernel, which runs without a split-KV workspace, i.e. with only
+    #   `num_kv_heads` thread blocks per row (`launch_batch_decode_attention`,
+    #   Path A). That path is much slower for long `kv_len`; it remains
+    #   reachable through the raw binding `_ops.sdpa_decode` with
+    #   `causal=True`.
     attn_outputs, attn_weights = _ops.sdpa_decode(
         query,
         key,
@@ -263,7 +270,7 @@ def sdpa_decode(
         None,  # token_positions
         None,  # input_pos
         -1,  # sliding_window_size
-        not return_weights,  # causal
+        False,  # causal
         return_weights,
     )
     if return_weights:
