@@ -91,6 +91,7 @@ from keys_values.rl.grpo.data_parallel import (
 from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_position_encoding
 
 # Standard RLVR instruction (DeepSeek-R1 / DeepScaleR / Polaris all use a
 # variant of this sentence).
@@ -650,6 +651,10 @@ def main() -> None:
         yarn_rope=False,
         devices=fabric.world_size,
     )
+    # Standard RoPE at every width (no linear interpolation beyond
+    # block_size), the same in rollout, gradient pass and eval. The model
+    # applies RoPE; the caches' MHA uses its encoding for the SDPA scale only.
+    mha_kwargs["pos_encoding"] = rl_position_encoding(config)
     # Gradient cells only: FlexAttention on CUDA with their own kv_lens=None
     # args (they must not inherit the MHA's kv_lens). Reaches
     # TrainingAttnWeightsReplayCache via grpo_step.

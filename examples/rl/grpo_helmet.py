@@ -65,6 +65,7 @@ from keys_values.rl.grpo.attention import gradient_train_cache_kwargs
 from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step, has_signal
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_position_encoding
 
 # Qwen3 non-thinking mode: what Qwen3's chat template appends to the assistant
 # turn with enable_thinking=False. litgpt's Qwen3 prompt style ends at
@@ -341,6 +342,10 @@ def main() -> None:
         yarn_rope=False,
         devices=1,
     )
+    # Standard RoPE at every width (no linear interpolation beyond
+    # block_size), the same in rollout, gradient pass and eval. The model
+    # applies RoPE; the caches' MHA uses its encoding for the SDPA scale only.
+    mha_kwargs["pos_encoding"] = rl_position_encoding(config)
     # Gradient cells only: FlexAttention on CUDA with their own kv_lens=None
     # args (they must not inherit the MHA's kv_lens). Reaches
     # TrainingAttnWeightsReplayCache via grpo_step.

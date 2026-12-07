@@ -343,6 +343,13 @@ the second.
 
 ### Larger cutoffs and models (80 GB)
 
+- RoPE: the RL drivers build the model with standard RoPE at every width
+  (`keys_values/rl/grpo/rope.py`). The library default for Qwen3 (no
+  `rope_adjustments`, `block_size` 40960) divides every RoPE frequency by
+  `width / 40960` once prompt + `--max-new-tokens` exceeds 40960, which
+  changes the logits of short sequences too. Results at widths up to 40960
+  are bitwise unchanged; beyond it, positions are extrapolated.
+
 - Cutoff 49152 (48k) with K=24576, or 65536 (64k) with K=32768: change
   `--max-new-tokens` and `--cache-length`; keep `--grad-micro-batch 1`. For
   the dense arm at 64k use `--cache-length 66560`. The dense KV cache alone at

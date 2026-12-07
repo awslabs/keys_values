@@ -73,6 +73,7 @@ from keys_values.rl.grpo.data_parallel import aggregate_step_metrics
 from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step, has_signal
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_position_encoding
 from keys_values.rl.longctx_tasks import (
     DEFAULT_MAX_NEW_TOKENS,
     LENGTHS,
@@ -392,6 +393,10 @@ def main() -> None:
         yarn_rope=False,
         devices=1,
     )
+    # Standard RoPE at every width (no linear interpolation beyond
+    # block_size), the same in rollout, gradient pass and eval. The model
+    # applies RoPE; the caches' MHA uses its encoding for the SDPA scale only.
+    mha_kwargs["pos_encoding"] = rl_position_encoding(config)
     # Gradient cells only: FlexAttention on CUDA with their own kv_lens=None
     # args (they must not inherit the MHA's kv_lens); reaches the training
     # replay cache via grpo_step.
