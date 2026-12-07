@@ -843,9 +843,20 @@ def main(
             sample_kwargs=eval.sample_metric_kwargs,
         )
         print(f"Evaluation metric: {evaluator.metrics[0]}")
+        kv_lens = None
+        if (
+            eval.fast_generate_chunk_size is not None
+            and eval.fast_generate_num_kv_lens is not None
+        ):
+            kv_lens = choose_kv_lens(
+                cache_length=model.gpt_model.get_kv_caches()[0].cache_length,
+                num_kv_lens=eval.fast_generate_num_kv_lens,
+                min_val=eval.fast_generate_min_kv_len,
+            )
         single_token_inference = create_single_token_inference(
             model=model,
             chunk_size=eval.fast_generate_chunk_size,
+            kv_lens=kv_lens,
             eager_sdpa_tmp_array_limit_gb=eval.fast_generate_eager_sdpa_tmp_array_limit_gb,
         )
     else:

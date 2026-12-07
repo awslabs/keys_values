@@ -616,12 +616,22 @@ class EvalArgs(_EvalArgs):
         fast_generate_chunk_size: If given, we use fast single token inference
             during token generation, with the chunk size provided. See
             :class:`FastSingleTokenInference` for details.
-        fast_generate_use_eager_sdpa: Only used if `fast_generate_chunk_size`
-            is given and positive. If `True`, we use eager SDPA in the single
-            token inference graph, independent of the choice of SDPA variant
-            being used elsewhere. Since `q_len == 1` in these SDPA calls, the
-            eager code may be as efficient as others, while being a lot simpler,
-            to `torch.compile` is more streamlined.
+        fast_generate_num_kv_lens: Only used if `fast_generate_chunk_size` is
+            given and positive. Size of `kv_lens`, which are buffer lengths
+            `<= cache_length`. Must be `>= 2`. Use this if prompts are often
+            shorter than `cache_length`. This is also the maximum number of
+            compiled graphs. Since each compiled graph occupies GPU memory, do
+            not use this feature if you run out of memory with it.
+        fast_generate_min_kv_len: Only used if `fast_generate_chunk_size` is
+            given and positive, and if `fast_generate_num_kv_lens` is given.
+            Provides first value of `kv_lens`.
+        fast_generate_eager_sdpa_tmp_array_limit_gb: Only used if
+            `fast_generate_chunk_size` is given and positive. If given, we use
+            eager SDPA in the single token inference graph, independent of the
+            choice of SDPA variant being used elsewhere. The value is the maximum
+            size of temporary buffers in GB. Since `q_len == 1` in these SDPA
+            calls, the eager code may be as efficient as others, while being a
+            lot simpler, so `torch.compile` is more streamlined.
     """
 
     micro_batch_size: Optional[int] = None
@@ -632,6 +642,8 @@ class EvalArgs(_EvalArgs):
     sample_metric_top_p: Optional[float] = None
     sample_metric_kwargs: Optional[Dict[str, Any]] = None
     fast_generate_chunk_size: Optional[int] = None
+    fast_generate_num_kv_lens: Optional[int] = None
+    fast_generate_min_kv_len: Optional[int] = None
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float] = None
 
     def __post_init__(self) -> None:
@@ -652,6 +664,16 @@ class EvalArgs(_EvalArgs):
             assert self.fast_generate_chunk_size > 0
         if self.fast_generate_eager_sdpa_tmp_array_limit_gb is not None:
             assert self.fast_generate_eager_sdpa_tmp_array_limit_gb > 0
+        if self.fast_generate_num_kv_lens is not None:
+            if self.fast_generate_num_kv_lens < 2:
+                raise ValueError("eval.fast_generate_num_kv_lens must be >= 2")
+        if self.fast_generate_min_kv_len is not None:
+            if self.fast_generate_num_kv_lens is None:
+                raise ValueError(
+                    "If eval.fast_generate_min_kv_len is given, so must be "
+                    "eval.fast_generate_num_kv_lens"
+                )
+            assert self.fast_generate_min_kv_len >= 1
 
     def update_sample_metric_kwargs(self) -> "EvalArgs":
         """
