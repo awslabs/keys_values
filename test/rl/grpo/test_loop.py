@@ -39,6 +39,7 @@ from keys_values.rl.grpo.loop import (
     grpo_step,
     has_signal,
 )
+from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.model import GPT
 
@@ -244,6 +245,67 @@ def test_grpo_step_reuses_given_inference(monkeypatch):
         assert torch.isfinite(torch.tensor(metrics["loss"]))
     assert inference.num_prompts == 2
     assert not created
+
+
+def test_reused_fast_inference_after_reset_matches_fresh_object():
+    """
+    The drivers' pattern with --fast-generate-chunk-size > 0: one
+    FastSingleTokenInference for all rollouts, `reset()` after the optimizer
+    step (--fast-reset-after-step). After a step with a large learning rate,
+    greedy generation with the reused object equals generation with a fresh
+    one, i.e. it samples from the updated weights.
+
+    Single-threaded: on macOS the multi-threaded inductor CPU kernels of the
+    graph can hang (OpenMP), which is unrelated to the code under test.
+    """
+    torch.manual_seed(4)
+    num_prompts, prompt_len, group_size = 1, 6, 4
+    gpt_model, config = _make_model_with_caches(num_prompts * group_size, 16)
+    prompt_ids = torch.randint(0, config.vocab_size, (num_prompts, prompt_len))
+    optimizer = torch.optim.SGD(gpt_model.parameters(), lr=1.0)
+    max_new_tokens = 6
+
+    def greedy(inference):
+        gpt_model.eval()
+        gpt_model.set_max_seq_length(prompt_len + max_new_tokens)
+        return generate_completions(
+            inference=inference,
+            prompt_ids=prompt_ids.repeat(group_size, 1),
+            max_new_tokens=max_new_tokens,
+            top_k=1,
+            no_inference_mode=True,
+        )
+
+    num_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        inference = create_rollout_inference(
+            gpt_model, chunk_size=8, fast_generate_chunk_size=2
+        )
+        assert isinstance(inference, FastSingleTokenInference)
+        before = greedy(inference)
+        grpo_step(
+            gpt_model=gpt_model,
+            prompt_ids=prompt_ids,
+            reward_fn=lambda p, c: c.float().mean(dim=1),
+            optimizer=optimizer,
+            group_size=group_size,
+            max_new_tokens=max_new_tokens,
+            chunk_size=8,
+            inference=inference,
+        )
+        inference.reset()
+        reused = greedy(inference)
+        fresh = greedy(
+            create_rollout_inference(
+                gpt_model, chunk_size=8, fast_generate_chunk_size=2
+            )
+        )
+    finally:
+        torch.set_num_threads(num_threads)
+    assert torch.equal(reused, fresh)
+    # The step changed the policy (lr 1.0), so the check is not vacuous
+    assert not torch.equal(before, fresh)
 
 
 def test_create_rollout_inference_eager_graph_for_lse_flex_args():
