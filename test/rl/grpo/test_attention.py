@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Routing tests for the per-phase attention backend of the GRPO loop: decode
-MHAs vs. the gradient cells' MHA copy. CPU only; FlexAttention numerics need
-CUDA and are covered by the GPU tests listed in the commit message
+Attention configuration of the GRPO loop: the MHA kwargs the RL drivers build
+with `get_mha_and_cache_kwargs`, and the gradient cells' own MHA copy. CPU
+only; FlexAttention numerics need CUDA and are covered by the GPU tests
 (test_gradient_main.py::test_complete_gradient_computation, test_gradient.py,
 test/attention/test_flex_attention.py).
 """
@@ -28,9 +28,14 @@ from keys_values.attention.base import (
     SDPA_IMPL_FLEXATTENTION,
     SDPA_IMPL_QPADDED_PYTORCH,
 )
-from keys_values.attention import flashinfer_ops
-from keys_values.attention.flex_attention import FlexAttentionArgs, choose_q_lens
+from keys_values.attention.flex_attention import (
+    FlexAttentionArgs,
+    choose_kv_lens,
+    choose_q_lens,
+)
 from keys_values.config import Config
+from keys_values.finetune import longcontext_full
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.kvcache.gradient.train_attn_weights_replay import (
     gradient_mha,
@@ -38,8 +43,6 @@ from keys_values.kvcache.gradient.train_attn_weights_replay import (
 )
 from keys_values.model import GPT
 from keys_values.rl.grpo.attention import (
-    ATTN_BACKENDS,
-    attention_mha_kwargs,
     gradient_sdpa_mode_name,
     gradient_train_cache_kwargs,
 )
@@ -81,88 +84,85 @@ def _make_model_with_caches(batch_size, cache_length, dtype=torch.float32):
     return gpt_model, config
 
 
-@pytest.mark.parametrize("backend", ATTN_BACKENDS)
-@pytest.mark.parametrize("available", [False, True])
-def test_attention_mha_kwargs_cpu_never_selects_flex(backend, available, monkeypatch):
-    monkeypatch.setattr(flashinfer_ops, "_available", available)
-    kwargs = attention_mha_kwargs(
-        backend, "h2o-default", 16, CPU, cache_length=64, verbose=False
+def _driver_mha_kwargs(kv_cache_name, cache_length, chunk_size, flashinfer):
+    """
+    The call every RL driver (examples/rl/*.py) makes on CUDA. Building the
+    kwargs needs no GPU: FlexAttentionArgs is pure Python until a graph is
+    compiled.
+    """
+    cache_kwargs = {}
+    mha_kwargs = longcontext_full.get_mha_and_cache_kwargs(
+        attention_forward_temp_size_gb=None,
+        config=_config(),
+        kv_cache=KVCacheArgs(
+            name=kv_cache_name,
+            cache_length=cache_length,
+            chunk_size=chunk_size,
+            cache_kwargs=cache_kwargs,
+        ),
+        sdpa=SDPAArgs(
+            flex_attention=True,
+            flex_extend_kv=False,
+            flashinfer_attention=flashinfer,
+        ),
+        yarn_rope=False,
+        devices=1,
     )
-    assert "flexatt_args" not in kwargs
-    if backend == "eager":
-        assert kwargs["use_flashinfer"] is False
-    else:
-        assert "use_flashinfer" not in kwargs
+    return mha_kwargs, cache_kwargs
 
 
-# The CUDA cases below build kwargs only; FlexAttentionArgs is pure Python
-# until a graph is compiled, so no GPU is needed.
 @pytest.mark.parametrize("kv_cache_name", ["h2o-default", "dense-default"])
-def test_attention_mha_kwargs_cuda_auto_without_flashinfer_selects_padded_flex(
-    kv_cache_name, monkeypatch
+@pytest.mark.parametrize("flashinfer_built", [True, False])
+@pytest.mark.parametrize("flashinfer", [True, False])
+def test_driver_mha_kwargs_carry_kv_lens(
+    kv_cache_name, flashinfer_built, flashinfer, monkeypatch
 ):
-    monkeypatch.setattr(flashinfer_ops, "_available", False)
-    kwargs = attention_mha_kwargs(
-        "auto", kv_cache_name, 1024, CUDA, cache_length=16384, verbose=False
+    """
+    The drivers' MHA (and cache MHA) kwargs carry Flex args with `kv_lens`,
+    which the compiled single-token graph requires to run FlexAttention
+    (`fast_infer.py`, `_create_sdpa_and_caches`), and the gradient cells
+    still get their own `kv_lens=None` copy.
+    """
+    monkeypatch.setattr(
+        longcontext_full,
+        "get_flashinfer_sdpa",
+        lambda: object() if flashinfer_built else None,
     )
-    # No use_flashinfer=False: _sdpa_mode ignores FlashInfer when it is not
-    # built, and the kwargs stay valid if it is built later.
-    assert "use_flashinfer" not in kwargs
-    fa = kwargs["flexatt_args"]
+    mha_kwargs, cache_kwargs = _driver_mha_kwargs(
+        kv_cache_name, cache_length=16384, chunk_size=1024, flashinfer=flashinfer
+    )
+    fa = mha_kwargs["flexatt_args"]
     assert isinstance(fa, FlexAttentionArgs)
+    assert fa.kv_lens == choose_kv_lens(cache_length=16384, num_kv_lens=4)
     assert fa.kv_lens == [4096, 8192, 12288, 16384]
     assert fa.q_lens == choose_q_lens(chunk_size=1024, num_q_lens=4)
     assert fa.extend_kv is False
-    assert fa.forward_return_lse is (kv_cache_name == "h2o-default")
+    # H2O chunks need attention weights: FlashInfer if usable, else the 2x
+    # Flex baseline, whose args the fast graph cannot use (it then runs
+    # eager SDPA, see create_rollout_inference)
+    needs_lse = kv_cache_name == "h2o-default" and not (flashinfer and flashinfer_built)
+    assert fa.forward_return_lse is needs_lse
+    assert mha_kwargs["use_flashinfer"] is flashinfer
+    # The caches build their own MHA from the same kwargs
+    assert cache_kwargs["flexatt_args"] is fa
+    assert cache_kwargs["use_flashinfer"] is flashinfer
+
+    mha = MultiHeadSelfAttention(_config(), **mha_kwargs)
+    assert mha.flexatt_args.kv_lens == fa.kv_lens
+    cell_args = gradient_train_cache_kwargs(1024, CUDA)["flexatt_args"]
+    cell_mha = gradient_mha(mha, cell_args)
+    assert cell_mha.flexatt_args.kv_lens is None
+    assert select_sdpa_mode(cell_mha, None) == SDPA_IMPL_FLEXATTENTION
+    assert mha.flexatt_args is fa
 
 
-def test_attention_mha_kwargs_cuda_auto_with_flashinfer_has_no_flex(monkeypatch):
-    monkeypatch.setattr(flashinfer_ops, "_available", True)
-    kwargs = attention_mha_kwargs(
-        "auto", "h2o-default", 1024, CUDA, cache_length=16384, verbose=False
-    )
-    assert "flexatt_args" not in kwargs
-    assert "use_flashinfer" not in kwargs
+def test_gradient_train_cache_kwargs_cpu_is_empty():
+    assert gradient_train_cache_kwargs(16, CPU) == {}
 
 
-@pytest.mark.parametrize("available", [False, True])
-def test_attention_mha_kwargs_cuda_flex_is_padded(available, monkeypatch):
-    monkeypatch.setattr(flashinfer_ops, "_available", available)
-    kwargs = attention_mha_kwargs(
-        "flex", "h2o-default", 1024, CUDA, cache_length=16384, verbose=False
-    )
-    assert kwargs["use_flashinfer"] is False
-    fa = kwargs["flexatt_args"]
-    assert fa.kv_lens == [4096, 8192, 12288, 16384]
-    assert fa.forward_return_lse is True
-
-
-@pytest.mark.parametrize("available", [False, True])
-def test_attention_mha_kwargs_cuda_eager_never_selects_flex(available, monkeypatch):
-    monkeypatch.setattr(flashinfer_ops, "_available", available)
-    kwargs = attention_mha_kwargs(
-        "eager", "h2o-default", 1024, CUDA, cache_length=16384, verbose=False
-    )
-    assert "flexatt_args" not in kwargs
-    assert kwargs["use_flashinfer"] is False
-
-
-@pytest.mark.parametrize("backend", ATTN_BACKENDS)
-def test_gradient_train_cache_kwargs_cpu_is_empty(backend):
-    assert gradient_train_cache_kwargs(backend, 16, CPU, verbose=False) == {}
-
-
-def test_gradient_train_cache_kwargs_cuda_eager_is_empty():
-    # No GPU needed: only the kwargs are built
-    assert gradient_train_cache_kwargs("eager", 16, CUDA, verbose=False) == {}
-
-
-@pytest.mark.parametrize("backend", ["auto", "flex"])
-def test_gradient_train_cache_kwargs_cuda_auto_flex_selects_unpadded_flex(backend):
+def test_gradient_train_cache_kwargs_cuda_selects_unpadded_flex():
     # No GPU needed: FlexAttentionArgs is pure Python until a graph is compiled.
-    # The cells get kv_lens=None under both auto and flex, even though the
-    # decode MHAs may carry kv_lens-padded args.
-    kwargs = gradient_train_cache_kwargs(backend, 16, CUDA, verbose=False)
+    kwargs = gradient_train_cache_kwargs(16, CUDA)
     assert list(kwargs.keys()) == ["flexatt_args"]
     fa = kwargs["flexatt_args"]
     assert isinstance(fa, FlexAttentionArgs)
@@ -170,11 +170,6 @@ def test_gradient_train_cache_kwargs_cuda_auto_flex_selects_unpadded_flex(backen
     assert fa.q_lens == choose_q_lens(chunk_size=16, num_q_lens=4)
     assert fa.extend_kv is False
     assert fa.forward_return_lse is False
-
-
-def test_gradient_train_cache_kwargs_rejects_unknown_backend():
-    with pytest.raises(ValueError):
-        gradient_train_cache_kwargs("sdpa", 16, CPU, verbose=False)
 
 
 def _decode_mode(mha: MultiHeadSelfAttention) -> int:
@@ -207,9 +202,9 @@ def test_gradient_mha_leaves_decode_mha_untouched():
     assert not mha.has_flex_attention
     assert _decode_mode(mha) == SDPA_IMPL_EAGER_BLOCKS
 
-    # An MHA that already has (kv_lens-padded) flexatt_args, as the decode
-    # MHAs do under --attn flex or the auto fallback without FlashInfer: the
-    # cells still get their own args, and the decode MHA keeps the padded ones
+    # An MHA that already has (kv_lens-padded) flexatt_args, as the drivers'
+    # MHAs do (get_mha_and_cache_kwargs): the cells still get their own args,
+    # and the model's MHA keeps the padded ones
     fa_padded = FlexAttentionArgs(q_lens=[1, 8, 16], kv_lens=[8, 16, 24, 32])
     mha_flex = MultiHeadSelfAttention(config, flexatt_args=fa_padded)
     grad_flex = gradient_mha(mha_flex, fa)
