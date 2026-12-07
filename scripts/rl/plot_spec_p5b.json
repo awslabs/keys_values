@@ -1,0 +1,120 @@
+{
+  "name": "p5b",
+  "description": "H100 80 GB runs on the p5b boxes A and B, Qwen3-1.7B. Run table: .agents/p5b/REPORT2.md.",
+  "palette": {"dense": "#D55E00", "h2o_cmap": "YlGnBu", "h2o_k_range": [8192, 65536]},
+  "experiments": [
+    {
+      "id": "p5b_lp_html64k",
+      "short": "LongProc html 64k",
+      "title": "LongProc html_to_tsv_8k, prompt truncated to 64k tokens, 9216-token generation cutoff (H100 80 GB, one GPU per run)",
+      "driver": "grpo_longproc",
+      "device": "H100 80 GB",
+      "device_mem_gib": 79.2,
+      "reward_label": "Training row F1\n(correctness only)",
+      "smooth": 5,
+      "eval_sets": [{"id": "f1", "label": "Eval row F1 (greedy)"}],
+      "primary_eval": "f1",
+      "base_from_step0": "dense",
+      "arms": [
+        {
+          "id": "dense", "kind": "dense", "label": "Dense", "cache": "dense, 75008", "steps": 48,
+          "runs": [
+            {"name": "p5b_a0_lphtml64k_dense_s0", "seed": 0, "slow_decode": true},
+            {"name": "p5b_a2_lphtml64k_dense_s1", "seed": 1, "slow_decode": true}
+          ]
+        },
+        {
+          "id": "h2o32768", "kind": "h2o", "K": 32768, "label": "H2O K=32768", "cache": "H2O, 32768", "steps": 48,
+          "runs": [
+            {"name": "p5b_a1_lphtml64k_h2o32768_s0", "seed": 0},
+            {"name": "p5b_a3_lphtml64k_h2o32768_s1", "seed": 1}
+          ]
+        }
+      ],
+      "notes": ["Training reward is the unshaped row F1 (`primary`), without the format bonus. Eval: 16 held-out documents, greedy decoding."]
+    },
+    {
+      "id": "p5b_helmet_hotpot32k",
+      "short": "HELMET hotpot_qa 32k",
+      "title": "HELMET hotpot_qa, 32k context, 32-token answers (H100 80 GB, one GPU per run)",
+      "driver": "grpo_helmet",
+      "device": "H100 80 GB",
+      "device_mem_gib": 79.2,
+      "reward_label": "Training reward\n(EM + 0.2 F1)",
+      "smooth": 25,
+      "eval_sets": [{"id": "eval_acc", "label": "Eval substring EM"}],
+      "primary_eval": "eval_acc",
+      "base_from_step0": "dense",
+      "arms": [
+        {
+          "id": "dense", "kind": "dense", "label": "Dense", "cache": "dense, full context", "steps": 1500,
+          "runs": [{"name": "p5b_a4_hehot32k_dense_s0", "seed": 0}]
+        },
+        {
+          "id": "h2o16384", "kind": "h2o", "K": 16384, "label": "H2O K=16384", "cache": "H2O, 16384", "steps": 1500,
+          "runs": [{"name": "p5b_a5_hehot32k_h2o16384_s0", "seed": 0}]
+        }
+      ],
+      "notes": ["grpo_helmet logs no correctness-only training reward; the curve is the shaped reward EM + 0.2 * token F1 (--reward em_f1). Eval: substring exact match on 100 held-out examples, greedy. Answers are at most 32 tokens, so no length figure is drawn."]
+    },
+    {
+      "id": "p5b_helmet_nq64k",
+      "short": "HELMET nq 64k",
+      "title": "HELMET nq, 64k context, 32-token answers (H100 80 GB, one GPU per run)",
+      "driver": "grpo_helmet",
+      "device": "H100 80 GB",
+      "device_mem_gib": 79.2,
+      "reward_label": "Training reward\n(EM + 0.2 F1)",
+      "smooth": 10,
+      "eval_sets": [{"id": "eval_acc", "label": "Eval substring EM"}],
+      "primary_eval": "eval_acc",
+      "base_from_step0": "h2o32768",
+      "arms": [
+        {
+          "id": "dense", "kind": "dense", "label": "Dense", "cache": "dense, full context",
+          "status": "oom", "oom_label": "OOM (80 GB)",
+          "oom_note": "smoke run p5b_a6_henq64k_dense_s0, --grad-micro-batch 1: torch.OutOfMemoryError in step 1 with 74.8 GiB in use"
+        },
+        {
+          "id": "h2o32768", "kind": "h2o", "K": 32768, "label": "H2O K=32768", "cache": "H2O, 32768", "steps": 500,
+          "runs": [
+            {"name": "p5b_a7_henq64k_h2o32768_s0", "seed": 0},
+            {"name": "p5b_a6_henq64k_h2o32768_s1", "seed": 1}
+          ]
+        }
+      ],
+      "notes": ["Dense does not fit at 64k on an 80 GB H100 (OOM in the first step), so this experiment has two H2O seeds and no dense curve. H2O runs use --grad-micro-batch 2. Reward is EM + 0.2 * token F1; eval is substring EM on 100 held-out examples, greedy."]
+    },
+    {
+      "id": "p5b_math64k",
+      "short": "Polaris math 64k",
+      "title": "Polaris math (difficulty 1-2/8), 64k generation cutoff, Qwen3-1.7B (4x H100 80 GB per run, data parallel)",
+      "driver": "grpo_rlvr",
+      "device": "H100 80 GB",
+      "device_mem_gib": 79.2,
+      "reward_label": "Training reward\n(correctness only)",
+      "smooth": 5,
+      "eval_sets": [
+        {"id": "aime24", "label": "AIME24 avg@4"},
+        {"id": "aime25", "label": "AIME25 avg@4"},
+        {"id": "aime26", "label": "AIME26 avg@4"},
+        {"id": "hmmt25", "label": "HMMT25 avg@4"}
+      ],
+      "primary_eval": "aime24",
+      "arms": [
+        {
+          "id": "dense", "kind": "dense", "label": "Dense", "cache": "dense, 66560", "steps": 50,
+          "runs": [
+            {"name": "p5b_b1r_dense64k_s0", "seed": 0, "slow_decode": true},
+            {"name": "p5b_b1_dense64k_s0", "seed": 0, "slow_decode": true, "aux": true, "label_note": "first attempt (NCCL timeout after step 10)"}
+          ]
+        },
+        {
+          "id": "h2o32768", "kind": "h2o", "K": 32768, "label": "H2O K=32768", "cache": "H2O, 32768", "steps": 50,
+          "runs": [{"name": "p5b_b2_h2o32768_64k_s0", "seed": 0}]
+        }
+      ],
+      "notes": ["Each run uses 4 GPUs (torchrun, data parallel); step time is the wall time of one optimizer step. The first dense attempt p5b_b1_dense64k_s0 died after step 10 from an NCCL collective timeout during a 6 h step and is shown faded; p5b_b1r_dense64k_s0 is its relaunch with the same seed and rollout seeds. Both decoded with the pre-fix dense kernel. No step-0 eval (--skip-initial-eval); the only eval is the final one at step 50."]
+    }
+  ]
+}
