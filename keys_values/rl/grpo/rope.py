@@ -20,9 +20,10 @@ litgpt) is :class:`LinearPositionEncoding` with a *dynamic* factor
 ``gpt_model.set_max_seq_length``. The factor divides every RoPE frequency, so
 a width above ``block_size`` (40960 for Qwen3) interpolates ALL positions,
 including those of short sequences: on Qwen3-0.6B, the logits of a 64-token
-prompt differ by up to 6.8 between widths 4096 and 70000. The RL drivers set
-the width per phase (rollout ``P + max_new_tokens``, gradient pass ``P + T -
-1``, eval per prompt), so the factor also changed between phases.
+prompt differ by up to 6.8 between widths 4096 and 70000. Rollouts and eval
+run at width ``P + max_new_tokens`` (``grpo_step`` keeps it in the gradient
+and rescoring passes), so above ``block_size`` every phase ran with the
+interpolated frequencies.
 
 Qwen documents YaRN (static factor 4, ``original_max_position_embeddings``
 32768) for contexts beyond 32k. keys_values has no HF-equivalent YaRN path for
@@ -77,11 +78,12 @@ def rl_position_encoding(config: Config) -> PositionEncoding:
     :class:`NativeRoPEPositionEncoding` instead of the width-dependent linear
     interpolation.
 
-    Pass to the model only, ``GPT(config, pos_encoding=..., **mha_kwargs)``:
-    RoPE is applied by ``gpt_model.mha`` in every phase (decode, chunked
-    gradient cells, dense baseline); the caches' own MHA objects use their
-    encoding for the SDPA scale only, which is ``1 / sqrt(head_size)`` either
-    way.
+    The model needs it, e.g. ``mha_kwargs["pos_encoding"] = ...`` on the
+    kwargs of ``get_mha_and_cache_kwargs`` before ``GPT(config,
+    **mha_kwargs)``: RoPE is applied by ``gpt_model.mha`` in every phase
+    (decode, the fast single-token graph, chunked gradient cells, dense
+    baseline). The caches' own MHA objects use their encoding for the SDPA
+    scale only, which is ``1 / sqrt(head_size)`` either way.
     """
     if config.rope_adjustments is not None:
         return position_encoding_factory(config)

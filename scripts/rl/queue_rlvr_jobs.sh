@@ -69,7 +69,7 @@ unset LD_LIBRARY_PATH
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # Use the FlashInfer kernels if this worker has them built (provision_worker.sh);
 # otherwise say so loudly rather than silently running eager.
-if python -c "import torch, keys_values._flashinfer_ops" 2>/dev/null; then FI=""; else FI="--disable-flashinfer"; echo "WARNING: FlashInfer not built on this worker, running eager SDPA"; fi
+if python -c "import torch, keys_values._flashinfer_ops" 2>/dev/null; then FI=""; else FI="--disable-flashinfer"; echo "WARNING: FlashInfer not built on this worker: H2O chunks use the 2x FlexAttention baseline"; fi
 python examples/rl/grpo_rlvr.py --device cuda --model ${MODEL} \\
     ${CACHE_ARGS} --max-new-tokens ${MAXNEW} --chunk-size 1024 \\
     ${RUN_ARGS} \$FI ${EXTRA} --out-dir \$OUT

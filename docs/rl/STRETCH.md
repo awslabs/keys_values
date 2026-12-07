@@ -17,7 +17,7 @@ run drifted to the length cutoff and ended at 0.04 on both sets.
 Step times: A100 (Matthias, seed 1) dense 2.1-5.6 h, H2O K=16384 1.0-2.7 h
 (steps 1-9: 35 vs 18 GPU-hours); L40S dense 1.5-4 h, H2O 1.5-2.5 h. One AIME
 set (n=30, avg@4) at 32k takes several hours. Decode (7B, L40S, batch 8,
-FlashInfer; `docs/DECODE_BENCH.md`): dense 219/166/OOM/OOM tok/s at
+FlashInfer; `docs/DECODE_BENCH.md` on the `decode-bench` branch): dense 219/166/OOM/OOM tok/s at
 4k/8k/16k/32k, H2O K=8192 203/136/137/137. Reference point: Sparrow
 (arXiv 2606.08446), dense 1.7B after one Polaris epoch at 37k, 0.57/0.43,
 on 4-32 H200s. Noise: with 30 problems x 4 samples the standard error of an

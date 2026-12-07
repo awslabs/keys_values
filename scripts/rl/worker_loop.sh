@@ -119,7 +119,7 @@ while true; do
               rm -f keys_values/_flashinfer_ops*.so; rm -rf build
               python build_ext.py > "$HOME/flashinfer_build.log" 2>&1 \
                   && python -c "import torch, keys_values._flashinfer_ops" && echo "FlashInfer OK" \
-                  || echo "FlashInfer build FAILED (see ~/flashinfer_build.log); jobs will run eager" )
+                  || echo "FlashInfer build FAILED (see ~/flashinfer_build.log); jobs run without FlashInfer" )
             git checkout -q build_ext.py
         fi
     })

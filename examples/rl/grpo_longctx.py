@@ -1,0 +1,643 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License").
+# You may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+GRPO on long-context tasks with verifiable rewards: RULER QA (qa_1 SQuAD,
+qa_2 HotpotQA) and LongReason, with held-out evaluation.
+
+Data and rewards live in `keys_values/rl/longctx_tasks.py`:
+
+- ``ruler_qa1`` / ``ruler_qa2``: RULER's qa template and length filling,
+  generated on the fly at --max-length (model tokenizer). Train prompts come
+  from the SQuAD 2.0 / HotpotQA train splits, eval prompts from validation
+  (no shared questions; qa_1 also shares no paragraph, but qa_2's HotpotQA
+  splits draw on the same Wikipedia, so paragraphs overlap). Reward: RULER's
+  ``string_match_part``
+  (any reference contained, case-insensitive); eval also logs em / f1.
+- ``longreason``: lz1bytedance/LongReason at --max-length; questions split
+  80/20 train/eval by a hash of ``example_idx`` (same side at every length).
+  Reward: 1 iff the option letter after "The answer is" is the gold letter.
+
+Run one arm per invocation (see docs/rl/RUNNING_RL.md, section 8):
+
+    # H2O arm: cache budget ~ input/2, so eviction is real
+    python examples/rl/grpo_longctx.py --task ruler_qa2 --max-length 32k \
+        --no-think --kv-cache-name h2o-default --cache-length 16384 \
+        --out-dir runs/ruler_qa2_32k_h2o_s0
+
+    # dense arm at the same settings (0 = fit longest prompt + generation)
+    python examples/rl/grpo_longctx.py --task ruler_qa2 --max-length 32k \
+        --no-think --kv-cache-name dense-default --cache-length 0 \
+        --out-dir runs/ruler_qa2_32k_dense_s0
+
+``<out-dir>/history.json`` is rewritten after every step (step entries and
+``{"step": s, "eval": {...}}`` entries); final weights go to
+``<out-dir>/final.pt``. ``--eval-only`` writes ``<out-dir>/eval_base.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import time
+from pathlib import Path
+
+import torch
+from litgpt.prompts import PromptStyle, has_prompt_style, load_prompt_style
+from litgpt.tokenizer import Tokenizer
+from litgpt.utils import (
+    auto_download_checkpoint,
+    check_valid_checkpoint_dir,
+)
+
+from keys_values.config import Config
+from keys_values.data.constants import LIT_MODEL_FNAME
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
+from keys_values.finetune.utils import load_checkpoint
+from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.model import GPT
+from keys_values.rl.grpo.attention import gradient_train_cache_kwargs
+from keys_values.rl.grpo.data_parallel import aggregate_step_metrics
+from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step, has_signal
+from keys_values.rl.grpo.rollout import generate_completions
+from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_position_encoding
+from keys_values.rl.longctx_tasks import (
+    DEFAULT_MAX_NEW_TOKENS,
+    LENGTHS,
+    NO_THINK_SUFFIX,
+    TASKS,
+    is_overlong,
+    load_longreason,
+    load_ruler_qa,
+    longreason_reward,
+    overlong_reward,
+    parse_choice,
+    qa_em_f1,
+    ruler_qa_reward,
+    split_longreason,
+)
+from keys_values.rl.runtime import SingleDevice
+
+
+def truncate_prompt(ids: torch.Tensor, budget: int) -> torch.Tensor:
+    """Dense-truncated baseline (same semantics as
+    `examples/rl/grpo_longproc.py`): keep the first ``budget // 4`` and the
+    last ``budget - budget // 4`` tokens, cutting the middle of the context
+    (task instructions at the head, question at the tail). Applied in
+    training and evaluation alike. ``budget <= 0`` = off."""
+    if budget <= 0 or ids.shape[-1] <= budget:
+        return ids
+    head_n = budget // 4
+    return torch.cat((ids[:head_n], ids[-(budget - head_n) :]), dim=-1)
+
+
+def score(task: str, text: str, rec: dict) -> float:
+    """Training reward / eval score of one completion."""
+    if task == "longreason":
+        return longreason_reward(text, rec["answer"])
+    return ruler_qa_reward(text, rec["outputs"])
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument("--task", required=True, choices=TASKS)
+    p.add_argument(
+        "--max-length",
+        default="32k",
+        choices=LENGTHS,
+        help="Target context length (RULER: generated to fit, counted with "
+        "the model tokenizer incl. RULER's 32-token generation budget; "
+        "LongReason: the dataset split of that name).",
+    )
+    p.add_argument("--model", default="Qwen/Qwen3-1.7B")
+    p.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
+    p.add_argument(
+        "--no-think",
+        action="store_true",
+        help="Qwen3: append an empty <think></think> block to the prompt "
+        "(non-thinking mode), in training and evaluation.",
+    )
+    p.add_argument("--kv-cache-name", default="h2o-default")
+    p.add_argument(
+        "--cache-length",
+        type=int,
+        default=0,
+        help="KV cache budget; 0 = size to the longest prompt + "
+        "max-new-tokens (dense).",
+    )
+    p.add_argument("--group-size", type=int, default=8)
+    p.add_argument(
+        "--prompts-per-update",
+        type=int,
+        default=1,
+        help="Gradient accumulation: prompts (each with group-size "
+        "rollouts) folded into one optimizer update.",
+    )
+    p.add_argument(
+        "--adv-mode",
+        choices=["grpo", "rloo"],
+        default="grpo",
+        help="Group advantage: GRPO z-normalization or RLOO leave-one-out.",
+    )
+    p.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=None,
+        help="Generation cutoff. Default per task: "
+        + ", ".join(f"{k} {v}" for k, v in DEFAULT_MAX_NEW_TOKENS.items())
+        + " (RULER's QA budget; LongReason's prompt asks for step-by-step "
+        "analysis).",
+    )
+    p.add_argument("--steps", type=int, default=150)
+    p.add_argument("--lr", type=float, default=1e-6)
+    p.add_argument(
+        "--optimizer",
+        choices=["adamw", "paged_adamw8bit"],
+        default="adamw",
+        help="paged_adamw8bit keeps optimizer states in CPU-paged "
+        "memory (needed for 7B+ full fine-tuning on 48GB).",
+    )
+    p.add_argument("--chunk-size", type=int, default=1024)
+    p.add_argument("--layers-per-cell", type=int, default=1)
+    p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--eval-every", type=int, default=50)
+    p.add_argument(
+        "--n-eval",
+        type=int,
+        default=24,
+        help="Held-out eval records (LongReason has 145 per length).",
+    )
+    p.add_argument(
+        "--n-train",
+        type=int,
+        default=None,
+        help="Training records (default: 512 for RULER, generated from the "
+        "train split; the whole 649-question train split for LongReason).",
+    )
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Training-record sampling and rollout seed. The generated "
+        "RULER prompts and both splits do not depend on it.",
+    )
+    p.add_argument("--out-dir", default="runs/grpo_longctx")
+    p.add_argument(
+        "--disable-flashinfer",
+        action="store_true",
+        help="Do not use the FlashInfer kernels (SDPAArgs(flashinfer_attention="
+        "False)), e.g. for GQA group sizes they reject; H2O chunks then use "
+        "the 2x FlexAttention baseline on CUDA.",
+    )
+    p.add_argument("--access-token", default=None)
+    p.add_argument(
+        "--fast-generate-chunk-size",
+        type=int,
+        default=0,
+        help="0 (default): per-token generation. N > 0: fast single-token "
+        "inference: tokens are generated in chunks of N by one compiled graph "
+        "(FlexAttention with kv_lens on CUDA), and the caches and eviction "
+        "decisions are updated once per chunk, so outputs can differ slightly "
+        "from per-token eviction. The run keeps one inference object for "
+        "training rollouts and one for eval; each holds a replica of the KV "
+        "caches (see docs/rl/RUNNING_RL.md for memory).",
+    )
+    p.add_argument(
+        "--fast-reset-after-step",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="With --fast-generate-chunk-size > 0: reset() the rollout "
+        "inference object after every optimizer step, and the eval object "
+        "before an eval that follows one, so the compiled graph is rebuilt "
+        "for the new weights (each reset recompiles it). On by default; "
+        "--no-fast-reset-after-step keeps the graphs.",
+    )
+    p.add_argument(
+        "--grad-micro-batch",
+        type=int,
+        default=None,
+        help="Sequences per chunked backward pass (default: whole group in "
+        "one pass). Every memory term of the chunked backward scales with "
+        "the batch size, so 1 or 2 divides the gradient-phase peak by G or "
+        "G/2. Exact: gradients and loss equal the single-pass ones.",
+    )
+    p.add_argument("--backward-tmp-gb", type=float, default=0.0)
+    p.add_argument(
+        "--dense-baseline",
+        action="store_true",
+        help="Dense-RL baseline (one full-sequence backward). Pair "
+        "with --kv-cache-name dense-default and a cache "
+        "length >= prompt + max-new-tokens.",
+    )
+    p.add_argument(
+        "--truncate-prompt",
+        type=int,
+        default=0,
+        help="Dense-truncated baseline: keep the first budget//4 and last "
+        "budget - budget//4 prompt tokens (0 = off). Train and eval.",
+    )
+    p.add_argument(
+        "--overlong-penalty",
+        type=float,
+        default=0.0,
+        help="Subtract this from the reward of a rollout that used the full "
+        "--max-new-tokens budget without EOS. 0 = off (default). "
+        "overlong_frac is logged regardless.",
+    )
+    p.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Evaluate the base model (or --checkpoint) and write "
+        "eval_base.json; no training data is generated.",
+    )
+    p.add_argument(
+        "--checkpoint",
+        default=None,
+        help="state_dict (final.pt) to load before evaluating; with "
+        "--eval-only this scores a trained policy.",
+    )
+    p.add_argument(
+        "--dump-rollouts",
+        type=int,
+        default=0,
+        help="Append the first N decoded training completions of every "
+        "step, with gold answer and reward, to <out-dir>/rollouts.jsonl "
+        "(each cut to 2000 chars). 0 = off.",
+    )
+    return p
+
+
+def main() -> None:
+    p = build_parser()
+    args = p.parse_args()
+    if args.max_new_tokens is None:
+        args.max_new_tokens = DEFAULT_MAX_NEW_TOKENS[args.task]
+    if args.max_new_tokens < 1:
+        p.error(f"--max-new-tokens must be >= 1, got {args.max_new_tokens}")
+    if args.prompts_per_update < 1:
+        p.error(f"--prompts-per-update must be >= 1, got {args.prompts_per_update}")
+    prompt_suffix = NO_THINK_SUFFIX if args.no_think else ""
+
+    torch.manual_seed(args.seed)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dtype = torch.float32 if args.device == "cpu" else torch.bfloat16
+    fabric = SingleDevice.create(args.device)
+
+    checkpoint_dir = auto_download_checkpoint(
+        model_name=args.model, access_token=args.access_token
+    )
+    tokenizer = Tokenizer(checkpoint_dir)
+    config = Config.from_file(checkpoint_dir / "model_config.yaml")
+    prompt_style = (
+        load_prompt_style(checkpoint_dir)
+        if has_prompt_style(checkpoint_dir)
+        else PromptStyle.from_config(config)
+    )
+    pad_id = tokenizer.processor.token_to_id("<|endoftext|>")
+    if pad_id is None:
+        pad_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else 0
+    eos_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else None
+
+    # Data. Lengths are counted with the model tokenizer on the raw task
+    # prompt (RULER's definition); the chat template adds a few tokens.
+    def count_tokens(s: str) -> int:
+        return int(tokenizer.encode(s).numel())
+
+    t0 = time.perf_counter()
+    if args.task == "longreason":
+        train_all, eval_all = split_longreason(load_longreason(args.max_length))
+        train_records = [] if args.eval_only else train_all[: args.n_train]
+        eval_records = eval_all[: args.n_eval]
+    else:
+        if args.n_train is None:
+            args.n_train = 512
+        eval_records = load_ruler_qa(
+            args.task, "eval", args.max_length, count_tokens, args.n_eval
+        )
+        train_records = (
+            []
+            if args.eval_only
+            else load_ruler_qa(
+                args.task, "train", args.max_length, count_tokens, args.n_train
+            )
+        )
+    print(
+        f"{args.task}/{args.max_length}: {len(train_records)} train, "
+        f"{len(eval_records)} eval records ({time.perf_counter() - t0:.0f}s)",
+        flush=True,
+    )
+    if not eval_records or not (args.eval_only or train_records):
+        raise ValueError("no records loaded")
+
+    def encode(rec) -> torch.Tensor:
+        ids = tokenizer.encode(prompt_style.apply(rec["input"]) + prompt_suffix)
+        return truncate_prompt(ids, args.truncate_prompt)
+
+    train_enc = [encode(r) for r in train_records]
+    eval_enc = [encode(r) for r in eval_records]
+    lens = [int(e.numel()) for e in train_enc + eval_enc]
+    max_len = max(lens)
+    cache_length = args.cache_length or (max_len + args.max_new_tokens + 8)
+    print(
+        f"prompt tokens: min={min(lens)} avg={sum(lens)//len(lens)} max={max_len}; "
+        f"max_new_tokens={args.max_new_tokens}; "
+        f"cache={args.kv_cache_name}@{cache_length} "
+        f"({'EVICTING' if cache_length < max_len else 'no eviction'})",
+        flush=True,
+    )
+
+    # Model + caches.
+    check_valid_checkpoint_dir(checkpoint_dir)
+    # H2O-family caches: protect the recently read tail (question at the end).
+    cache_kwargs = {}
+    if (
+        args.kv_cache_name.startswith(("h2o", "qh2o"))
+        and "orig" not in args.kv_cache_name
+    ):
+        cache_kwargs["grace_period"] = cache_length // 16
+    # Attention as finetune and eval configure it: _sdpa_mode picks PyTorch
+    # SDPA for prefill, FlashInfer for chunks that need attention weights and
+    # FlexAttention otherwise; the fast single-token graph runs FlexAttention
+    # with these kv_lens. Also updates `cache_kwargs`: the caches build
+    # their own MHA.
+    mha_kwargs = get_mha_and_cache_kwargs(
+        attention_forward_temp_size_gb=None,
+        config=config,
+        kv_cache=KVCacheArgs(
+            name=args.kv_cache_name,
+            cache_length=cache_length,
+            chunk_size=args.chunk_size,
+            cache_kwargs=cache_kwargs,
+        ),
+        sdpa=SDPAArgs(
+            flex_attention=fabric.device.type == "cuda",  # Flex needs CUDA
+            flex_extend_kv=False,
+            flashinfer_attention=not args.disable_flashinfer,
+        ),
+        yarn_rope=False,
+        devices=1,
+    )
+    # Standard RoPE at every width (no linear interpolation beyond
+    # block_size), the same in rollout, gradient pass and eval. The model
+    # applies RoPE; the caches' MHA uses its encoding for the SDPA scale only.
+    mha_kwargs["pos_encoding"] = rl_position_encoding(config)
+    # Gradient cells only: FlexAttention on CUDA with their own kv_lens=None
+    # args (they must not inherit the MHA's kv_lens); reaches the training
+    # replay cache via grpo_step.
+    train_cache_kwargs = gradient_train_cache_kwargs(
+        chunk_size=args.chunk_size, device=fabric.device
+    )
+    with fabric.init_module(empty_init=True):
+        gpt_model = GPT(config, **mha_kwargs)
+    load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
+    if args.checkpoint:
+        sd = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        gpt_model.load_state_dict(sd, strict=True)
+        print(f"loaded policy from {args.checkpoint}", flush=True)
+    gpt_model.to(fabric.device)
+    gpt_model.assign_kv_caches(
+        KVCacheFactory.create(
+            gpt_model=gpt_model,
+            name=args.kv_cache_name,
+            max_batch_size=args.group_size,
+            cache_length=cache_length,
+            dtype=dtype,
+            cache_kwargs=cache_kwargs,
+        )
+    )
+    # One single-token inference object for training rollouts (batch
+    # group_size) and one for eval (batch 1), reused for the whole run: with
+    # --fast-generate-chunk-size > 0 each compiles its graph once (and after
+    # a reset), not once per step or record.
+    rollout_inference = create_rollout_inference(
+        gpt_model, args.chunk_size, args.fast_generate_chunk_size
+    )
+    eval_inference = create_rollout_inference(
+        gpt_model, args.chunk_size, args.fast_generate_chunk_size
+    )
+    # Set after an optimizer step (--fast-reset-after-step): reset the eval
+    # object before its next use
+    eval_inference_stale = False
+
+    def decode(row: torch.Tensor) -> str:
+        toks = row[row != pad_id]
+        return tokenizer.decode(toks) if toks.numel() else ""
+
+    @torch.no_grad()
+    def eval_model(tag: str) -> dict:
+        """Greedy decoding over the held-out records."""
+        nonlocal eval_inference_stale
+        gpt_model.eval()
+        if eval_inference_stale:
+            eval_inference.reset()
+            eval_inference_stale = False
+        t_start = time.perf_counter()
+        scores, lengths, overlong, ems, f1s, parsed = [], [], [], [], [], []
+        for rec, ids in zip(eval_records, eval_enc):
+            prompt = ids.unsqueeze(0).to(fabric.device)
+            gpt_model.set_max_seq_length(int(prompt.shape[1]) + args.max_new_tokens)
+            comp = generate_completions(
+                inference=eval_inference,
+                prompt_ids=prompt,
+                max_new_tokens=args.max_new_tokens,
+                temperature=1.0,
+                top_k=1,
+                top_p=1.0,
+                eos_token_id=eos_id,
+                pad_token_id=pad_id,
+                # The cache buffers are shared with the training rollout /
+                # backward, which updates them in place: inference_mode would
+                # taint them.
+                no_inference_mode=True,
+            )
+            row = comp[0]
+            text = decode(row)
+            scores.append(score(args.task, text, rec))
+            lengths.append(int((row != pad_id).sum().item()))
+            overlong.append(
+                1.0 if is_overlong(row, pad_id, args.max_new_tokens, eos_id) else 0.0
+            )
+            if args.task == "longreason":
+                parsed.append(1.0 if parse_choice(text) is not None else 0.0)
+            else:
+                em, f1 = qa_em_f1(text, rec["outputs"])
+                ems.append(em)
+                f1s.append(f1)
+        n = len(scores)
+        res = {
+            "score": sum(scores) / n,
+            "n": n,
+            "mean_len": sum(lengths) / n,
+            "truncated_frac": sum(overlong) / n,
+        }
+        if args.task == "longreason":
+            res["parsed_frac"] = sum(parsed) / n
+            extra = f" | parsed {res['parsed_frac']:.2f}"
+        else:
+            res["em"] = sum(ems) / n
+            res["f1"] = sum(f1s) / n
+            extra = f" | em {res['em']:.3f} f1 {res['f1']:.3f}"
+        print(
+            f"[eval @ {tag}] {args.task}/{args.max_length} score "
+            f"{res['score']:.3f} (n={n}){extra} | mean len {res['mean_len']:.0f} "
+            f"| truncated {res['truncated_frac']:.2f} "
+            f"| {time.perf_counter() - t_start:.0f}s",
+            flush=True,
+        )
+        return res
+
+    if args.eval_only:
+        res = eval_model("checkpoint" if args.checkpoint else "base")
+        with open(out_dir / "eval_base.json", "w") as f:
+            json.dump(res, f, indent=2)
+        return
+
+    if args.optimizer == "adamw":
+        optimizer = torch.optim.AdamW(gpt_model.parameters(), lr=args.lr)
+    else:
+        import bitsandbytes as bnb
+
+        optimizer = bnb.optim.PagedAdamW8bit(gpt_model.parameters(), lr=args.lr)
+
+    def write_history() -> None:
+        with open(out_dir / "history.json", "w") as f:
+            json.dump(history, f, indent=2)
+
+    history = [{"step": 0, "eval": eval_model("step 0")}]
+    write_history()
+    dumper = RolloutDumper(out_dir, args.dump_rollouts)
+    rng = random.Random(args.seed)
+    K = args.prompts_per_update
+    micros = list(range(K))
+    for step in range(1, args.steps + 1):
+        t0 = time.perf_counter()
+        micro_metrics = []
+        problems: list[str] = []
+        prompt_lens: list[int] = []
+        step_len: list[int] = []
+        step_spread: list[float] = []
+        step_overlong: list[float] = []
+        step_raw: list[float] = []
+        for k in micros:
+            i = rng.randrange(len(train_records))
+            rec = train_records[i]
+            problems.append(rec["id"])
+            prompt_ids = train_enc[i].unsqueeze(0).to(fabric.device)
+            prompt_lens.append(int(prompt_ids.shape[1]))
+
+            def reward_fn(p_ids, completion_ids, rec=rec, k=k):
+                vals = []
+                texts = []
+                for row in completion_ids:
+                    over = is_overlong(row, pad_id, args.max_new_tokens, eos_id)
+                    step_overlong.append(1.0 if over else 0.0)
+                    step_len.append(int((row != pad_id).sum().item()))
+                    text = decode(row)
+                    texts.append(text)
+                    r = score(args.task, text, rec)
+                    step_raw.append(float(r))
+                    vals.append(overlong_reward(r, over, args.overlong_penalty))
+                step_spread.append(1.0 if max(vals) - min(vals) > 1e-9 else 0.0)
+                gold = rec["answer"] if args.task == "longreason" else rec["outputs"]
+                dumper.add(texts, vals, gold=gold, micro=k, problem=rec["id"])
+                return torch.tensor(vals, dtype=torch.float32)
+
+            micro_metrics.append(
+                grpo_step(
+                    gpt_model=gpt_model,
+                    prompt_ids=prompt_ids,
+                    reward_fn=reward_fn,
+                    optimizer=optimizer,
+                    group_size=args.group_size,
+                    max_new_tokens=args.max_new_tokens,
+                    chunk_size=args.chunk_size,
+                    layers_per_cell=args.layers_per_cell,
+                    temperature=args.temperature,
+                    eos_token_id=eos_id,
+                    pad_token_id=pad_id,
+                    advantage_mode=args.adv_mode,
+                    zero_grad=(k == 0),
+                    optimizer_step=False,
+                    grad_scale=1.0 / K,
+                    backward_tmp_gb=args.backward_tmp_gb,
+                    dense_baseline=args.dense_baseline,
+                    grad_micro_batch=args.grad_micro_batch,
+                    train_cache_kwargs=train_cache_kwargs,
+                    inference=rollout_inference,
+                )
+            )
+        # No optimizer step without signal: the gradient is zero, but Adam's
+        # momentum would still move the weights.
+        stepped = has_signal(micro_metrics)
+        if stepped:
+            optimizer.step()
+            if args.fast_reset_after_step:
+                # New weights: rebuild the compiled single-token graphs
+                rollout_inference.reset()
+                eval_inference_stale = True
+        dumper.flush(step)
+        dt = time.perf_counter() - t0
+        agg = aggregate_step_metrics(
+            [
+                {
+                    "micros": micros,
+                    "problems": problems,
+                    "micro_metrics": micro_metrics,
+                    "step_len": step_len,
+                    "step_spread": step_spread,
+                    "step_overlong": step_overlong,
+                    "step_raw": step_raw,
+                }
+            ]
+        )
+        entry = {
+            "step": step,
+            "reward": agg.pop("reward"),
+            "sec": dt,
+            "prompt_len": sum(prompt_lens) // len(prompt_lens),
+            **agg,
+            "optimizer_step": int(stepped),
+        }
+        msg = (
+            f" | len {entry['mean_len']:.0f} spread {entry['spread']:.2f}"
+            f" overlong_frac {entry['overlong_frac']:.2f}"
+            f" raw {entry['reward_raw']:.3f} | ctx {entry['prompt_len']}"
+        )
+        if "grad_peak_device_mib" in entry:
+            msg += f" | dev peak {entry['grad_peak_device_mib'] / 1024:.1f}G"
+        if "grad_sdpa_mode" in entry:
+            # SDPA mode of the gradient cells (flexattention / qpadded-pytorch)
+            msg += f" | grad {entry['grad_sdpa_mode']}"
+        print(
+            f"step {step:4d} | reward {entry['reward']:.3f} | {dt:.1f}s{msg}",
+            flush=True,
+        )
+        history.append(entry)
+        if step % args.eval_every == 0 and step < args.steps:
+            history.append({"step": step, "eval": eval_model(f"step {step}")})
+        write_history()
+
+    torch.save(gpt_model.state_dict(), out_dir / "final.pt")
+    history.append({"step": args.steps, "eval": eval_model("final")})
+    write_history()
+    print(f"done; artifacts in {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

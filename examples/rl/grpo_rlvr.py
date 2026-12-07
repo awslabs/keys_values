@@ -68,35 +68,30 @@ from litgpt.utils import (
     check_valid_checkpoint_dir,
 )
 
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.finetune.utils import load_checkpoint
 from keys_values.rl.runtime import Distributed, SingleDevice
 from keys_values.config import Config
 from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.kvcache.factory import KVCacheFactory
-from keys_values.generate.fast_infer import create_single_token_inference
-from keys_values.long_context import LongContextInferenceModel
 from keys_values.lora import (
     GPT as GPTLoRA,
     Config as ConfigLoRA,
     mark_only_lora_as_trainable,
 )
 from keys_values.model import GPT
-from keys_values.rl.grpo.attention import (
-    ATTN_BACKENDS,
-    attention_mha_kwargs,
-    gradient_train_cache_kwargs,
-)
+from keys_values.rl.grpo.attention import gradient_train_cache_kwargs
 from keys_values.rl.grpo.data_parallel import (
     aggregate_step_metrics,
     local_micro_indices,
     rollout_seed,
     step_has_signal,
 )
-from keys_values.rl.grpo.loop import grpo_step
+from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.rl.grpo.rollout_dump import RolloutDumper
 from keys_values.rl.grpo.rope import rl_position_encoding
-from keys_values.utils import VerbosityLevels
 
 # Standard RLVR instruction (DeepSeek-R1 / DeepScaleR / Polaris all use a
 # variant of this sentence).
@@ -121,11 +116,46 @@ TRAIN_SETS = {
         "answer",
     ),  # has "difficulty" = k/8 solved by the ref model
 }
+_SCI_NOTATION = re.compile(r"^\s*(-?\d+(?:\.\d+)?)[eE]([+-]?\d+)\s*$")
+
+
+def _minerva_answer(r: dict) -> str:
+    """Minerva gold answers use Python float notation for 58/272 rows
+    ("4.5e33"); math-verify reads that as 4.5 * e * 33, so rewrite it as
+    LaTeX (``4.5 \\times 10^{33}``), the form a boxed model answer takes."""
+    ans = str(r["answer"])
+    m = _SCI_NOTATION.match(ans)
+    return f"{m.group(1)} \\times 10^{{{int(m.group(2))}}}" if m else ans
+
+
+def _olympiadbench_answer(r: dict) -> str | None:
+    """The single final answer of an OlympiadBench row, without the ``$``
+    delimiters and trailing period; None (row dropped) for multi-answer
+    problems, which the single-boxed-answer reward cannot score."""
+    if r["is_multiple_answer"] or len(r["final_answer"]) != 1:
+        return None
+    return r["final_answer"][0].strip().rstrip(".").strip("$").strip()
+
+
+# (HF repo, config, split, problem column, answer column). The answer column
+# may be a function of the row returning the gold string, or None to drop it.
 EVAL_SETS = {
     "math500": ("HuggingFaceH4/MATH-500", None, "test", "problem", "answer"),
     "aime24": ("HuggingFaceH4/aime_2024", None, "train", "problem", "answer"),
     "aime25": ("yentinglin/aime_2025", "default", "train", "problem", "answer"),
     "amc23": ("math-ai/amc23", None, "test", "question", "answer"),
+    "aime26": ("MathArena/aime_2026", "default", "train", "problem", "answer"),
+    "hmmt25": ("MathArena/hmmt_feb_2025", "default", "train", "problem", "answer"),
+    # English, text-only, open-ended competition maths (674 rows; 581 after
+    # dropping multi-answer problems)
+    "olympiadbench": (
+        "Hothan/OlympiadBench",
+        "OE_TO_maths_en_COMP",
+        "train",
+        "question",
+        _olympiadbench_answer,
+    ),
+    "minerva": ("math-ai/minervamath", "default", "test", "question", _minerva_answer),
 }
 
 
@@ -142,15 +172,19 @@ def load_problems(
     ds = (
         load_dataset(repo, cfg, split=split) if cfg else load_dataset(repo, split=split)
     )
-    recs = [
-        {
-            "problem": r[q_col],
-            "answer": str(r[a_col]),
-            "id": f"{key}:{i}",
-            "difficulty": r.get("difficulty"),
-        }
-        for i, r in enumerate(ds)
-    ]
+    recs = []
+    for i, r in enumerate(ds):
+        gold = a_col(r) if callable(a_col) else str(r[a_col])
+        if gold is None:
+            continue
+        recs.append(
+            {
+                "problem": r[q_col],
+                "answer": gold,
+                "id": f"{key}:{i}",
+                "difficulty": r.get("difficulty"),
+            }
+        )
     if difficulty_max:
         # Polaris: "k/8" = reference-model solve rate; keep the hard end.
         def hard(r):
@@ -308,7 +342,9 @@ def main() -> None:
     p.add_argument(
         "--eval-sets",
         default="math500,aime24,aime25,amc23",
-        help="Comma-separated subset of " + ",".join(sorted(EVAL_SETS)),
+        help="Comma-separated subset of " + ",".join(sorted(EVAL_SETS)) + ". "
+        "aime26 (30), hmmt25 (30), olympiadbench (581) and minerva (272) are "
+        "extra sets beyond the Sparrow protocol; see docs/rl/RUNNING_RL.md.",
     )
     p.add_argument(
         "--n-eval",
@@ -328,8 +364,8 @@ def main() -> None:
         "--kv-cache-name",
         default="h2o-default",
         help="bf16 H2O by default: int8 (h2o-torch-quantized8) costs "
-        "~1/3 of decode throughput for 1.5 GB at K=8192 (see "
-        "decode_bench, 7B/L40S).",
+        "~1/3 of decode throughput for 1.5 GB at K=8192 (per-token "
+        "decode, 7B/L40S).",
     )
     p.add_argument("--cache-length", type=int, default=4096)
     p.add_argument("--group-size", type=int, default=8)
@@ -348,18 +384,6 @@ def main() -> None:
         "--optimizer", choices=["adamw", "paged_adamw8bit"], default="paged_adamw8bit"
     )
     p.add_argument("--chunk-size", type=int, default=1024)
-    p.add_argument(
-        "--attn",
-        default="auto",
-        choices=ATTN_BACKENDS,
-        help="Attention backend. auto: FlashInfer decode if built, else "
-        "FlexAttention decode with kv_lens padding (bounded compiles), and "
-        "FlexAttention in the gradient cells on CUDA (C-long queries, no "
-        "K^2/C memory term); flex: FlexAttention everywhere, decode with "
-        "kv_lens padding; eager: eager decode and query-padded PyTorch SDPA "
-        "in the gradient cells (the pre-Flex path, A/B baseline). "
-        "--disable-flashinfer maps auto to eager.",
-    )
     p.add_argument("--backward-tmp-gb", type=float, default=2.0)
     p.add_argument("--lora-r", type=int, default=0)
     p.add_argument("--save-intermediate", action="store_true")
@@ -371,13 +395,6 @@ def main() -> None:
         "length >= prompt + max-new-tokens.",
     )
     p.add_argument("--layers-per-cell", type=int, default=1)
-    p.add_argument(
-        "--evict-every",
-        type=int,
-        default=1,
-        help="Block eviction for H2O caches: rank slots once per "
-        "B decoded tokens instead of every token (1 = off).",
-    )
     p.add_argument(
         "--temperature",
         type=float,
@@ -414,11 +431,23 @@ def main() -> None:
         "--fast-generate-chunk-size",
         type=int,
         default=0,
-        help="0 (default): per-token generation as before. N > 0: compiled "
-        "single-token inference (upstream #182): tokens are generated in "
-        "chunks of N with one compiled graph, and cache eviction decisions "
-        "are taken once per chunk, so outputs can differ slightly from "
-        "per-token eviction. Applies to training rollouts and eval.",
+        help="0 (default): per-token generation. N > 0: fast single-token "
+        "inference: tokens are generated in chunks of N by one compiled graph "
+        "(FlexAttention with kv_lens on CUDA), and the caches and eviction "
+        "decisions are updated once per chunk, so outputs can differ slightly "
+        "from per-token eviction. The run keeps one inference object for "
+        "training rollouts and one for eval; each holds a replica of the KV "
+        "caches (see docs/rl/RUNNING_RL.md for memory).",
+    )
+    p.add_argument(
+        "--fast-reset-after-step",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="With --fast-generate-chunk-size > 0: reset() the rollout "
+        "inference object after every optimizer step, and the eval object "
+        "before an eval that follows one, so the compiled graph is rebuilt "
+        "for the new weights (each reset recompiles it). On by default; "
+        "--no-fast-reset-after-step keeps the graphs.",
     )
     p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--seed", type=int, default=0)
@@ -444,7 +473,13 @@ def main() -> None:
         "Lets training use cheap avg@1 checks and finish with "
         "e.g. avg@16 on AIME.",
     )
-    p.add_argument("--disable-flashinfer", action="store_true")
+    p.add_argument(
+        "--disable-flashinfer",
+        action="store_true",
+        help="Do not use the FlashInfer kernels (SDPAArgs(flashinfer_attention="
+        "False)), e.g. for GQA group sizes they reject; H2O chunks then use "
+        "the 2x FlexAttention baseline on CUDA.",
+    )
     p.add_argument("--access-token", default=None)
     p.add_argument(
         "--distributed",
@@ -484,11 +519,6 @@ def main() -> None:
             "--eval-only cannot be combined with --distributed "
             "(the eval runs on a single process)"
         )
-
-    if args.disable_flashinfer:
-        from keys_values.attention import flashinfer_ops
-
-        flashinfer_ops._available = False
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
@@ -593,34 +623,49 @@ def main() -> None:
     eos_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else None
 
     check_valid_checkpoint_dir(checkpoint_dir)
-    # Attention backend. Must reach both the model and the caches (the caches
-    # build their own MHA, and the gradient cells reuse kv_cache.mha).
-    attn_backend = (
-        "eager" if args.disable_flashinfer and args.attn == "auto" else args.attn
+    cache_kwargs = {}
+    if (
+        args.kv_cache_name.startswith(("h2o", "qh2o"))
+        and "orig" not in args.kv_cache_name
+    ):
+        cache_kwargs["grace_period"] = args.cache_length // 16
+    # Attention as finetune and eval configure it: _sdpa_mode picks PyTorch
+    # SDPA for prefill, FlashInfer for chunks that need attention weights and
+    # FlexAttention otherwise; the fast single-token graph runs FlexAttention
+    # with these kv_lens. Also updates `cache_kwargs`: the caches build
+    # their own MHA.
+    mha_kwargs = get_mha_and_cache_kwargs(
+        attention_forward_temp_size_gb=None,
+        config=config,
+        kv_cache=KVCacheArgs(
+            name=args.kv_cache_name,
+            cache_length=args.cache_length,
+            chunk_size=args.chunk_size,
+            cache_kwargs=cache_kwargs,
+        ),
+        sdpa=SDPAArgs(
+            flex_attention=fabric.device.type == "cuda",  # Flex needs CUDA
+            flex_extend_kv=False,
+            flashinfer_attention=not args.disable_flashinfer,
+        ),
+        yarn_rope=False,
+        devices=fabric.world_size,
     )
-    mha_kwargs = attention_mha_kwargs(
-        backend=attn_backend,
-        kv_cache_name=args.kv_cache_name,
-        chunk_size=args.chunk_size,
-        device=fabric.device,
-        cache_length=args.cache_length,
-    )
-    # Gradient cells only: FlexAttention under auto/flex (CUDA, own kv_lens=None
-    # args), query-padded SDPA under eager. Reaches TrainingAttnWeightsReplayCache
-    # via grpo_step; the decode MHAs above are not touched.
+    # Standard RoPE at every width (no linear interpolation beyond
+    # block_size), the same in rollout, gradient pass and eval. The model
+    # applies RoPE; the caches' MHA uses its encoding for the SDPA scale only.
+    mha_kwargs["pos_encoding"] = rl_position_encoding(config)
+    # Gradient cells only: FlexAttention on CUDA with their own kv_lens=None
+    # args (they must not inherit the MHA's kv_lens). Reaches
+    # TrainingAttnWeightsReplayCache via grpo_step.
     train_cache_kwargs = gradient_train_cache_kwargs(
-        backend=attn_backend,
-        chunk_size=args.chunk_size,
-        device=fabric.device,
+        chunk_size=args.chunk_size, device=fabric.device
     )
     with fabric.init_module(empty_init=True):
-        # Standard RoPE at every width (no linear interpolation beyond
-        # block_size), the same in rollout, gradient pass and eval
-        pos_encoding = rl_position_encoding(config)
         gpt_model = (
-            GPTLoRA(config, pos_encoding=pos_encoding, **mha_kwargs)
+            GPTLoRA(config, **mha_kwargs)
             if args.lora_r > 0
-            else GPT(config, pos_encoding=pos_encoding, **mha_kwargs)
+            else GPT(config, **mha_kwargs)
         )
     load_checkpoint(
         gpt_model, checkpoint_dir / LIT_MODEL_FNAME, strict=(args.lora_r == 0)
@@ -633,14 +678,6 @@ def main() -> None:
         log(f"loaded policy from {args.checkpoint}", flush=True)
     gpt_model.to(fabric.device)
 
-    cache_kwargs = dict(mha_kwargs)
-    if (
-        args.kv_cache_name.startswith(("h2o", "qh2o"))
-        and "orig" not in args.kv_cache_name
-    ):
-        cache_kwargs["grace_period"] = args.cache_length // 16
-    if args.evict_every > 1:
-        cache_kwargs["evict_every"] = args.evict_every
     gpt_model.assign_kv_caches(
         KVCacheFactory.create(
             gpt_model=gpt_model,
@@ -653,6 +690,19 @@ def main() -> None:
             cache_kwargs=cache_kwargs,
         )
     )
+    # One single-token inference object for training rollouts (batch
+    # group_size) and one for eval (batch eval_samples), reused for the whole
+    # run: with --fast-generate-chunk-size > 0 each compiles its graph once
+    # per batch size (and after a reset), not once per step or prompt.
+    rollout_inference = create_rollout_inference(
+        gpt_model, args.chunk_size, args.fast_generate_chunk_size
+    )
+    eval_inference = create_rollout_inference(
+        gpt_model, args.chunk_size, args.fast_generate_chunk_size
+    )
+    # Set after an optimizer step (--fast-reset-after-step): reset the eval
+    # object before its next use
+    eval_inference_stale = False
 
     def encode(rec):
         return tokenizer.encode(
@@ -663,8 +713,12 @@ def main() -> None:
     def eval_model(tag: str, k: int = 0) -> dict[str, float]:
         """avg@k per eval set; also logs mean completion length and the
         fraction of samples that ran out of budget inside <think>."""
+        nonlocal eval_inference_stale
         k = k or args.eval_samples
         gpt_model.eval()
+        if eval_inference_stale:
+            eval_inference.reset()
+            eval_inference_stale = False
         out = {}
         for name, recs in eval_sets.items():
             t0 = time.perf_counter()
@@ -672,17 +726,8 @@ def main() -> None:
             for rec in recs:
                 ids = encode(rec).unsqueeze(0)
                 gpt_model.set_max_seq_length(int(ids.shape[1]) + args.max_new_tokens)
-                inf = create_single_token_inference(
-                    model=LongContextInferenceModel(
-                        gpt_model,
-                        head_model=None,
-                        chunk_size=args.chunk_size,
-                        verbose=VerbosityLevels.NONE,
-                    ),
-                    chunk_size=args.fast_generate_chunk_size,
-                )
                 comp = generate_completions(
-                    inference=inf,
+                    inference=eval_inference,
                     prompt_ids=ids.repeat(k, 1),
                     max_new_tokens=args.max_new_tokens,
                     temperature=args.eval_temperature,
@@ -810,7 +855,7 @@ def main() -> None:
                     per_sequence_norm=args.per_sequence_norm,
                     grad_micro_batch=args.grad_micro_batch,
                     train_cache_kwargs=train_cache_kwargs,
-                    fast_generate_chunk_size=args.fast_generate_chunk_size,
+                    inference=rollout_inference,
                 )
             )
         if accumulate_only:
@@ -836,6 +881,10 @@ def main() -> None:
         stepped = step_has_signal(gathered)
         if stepped:
             optimizer.step()
+            if args.fast_reset_after_step:
+                # New weights: rebuild the compiled single-token graphs
+                rollout_inference.reset()
+                eval_inference_stale = True
         # After the gather: rank 0's `sec` includes the wait for the slowest
         # rank, i.e. the true step time.
         dt = time.perf_counter() - t0

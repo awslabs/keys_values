@@ -13,21 +13,19 @@
 # limitations under the License.
 """
 RoPE in the RL drivers: standard RoPE at every width
-(`keys_values.rl.grpo.rope`), and `grpo_step` keeping the rollout width in
-the gradient and rescoring passes.
+(`keys_values.rl.grpo.rope`). That `grpo_step` keeps the rollout width in the
+gradient and rescoring passes is tested in test_rollout_width.py.
 """
 
 import pytest
 import torch
 
 from keys_values.config import Config
-from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.model import GPT
 from keys_values.pos_encoding import (
     AdjustedPositionEncoding,
     LinearPositionEncoding,
 )
-from keys_values.rl.grpo.loop import grpo_step
 from keys_values.rl.grpo.rope import (
     NativeRoPEPositionEncoding,
     rl_position_encoding,
@@ -139,90 +137,3 @@ def test_rl_encoding_keeps_fixed_rope_adjustments():
     assert type(rl_position_encoding(adjusted)) is AdjustedPositionEncoding
     with pytest.raises(ValueError, match="rope_adjustments"):
         NativeRoPEPositionEncoding(linear)
-
-
-# --------------------------------------------------------------------------
-# grpo_step keeps the rollout width in every pass
-# --------------------------------------------------------------------------
-
-PROMPT_LEN = 8
-MAX_NEW_TOKENS = 24  # PROMPT_LEN + MAX_NEW_TOKENS = 32 > BLOCK_SIZE
-GROUP_SIZE = 2
-CACHE_LENGTH = 64  # no eviction, so decode and forward see the same keys
-
-
-def _model_with_caches(native: bool):
-    config = _config()
-    gpt_model = _model(config, native=native)
-    gpt_model.assign_kv_caches(
-        KVCacheFactory.create(
-            gpt_model=gpt_model,
-            name="lastrec-default",
-            max_batch_size=GROUP_SIZE,
-            cache_length=CACHE_LENGTH,
-            dtype=torch.float32,
-        )
-    )
-    return gpt_model, config
-
-
-def _run_step(gpt_model, config, **kwargs):
-    torch.manual_seed(3)
-    prompt_ids = torch.randint(0, config.vocab_size, (1, PROMPT_LEN))
-
-    def reward_fn(prompts, completions):
-        return completions.float().mean(dim=1)
-
-    torch.manual_seed(11)
-    return grpo_step(
-        gpt_model=gpt_model,
-        prompt_ids=prompt_ids,
-        reward_fn=reward_fn,
-        optimizer=torch.optim.SGD(gpt_model.parameters(), lr=0.0),
-        group_size=GROUP_SIZE,
-        max_new_tokens=MAX_NEW_TOKENS,
-        chunk_size=8,
-        temperature=1.0,
-        **kwargs,
-    )
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {},
-        {"dense_baseline": True},
-        {"rescore_old_logps": True},
-        {"grad_micro_batch": 1},
-    ],
-)
-def test_grpo_step_only_sets_rollout_width(kwargs):
-    """Rollout, rescoring and gradient pass run at the same width
-    `prompt_len + max_new_tokens`: the gradient model and the dense baseline
-    used to reset it to the input length, which changes a width-dependent
-    position encoding above block_size."""
-    gpt_model, config = _model_with_caches(native=False)
-    widths = []
-    orig = gpt_model.set_max_seq_length
-
-    def spy(value):
-        widths.append(int(value))
-        orig(value)
-
-    gpt_model.set_max_seq_length = spy
-    _run_step(gpt_model, config, **kwargs)
-    assert widths and set(widths) == {PROMPT_LEN + MAX_NEW_TOKENS}
-    assert int(gpt_model.max_seq_length.item()) == PROMPT_LEN + MAX_NEW_TOKENS
-
-
-@pytest.mark.parametrize("native", [False, True])
-def test_rescored_logps_match_rollout_beyond_block_size(native):
-    """With rescore_old_logps, the forward log-probs equal the sampling
-    log-probs even when prompt + completion exceed block_size, under both
-    encodings: every pass uses the same RoPE."""
-    gpt_model, config = _model_with_caches(native=native)
-    metrics = _run_step(gpt_model, config, rescore_old_logps=True)
-    assert metrics["completion_len"] + PROMPT_LEN > BLOCK_SIZE
-    # Measured: ~1e-7 now; 1.6e-5 for native=False with the old rescoring,
-    # which reset the width to the input length
-    assert metrics["logp_skew_decode_vs_forward"] < 1e-6

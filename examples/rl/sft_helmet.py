@@ -48,6 +48,8 @@ from litgpt.utils import (
 sys.path.insert(0, str(Path(__file__).parent))
 from grpo_helmet import evaluate, targets_of  # noqa: E402
 
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.finetune.utils import load_checkpoint
 from keys_values.rl.runtime import SingleDevice
 from keys_values.config import Config
@@ -57,6 +59,8 @@ from keys_values.head_model import CrossEntropyOnLogits
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.kvcache.gradient.main import LongContextGradientModel
 from keys_values.model import GPT
+from keys_values.rl.grpo.attention import gradient_train_cache_kwargs
+from keys_values.rl.grpo.loop import create_rollout_inference
 from keys_values.utils import VerbosityLevels
 
 
@@ -85,14 +89,15 @@ def main() -> None:
     p.add_argument("--n-train", type=int, default=512)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out-dir", default="runs/sft_helmet")
-    p.add_argument("--disable-flashinfer", action="store_true")
+    p.add_argument(
+        "--disable-flashinfer",
+        action="store_true",
+        help="Do not use the FlashInfer kernels (SDPAArgs(flashinfer_attention="
+        "False)), e.g. for GQA group sizes they reject; H2O chunks then use "
+        "the 2x FlexAttention baseline on CUDA.",
+    )
     p.add_argument("--access-token", default=None)
     args = p.parse_args()
-
-    if args.disable_flashinfer:
-        from keys_values.attention import flashinfer_ops
-
-        flashinfer_ops._available = False
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -144,16 +149,43 @@ def main() -> None:
     )
 
     check_valid_checkpoint_dir(checkpoint_dir)
-    with fabric.init_module(empty_init=True):
-        gpt_model = GPT(config)
-    load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
-    gpt_model.to(fabric.device)
     cache_kwargs = {}
     if (
         args.kv_cache_name.startswith(("h2o", "qh2o"))
         and "orig" not in args.kv_cache_name
     ):
         cache_kwargs["grace_period"] = cache_length // 16
+    # Attention as finetune and eval configure it: _sdpa_mode picks PyTorch
+    # SDPA for prefill, FlashInfer for chunks that need attention weights and
+    # FlexAttention otherwise; the fast single-token graph runs FlexAttention
+    # with these kv_lens. Also updates `cache_kwargs`: the caches build
+    # their own MHA.
+    mha_kwargs = get_mha_and_cache_kwargs(
+        attention_forward_temp_size_gb=None,
+        config=config,
+        kv_cache=KVCacheArgs(
+            name=args.kv_cache_name,
+            cache_length=cache_length,
+            chunk_size=args.chunk_size,
+            cache_kwargs=cache_kwargs,
+        ),
+        sdpa=SDPAArgs(
+            flex_attention=fabric.device.type == "cuda",  # Flex needs CUDA
+            flex_extend_kv=False,
+            flashinfer_attention=not args.disable_flashinfer,
+        ),
+        yarn_rope=False,
+        devices=1,
+    )
+    # Gradient cells: FlexAttention on CUDA with their own kv_lens=None args
+    # (they must not inherit the MHA's kv_lens)
+    train_cache_kwargs = gradient_train_cache_kwargs(
+        chunk_size=args.chunk_size, device=fabric.device
+    )
+    with fabric.init_module(empty_init=True):
+        gpt_model = GPT(config, **mha_kwargs)
+    load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
+    gpt_model.to(fabric.device)
     gpt_model.assign_kv_caches(
         KVCacheFactory.create(
             gpt_model=gpt_model,
@@ -173,7 +205,8 @@ def main() -> None:
         if kvc is not None
     ]
     chunk_size = max(min([args.chunk_size] + caps), 1)
-
+    # One eval inference object for the run (per-token generation)
+    eval_inference = create_rollout_inference(gpt_model, chunk_size)
     acc0 = evaluate(
         gpt_model,
         eval_records,
@@ -182,7 +215,7 @@ def main() -> None:
         pad_id,
         eos_id,
         args.max_new_tokens,
-        chunk_size,
+        eval_inference,
         fabric,
     )
     print(f"step 0 | eval_acc {acc0:.3f}", flush=True)
@@ -208,6 +241,7 @@ def main() -> None:
                 layers_per_cell=args.layers_per_cell,
                 chunk_size=chunk_size,
                 verbose=VerbosityLevels.NONE,
+                train_cache_kwargs=train_cache_kwargs,
             )
             grad_model.train()
             loss = grad_model(full[:, :-1], tgt, scale_factor=1.0 / K)
@@ -229,7 +263,7 @@ def main() -> None:
                 pad_id,
                 eos_id,
                 args.max_new_tokens,
-                chunk_size,
+                eval_inference,
                 fabric,
             )
         with metrics_path.open("a") as f:

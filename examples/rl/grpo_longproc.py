@@ -54,29 +54,29 @@ from litgpt.utils import (
     check_valid_checkpoint_dir,
 )
 
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.finetune.utils import load_checkpoint
 from keys_values.rl.runtime import SingleDevice
 from keys_values.config import Config
 from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.kvcache.factory import KVCacheFactory
-from keys_values.generate.fast_infer import create_single_token_inference
-from keys_values.long_context import LongContextInferenceModel
 from keys_values.lora import (
     GPT as GPTLoRA,
     Config as ConfigLoRA,
     mark_only_lora_as_trainable,
 )
 from keys_values.model import GPT
-from keys_values.rl.grpo.attention import (
-    ATTN_BACKENDS,
-    attention_mha_kwargs,
-    gradient_train_cache_kwargs,
-)
-from keys_values.rl.grpo.loop import grpo_step, has_signal
+from keys_values.rl.grpo.attention import gradient_train_cache_kwargs
+from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step, has_signal
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.rl.grpo.rollout_dump import RolloutDumper
 from keys_values.rl.grpo.rope import rl_position_encoding
-from keys_values.utils import VerbosityLevels
+
+# Qwen3 non-thinking mode: what Qwen3's chat template appends to the assistant
+# turn with enable_thinking=False (litgpt's Qwen3 prompt style ends at
+# "<|im_start|>assistant\n", so the model would open a <think> block first).
+NO_THINK_SUFFIX = "<think>\n\n</think>\n\n"
 
 # Primary metric per task family: the scalar the evaluator returns that we
 # use as the reward (and eval score). Verified against each evaluator's
@@ -177,18 +177,6 @@ def main() -> None:
     )
     p.add_argument("--chunk-size", type=int, default=1024)
     p.add_argument(
-        "--attn",
-        default="auto",
-        choices=ATTN_BACKENDS,
-        help="Attention backend. auto: FlashInfer decode if built, else "
-        "FlexAttention decode with kv_lens padding (bounded compiles), and "
-        "FlexAttention in the gradient cells on CUDA (C-long queries, no "
-        "K^2/C memory term); flex: FlexAttention everywhere, decode with "
-        "kv_lens padding; eager: eager decode and query-padded PyTorch SDPA "
-        "in the gradient cells (the pre-Flex path, A/B baseline). "
-        "--disable-flashinfer maps auto to eager.",
-    )
-    p.add_argument(
         "--backward-tmp-gb",
         type=float,
         default=2.0,
@@ -230,13 +218,6 @@ def main() -> None:
     )
     p.add_argument("--layers-per-cell", type=int, default=1)
     p.add_argument(
-        "--evict-every",
-        type=int,
-        default=1,
-        help="Block eviction for H2O caches: rank slots once per "
-        "B decoded tokens instead of every token (1 = off).",
-    )
-    p.add_argument(
         "--temperature",
         type=float,
         default=0.7,
@@ -268,7 +249,35 @@ def main() -> None:
         action="store_true",
         help="Base-model probe: score n-eval records, no training.",
     )
-    p.add_argument("--disable-flashinfer", action="store_true")
+    p.add_argument(
+        "--disable-flashinfer",
+        action="store_true",
+        help="Do not use the FlashInfer kernels (SDPAArgs(flashinfer_attention="
+        "False)), e.g. for GQA group sizes they reject; H2O chunks then use "
+        "the 2x FlexAttention baseline on CUDA.",
+    )
+    p.add_argument(
+        "--fast-generate-chunk-size",
+        type=int,
+        default=0,
+        help="0 (default): per-token generation. N > 0: fast single-token "
+        "inference: tokens are generated in chunks of N by one compiled graph "
+        "(FlexAttention with kv_lens on CUDA), and the caches and eviction "
+        "decisions are updated once per chunk, so outputs can differ slightly "
+        "from per-token eviction. The run keeps one inference object for "
+        "training rollouts and one for eval; each holds a replica of the KV "
+        "caches (see docs/rl/RUNNING_RL.md for memory).",
+    )
+    p.add_argument(
+        "--fast-reset-after-step",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="With --fast-generate-chunk-size > 0: reset() the rollout "
+        "inference object after every optimizer step, and the eval object "
+        "before an eval that follows one, so the compiled graph is rebuilt "
+        "for the new weights (each reset recompiles it). On by default; "
+        "--no-fast-reset-after-step keeps the graphs.",
+    )
     p.add_argument("--access-token", default=None)
     p.add_argument(
         "--dump-rollouts",
@@ -278,12 +287,22 @@ def main() -> None:
         "step, with gold output and reward, to <out-dir>/rollouts.jsonl "
         "(each cut to 2000 chars). 0 = off.",
     )
+    p.add_argument(
+        "--no-think",
+        action="store_true",
+        help="Qwen3 non-thinking mode: append an empty <think></think> block "
+        "to the assistant turn (Qwen3's enable_thinking=False), in training "
+        "and eval, so the output budget goes to the structured answer.",
+    )
+    p.add_argument(
+        "--grad-micro-batch",
+        type=int,
+        default=None,
+        help="Sequences per chunked backward pass (default: whole group in "
+        "one pass). Exact; divides the gradient-phase peak by about "
+        "G / M. See grpo_rlvr.py --grad-micro-batch.",
+    )
     args = p.parse_args()
-
-    if args.disable_flashinfer:
-        from keys_values.attention import flashinfer_ops
-
-        flashinfer_ops._available = False
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
@@ -340,34 +359,49 @@ def main() -> None:
     )
 
     check_valid_checkpoint_dir(checkpoint_dir)
-    # Attention backend. Must reach both the model and the caches (the caches
-    # build their own MHA, and the gradient cells reuse kv_cache.mha).
-    attn_backend = (
-        "eager" if args.disable_flashinfer and args.attn == "auto" else args.attn
+    cache_kwargs = {}
+    if (
+        args.kv_cache_name.startswith(("h2o", "qh2o"))
+        and "orig" not in args.kv_cache_name
+    ):
+        cache_kwargs["grace_period"] = args.cache_length // 16
+    # Attention as finetune and eval configure it: _sdpa_mode picks PyTorch
+    # SDPA for prefill, FlashInfer for chunks that need attention weights and
+    # FlexAttention otherwise; the fast single-token graph runs FlexAttention
+    # with these kv_lens. Also updates `cache_kwargs`: the caches build
+    # their own MHA.
+    mha_kwargs = get_mha_and_cache_kwargs(
+        attention_forward_temp_size_gb=None,
+        config=config,
+        kv_cache=KVCacheArgs(
+            name=args.kv_cache_name,
+            cache_length=args.cache_length,
+            chunk_size=args.chunk_size,
+            cache_kwargs=cache_kwargs,
+        ),
+        sdpa=SDPAArgs(
+            flex_attention=fabric.device.type == "cuda",  # Flex needs CUDA
+            flex_extend_kv=False,
+            flashinfer_attention=not args.disable_flashinfer,
+        ),
+        yarn_rope=False,
+        devices=1,
     )
-    mha_kwargs = attention_mha_kwargs(
-        backend=attn_backend,
-        kv_cache_name=args.kv_cache_name,
-        chunk_size=args.chunk_size,
-        device=fabric.device,
-        cache_length=args.cache_length,
-    )
-    # Gradient cells only: FlexAttention under auto/flex (CUDA, own kv_lens=None
-    # args), query-padded SDPA under eager. Reaches TrainingAttnWeightsReplayCache
-    # via grpo_step; the decode MHAs above are not touched.
+    # Standard RoPE at every width (no linear interpolation beyond
+    # block_size), the same in rollout, gradient pass and eval. The model
+    # applies RoPE; the caches' MHA uses its encoding for the SDPA scale only.
+    mha_kwargs["pos_encoding"] = rl_position_encoding(config)
+    # Gradient cells only: FlexAttention on CUDA with their own kv_lens=None
+    # args (they must not inherit the MHA's kv_lens). Reaches
+    # TrainingAttnWeightsReplayCache via grpo_step.
     train_cache_kwargs = gradient_train_cache_kwargs(
-        backend=attn_backend,
-        chunk_size=args.chunk_size,
-        device=fabric.device,
+        chunk_size=args.chunk_size, device=fabric.device
     )
     with fabric.init_module(empty_init=True):
-        # Standard RoPE at every width (no linear interpolation beyond
-        # block_size), the same in rollout, gradient pass and eval
-        pos_encoding = rl_position_encoding(config)
         gpt_model = (
-            GPTLoRA(config, pos_encoding=pos_encoding, **mha_kwargs)
+            GPTLoRA(config, **mha_kwargs)
             if args.lora_r > 0
-            else GPT(config, pos_encoding=pos_encoding, **mha_kwargs)
+            else GPT(config, **mha_kwargs)
         )
     load_checkpoint(
         gpt_model, checkpoint_dir / LIT_MODEL_FNAME, strict=(args.lora_r == 0)
@@ -380,14 +414,6 @@ def main() -> None:
         )
     gpt_model.to(fabric.device)
 
-    cache_kwargs = dict(mha_kwargs)
-    if (
-        args.kv_cache_name.startswith(("h2o", "qh2o"))
-        and "orig" not in args.kv_cache_name
-    ):
-        cache_kwargs["grace_period"] = args.cache_length // 16
-    if args.evict_every > 1:
-        cache_kwargs["evict_every"] = args.evict_every
     gpt_model.assign_kv_caches(
         KVCacheFactory.create(
             gpt_model=gpt_model,
@@ -398,10 +424,25 @@ def main() -> None:
             cache_kwargs=cache_kwargs,
         )
     )
+    # One single-token inference object for training rollouts (batch
+    # group_size) and one for eval (batch 1), reused for the whole run: with
+    # --fast-generate-chunk-size > 0 each compiles its graph once (and after
+    # a reset), not once per step or record.
+    rollout_inference = create_rollout_inference(
+        gpt_model, args.chunk_size, args.fast_generate_chunk_size
+    )
+    eval_inference = create_rollout_inference(
+        gpt_model, args.chunk_size, args.fast_generate_chunk_size
+    )
+    # Set after an optimizer step (--fast-reset-after-step): reset the eval
+    # object before its next use
+    eval_inference_stale = False
 
     def encode(rec):
         ids = tokenizer.encode(
-            prompt_style.apply(rec["input_prompt"]), device=fabric.device
+            prompt_style.apply(rec["input_prompt"])
+            + (NO_THINK_SUFFIX if args.no_think else ""),
+            device=fabric.device,
         )
         return truncate_prompt(ids, args.truncate_prompt)
 
@@ -424,21 +465,17 @@ def main() -> None:
 
     @torch.no_grad()
     def eval_model(tag: str) -> float:
+        nonlocal eval_inference_stale
         gpt_model.eval()
+        if eval_inference_stale:
+            eval_inference.reset()
+            eval_inference_stale = False
         scores = []
         for rec in eval_records:
             ids = encode(rec).unsqueeze(0)
             gpt_model.set_max_seq_length(int(ids.shape[1]) + args.max_new_tokens)
-            inf = create_single_token_inference(
-                model=LongContextInferenceModel(
-                    gpt_model,
-                    head_model=None,
-                    chunk_size=args.chunk_size,
-                    verbose=VerbosityLevels.NONE,
-                )
-            )
             comp = generate_completions(
-                inference=inf,
+                inference=eval_inference,
                 prompt_ids=ids,
                 max_new_tokens=args.max_new_tokens,
                 temperature=1.0,
@@ -466,9 +503,8 @@ def main() -> None:
 
         optimizer = bnb.optim.PagedAdamW8bit(trainable, lr=args.lr)
 
-    eval_model("step 0")
     dumper = RolloutDumper(out_dir, args.dump_rollouts)
-    history = []
+    history = [{"step": 0, "eval": eval_model("step 0")}]
     for step in range(1, args.steps + 1):
         t0 = time.perf_counter()
         micro_metrics = []
@@ -534,7 +570,9 @@ def main() -> None:
                     grad_scale=1.0 / args.prompts_per_update,
                     backward_tmp_gb=args.backward_tmp_gb,
                     dense_baseline=args.dense_baseline,
+                    grad_micro_batch=args.grad_micro_batch,
                     train_cache_kwargs=train_cache_kwargs,
+                    inference=rollout_inference,
                 )
             )
         # No optimizer step without signal: the gradient is zero, but Adam's
@@ -542,6 +580,10 @@ def main() -> None:
         stepped = has_signal(micro_metrics)
         if stepped:
             optimizer.step()
+            if args.fast_reset_after_step:
+                # New weights: rebuild the compiled single-token graphs
+                rollout_inference.reset()
+                eval_inference_stale = True
         dumper.flush(step)
         mean_r = sum(m["mean_reward"] for m in micro_metrics) / len(micro_metrics)
         dt = time.perf_counter() - t0
@@ -557,10 +599,13 @@ def main() -> None:
             "spread": frac_spread,
             "sec": dt,
             "optimizer_step": int(stepped),
+            # Mean completion length (tokens) over this update's rollouts.
+            "mean_len": sum(m["mean_completion_tokens"] for m in micro_metrics)
+            / len(micro_metrics),
         }
         mem_msg = (
             f" | primary {mean_primary:.3f} fmt {mean_format:.2f}"
-            f" spread {frac_spread:.2f}"
+            f" spread {frac_spread:.2f} len {entry['mean_len']:.0f}"
         )
         for key in ("grad_peak_device_mib", "parked_peak_mib", "parked_peak_count"):
             if key in micro_metrics[0]:
@@ -586,9 +631,12 @@ def main() -> None:
                 # this filled worker disks and killed a whole batch of runs.
                 # Off by default; final.pt is always written.
                 torch.save(gpt_model.state_dict(), out_dir / f"step{step}.pt")
+        # Rewritten after every step so a killed run keeps its history.
+        with open(out_dir / "history.json", "w") as f:
+            json.dump(history, f, indent=2)
 
     torch.save(gpt_model.state_dict(), out_dir / "final.pt")
-    eval_model("final")
+    history.append({"step": args.steps, "eval": eval_model("final")})
     with open(out_dir / "history.json", "w") as f:
         json.dump(history, f, indent=2)
     print(f"done; artifacts in {out_dir}")

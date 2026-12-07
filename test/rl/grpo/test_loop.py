@@ -19,11 +19,27 @@ generation -> reward -> advantages -> old log-probs -> policy gradient ->
 optimizer step.
 """
 
+import gc
+import weakref
+
 import pytest
 import torch
 
+from keys_values.attention.flex_attention import FlexAttentionArgs
 from keys_values.config import Config
-from keys_values.rl.grpo.loop import compute_group_advantages, grpo_step, has_signal
+from keys_values.generate.fast_infer import FastSingleTokenInference
+from keys_values.generate.single_token import (
+    DefaultSingleTokenInference,
+    SingleTokenLongContextInference,
+)
+from keys_values.rl.grpo import loop as loop_module
+from keys_values.rl.grpo.loop import (
+    compute_group_advantages,
+    create_rollout_inference,
+    grpo_step,
+    has_signal,
+)
+from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.model import GPT
 
@@ -170,6 +186,202 @@ def test_grpo_step_multiple_iterations():
             top_k=1,
         )
         assert torch.isfinite(torch.tensor(metrics["loss"]))
+
+
+class _CountingInference(SingleTokenLongContextInference):
+    """Wraps an inference object and counts processed prompts."""
+
+    def __init__(self, inner: SingleTokenLongContextInference):
+        self._inner = inner
+        self.num_prompts = 0
+
+    @property
+    def model(self):
+        return self._inner.model
+
+    def process_prompt(self, prompt):
+        self.num_prompts += 1
+        return self._inner.process_prompt(prompt)
+
+    def inference_for_token(self, token_idx):
+        return self._inner.inference_for_token(token_idx)
+
+
+def test_grpo_step_reuses_given_inference(monkeypatch):
+    """
+    A driver creates one rollout inference object and passes it to every
+    step: grpo_step generates with it and does not create its own.
+    """
+    torch.manual_seed(2)
+    num_prompts, prompt_len, group_size = 1, 6, 4
+    gpt_model, config = _make_model_with_caches(num_prompts * group_size, 24)
+    prompt_ids = torch.randint(0, config.vocab_size, (num_prompts, prompt_len))
+    optimizer = torch.optim.SGD(gpt_model.parameters(), lr=0.01)
+    inference = _CountingInference(
+        create_rollout_inference(gpt_model, chunk_size=16, fast_generate_chunk_size=0)
+    )
+    assert isinstance(inference._inner, DefaultSingleTokenInference)
+    created = []
+    orig_create = loop_module.create_rollout_inference
+
+    def spy(*args, **kwargs):
+        created.append(1)
+        return orig_create(*args, **kwargs)
+
+    monkeypatch.setattr(loop_module, "create_rollout_inference", spy)
+    for _ in range(2):
+        metrics = grpo_step(
+            gpt_model=gpt_model,
+            prompt_ids=prompt_ids,
+            reward_fn=lambda p, c: c.float().mean(dim=1),
+            optimizer=optimizer,
+            group_size=group_size,
+            max_new_tokens=5,
+            chunk_size=16,
+            inference=inference,
+            # Ignored: the given object decides
+            fast_generate_chunk_size=4,
+        )
+        assert torch.isfinite(torch.tensor(metrics["loss"]))
+    assert inference.num_prompts == 2
+    assert not created
+
+
+def test_reused_fast_inference_after_reset_matches_fresh_object():
+    """
+    The drivers' pattern with --fast-generate-chunk-size > 0: one
+    FastSingleTokenInference for all rollouts, `reset()` after the optimizer
+    step (--fast-reset-after-step). After a step with a large learning rate,
+    greedy generation with the reused object equals generation with a fresh
+    one, i.e. it samples from the updated weights.
+
+    Single-threaded: on macOS the multi-threaded inductor CPU kernels of the
+    graph can hang (OpenMP), which is unrelated to the code under test.
+    """
+    torch.manual_seed(4)
+    num_prompts, prompt_len, group_size = 1, 6, 4
+    gpt_model, config = _make_model_with_caches(num_prompts * group_size, 16)
+    prompt_ids = torch.randint(0, config.vocab_size, (num_prompts, prompt_len))
+    optimizer = torch.optim.SGD(gpt_model.parameters(), lr=1.0)
+    max_new_tokens = 6
+
+    def greedy(inference):
+        gpt_model.eval()
+        gpt_model.set_max_seq_length(prompt_len + max_new_tokens)
+        return generate_completions(
+            inference=inference,
+            prompt_ids=prompt_ids.repeat(group_size, 1),
+            max_new_tokens=max_new_tokens,
+            top_k=1,
+            no_inference_mode=True,
+        )
+
+    num_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        inference = create_rollout_inference(
+            gpt_model, chunk_size=8, fast_generate_chunk_size=2
+        )
+        assert isinstance(inference, FastSingleTokenInference)
+        before = greedy(inference)
+        grpo_step(
+            gpt_model=gpt_model,
+            prompt_ids=prompt_ids,
+            reward_fn=lambda p, c: c.float().mean(dim=1),
+            optimizer=optimizer,
+            group_size=group_size,
+            max_new_tokens=max_new_tokens,
+            chunk_size=8,
+            inference=inference,
+        )
+        inference.reset()
+        reused = greedy(inference)
+        fresh = greedy(
+            create_rollout_inference(
+                gpt_model, chunk_size=8, fast_generate_chunk_size=2
+            )
+        )
+    finally:
+        torch.set_num_threads(num_threads)
+    assert torch.equal(reused, fresh)
+    # The step changed the policy (lr 1.0), so the check is not vacuous
+    assert not torch.equal(before, fresh)
+
+
+def test_create_rollout_inference_eager_graph_for_lse_flex_args():
+    """
+    The compiled graph rejects Flex args with `forward_return_lse` (the
+    attention-weights baseline without FlashInfer); the rollout object then
+    runs the graph with eager SDPA instead of failing.
+    """
+    for lse, expected in ((True, 2.0), (False, None)):
+        gpt_model, _ = _make_model_with_caches(2, 16)
+        for kvc in gpt_model.get_kv_caches():
+            kvc.mha.flexatt_args = FlexAttentionArgs(
+                q_lens=[1, 8, 16], kv_lens=[8, 16], forward_return_lse=lse
+            )
+        inference = create_rollout_inference(
+            gpt_model, chunk_size=16, fast_generate_chunk_size=4
+        )
+        assert isinstance(inference, FastSingleTokenInference)
+        assert inference._driver._eager_sdpa_tmp_array_limit_gb == expected
+
+
+def test_grpo_step_fast_inference_frees_replica_before_gradient(monkeypatch):
+    """
+    `fast_generate_chunk_size > 0` runs the rollout through the compiled
+    single-token graph. The object grpo_step creates for it (and so the
+    replica of the KV caches it holds) is gone before the gradient pass.
+
+    Single-threaded: on macOS the multi-threaded inductor CPU kernels of the
+    graph can hang (OpenMP), which is unrelated to the code under test.
+    """
+    torch.manual_seed(3)
+    num_prompts, prompt_len, group_size = 1, 6, 4
+    gpt_model, config = _make_model_with_caches(num_prompts * group_size, 16)
+    prompt_ids = torch.randint(0, config.vocab_size, (num_prompts, prompt_len))
+    optimizer = torch.optim.SGD(gpt_model.parameters(), lr=0.01)
+    refs = []
+    orig_create = loop_module.create_single_token_inference
+
+    def recording_create(*args, **kwargs):
+        inference = orig_create(*args, **kwargs)
+        refs.append((weakref.ref(inference), type(inference)))
+        return inference
+
+    alive_at_gradient = []
+    orig_grad_model = loop_module.LongContextGradientModel
+
+    class RecordingGradientModel(orig_grad_model):
+        def __init__(self, *args, **kwargs):
+            gc.collect()
+            alive_at_gradient.extend(r() is not None for r, _ in refs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(loop_module, "create_single_token_inference", recording_create)
+    monkeypatch.setattr(loop_module, "LongContextGradientModel", RecordingGradientModel)
+    before = [p.detach().clone() for p in gpt_model.parameters()]
+    num_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        metrics = grpo_step(
+            gpt_model=gpt_model,
+            prompt_ids=prompt_ids,
+            reward_fn=lambda p, c: c.float().mean(dim=1),
+            optimizer=optimizer,
+            group_size=group_size,
+            max_new_tokens=6,
+            chunk_size=8,
+            fast_generate_chunk_size=2,
+        )
+    finally:
+        torch.set_num_threads(num_threads)
+    assert [t for _, t in refs] == [FastSingleTokenInference]
+    assert alive_at_gradient == [False]
+    assert torch.isfinite(torch.tensor(metrics["loss"]))
+    assert metrics["completion_len"] == 6
+    after = list(gpt_model.parameters())
+    assert any(not torch.equal(b, a.detach()) for b, a in zip(before, after))
 
 
 def test_grpo_step_with_backward_tmp_limit():

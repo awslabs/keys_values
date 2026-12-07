@@ -55,9 +55,10 @@ reward falls back to string matching and the driver prints
 
 ### FlashInfer kernels (required for the H2O arm to be fast)
 
-The H2O cache needs per-slot attention weights during decode. Without the
-vendored FlashInfer extension it falls back to eager SDPA, which is several
-times slower. `build_ext.py` already targets sm_80 and sm_90, so on A100 no
+The H2O cache needs per-slot attention weights for every chunk and decoded
+token. Without the vendored FlashInfer extension these calls use the 2x
+FlexAttention baseline (two Flex passes, one of them for the weights),
+which is slower. `build_ext.py` already targets sm_80 and sm_90, so on A100 no
 patching is needed (our L40S workers had to add sm_89):
 
 ```bash
@@ -81,7 +82,8 @@ Why the pin: `flashinfer-python >= 0.6.10` headers use `cuda::fast_mod_div`
 The `.so` is gitignored and survives `git pull`; rebuild if anything under
 `keys_values/csrc/` changes. Build once per machine, before launching runs
 (concurrent builds corrupt the `.so`). If the import fails the driver still
-runs, with a loud warning and eager decode; do not use such a run for timing.
+runs, with a warning and the FlexAttention baseline for attention weights; do
+not use such a run for timing.
 
 ### Environment for every run
 
@@ -127,7 +129,9 @@ start two runs on one GPU: both OOM at model load.
 Output goes to `--out-dir`:
 
 - `job.log`: the redirected stdout/stderr: start-up lines (`math_verify`,
-  attention backend, `polaris: difficulty in [1, 2]/8 keeps 12415/53291`),
+  the attention configuration (`Using kv_lens = [...] for FlexAttention`,
+  `KV cache needs attention weights: Using FlashInfer kernel`),
+  `polaris: difficulty in [1, 2]/8 keeps 12415/53291`),
   one `step` line per optimizer update, and `[eval @ ...]` lines.
 - `history.json`: the same step and eval records as JSON, rewritten after
   every step, so a killed run keeps its history up to the last step.
@@ -154,9 +158,9 @@ step   70 | reward 0.812 | 3494.3s | len 11263 spread 0.75 overlong_frac 0.00 ra
   without `--overlong-penalty`.
 - `dev peak`: peak device memory of the gradient phase in GiB
   (`grad_peak_device_mib` in `history.json`). Use it to judge headroom.
-- `grad`: SDPA mode of the gradient cells: `flexattention` under
-  `--attn auto`, `qpadded-pytorch` under `--attn eager`. Absent on the dense
-  arm (`--dense-baseline` does not use the chunked cells).
+- `grad`: SDPA mode of the gradient cells: `flexattention` on CUDA,
+  `qpadded-pytorch` on CPU. Absent on the dense arm (`--dense-baseline` does
+  not use the chunked cells).
 
 An eval line, one per eval set:
 
@@ -169,6 +173,33 @@ top-p 0.95; `truncated` is the fraction of samples that ran out of budget
 inside `<think>`. Eval is slow: one AIME set (n=30) at a 32k cutoff takes
 several hours, which is why the recipe below evaluates every 100 steps and
 skips the step-0 eval.
+
+Eval sets (`--eval-sets`, comma-separated; default
+`math500,aime24,aime25,amc23`, the Sparrow protocol). All are public Hub
+datasets. `--n-eval N` takes the same seeded random subset of N problems
+for every set.
+
+| Name | Hub dataset (config, split) | Problems |
+|---|---|---|
+| `math500` | `HuggingFaceH4/MATH-500` (test) | 500 |
+| `aime24` | `HuggingFaceH4/aime_2024` (train) | 30 |
+| `aime25` | `yentinglin/aime_2025` (default, train) | 30 |
+| `amc23` | `math-ai/amc23` (test) | 40 |
+| `aime26` | `MathArena/aime_2026` (default, train) | 30 |
+| `hmmt25` | `MathArena/hmmt_feb_2025` (default, train), HMMT February 2025 | 30 |
+| `olympiadbench` | `Hothan/OlympiadBench` (`OE_TO_maths_en_COMP`, train) | 581 of 674 |
+| `minerva` | `math-ai/minervamath` (default, test), Minerva Math / OCWCourses | 272 |
+
+`olympiadbench` keeps only the problems with a single final answer
+(`is_multiple_answer` false); the 93 multi-answer problems are dropped
+because the reward scores one boxed answer. `minerva` gold answers in Python
+float notation (`4.5e33`, 58 rows) are rewritten as `4.5 \times 10^{33}`,
+because math-verify parses `4.5e33` as 4.5·e·33. Every gold answer of the
+new sets parses with math-verify and its boxed form scores 1.0. For a few
+the parse does not cover the whole string (`minerva` 9 of 272, e.g.
+`np.arcsin(10/13)` or a trailing unit as in `\frac{37}{4} m`;
+`olympiadbench` 5 of 581, e.g. `t(0,4]`); those rows are kept, but an
+equivalent answer written differently from the gold may be scored 0.
 
 ## 3. The current recipe ("aa3z32k") and its arms
 
@@ -228,9 +259,9 @@ eval passes is one to two weeks per run; A100s should be somewhat faster.
   gradient phase scales with the batch, so M=2 or M=1 divides the peak by
   about G/M. Exact (same gradients and loss as one pass), only slower. This is
   what made K=16384 and K=32768 fit a 44 GiB GPU for 1.7B.
-- `--chunk-size C`: query chunk of prefill and of the gradient cells. Under
-  `--attn auto` the cells run FlexAttention with C-long queries and C only
-  trades compile shapes against per-chunk overhead. Under `--attn eager` the
+- `--chunk-size C`: query chunk of prefill and of the gradient cells. On
+  CUDA the cells run FlexAttention with C-long queries, and C only trades
+  compile shapes against per-chunk overhead. Without FlexAttention (CPU) the
   cells zero-pad the query to K and keep a K x K problem per chunk (a K^2/C
   memory term), so a smaller C there makes things *worse*. Keep 1024.
 - `--backward-tmp-gb` does not help: it bounds the temporary array of the
@@ -239,39 +270,98 @@ eval passes is one to two weeks per run; A100s should be somewhat faster.
 
 ### Speed lever: `--fast-generate-chunk-size`
 
-`--fast-generate-chunk-size N` (default 0 = off) switches rollouts and eval
-to the compiled single-token inference from upstream #182: tokens are
-generated in chunks of N with one compiled forward graph, and the cache
-policy (H2O eviction) runs once per chunk instead of every token. Outputs can
-differ slightly from per-token eviction; larger N is faster. The upstream
-README suggests 128. Not yet measured by us on GPU; the upstream author saw
-CUDA OOM with it on long HELMET eval (the compiled graph holds extra
-buffers), so watch `dev peak` and the first rollout. To A/B it, run 2 steps
-with and without the flag at the same `--seed` and compare step time,
-`dev peak`, rewards and lengths.
+`--fast-generate-chunk-size N` (default 0 = off) generates rollout and eval
+tokens with the library's fast single-token inference
+(`keys_values/generate/fast_infer.py`). Within a chunk of N tokens, one
+compiled graph computes each token on a replica of the KV caches. At the
+chunk boundary the N tokens run through the model as one chunk, which
+updates the real caches and the H2O scores and picks the slots for the next
+N tokens. Eviction therefore happens once per chunk, and outputs can differ
+slightly from per-token generation. On CUDA the graph runs FlexAttention
+with the `kv_lens` buckets of the attention configuration below (eager SDPA
+for an H2O cache without FlashInfer, whose Flex arguments the graph cannot
+use).
 
-### `--attn` semantics
+- One object per run: the driver creates one inference object for training
+  rollouts (batch `--group-size`) and one for eval (batch `--eval-samples`
+  in `grpo_rlvr.py`, 1 in the other drivers). Each compiles its graph on
+  first use and again when its batch size changes or it is reset. Every
+  compile calls `torch._dynamo.reset()`, which also drops the compiled
+  FlexAttention graphs of the gradient cells; they recompile in the next
+  gradient pass.
+- `--fast-reset-after-step` (on by default) resets the rollout object after
+  every optimizer step and the eval object before the next eval, so the
+  graph is rebuilt for the new weights once per step.
+  `--no-fast-reset-after-step` keeps the graphs. Use it only once a GPU
+  check has shown that a reused graph follows the updated weights (on CPU a
+  reused graph without the reset matched a fresh object).
+- Memory: the replica holds all layers' K and V padded to `--cache-length`,
+  as much as the KV cache itself (C), and more for quantized caches, since
+  the replica is dequantized. Steady state is 2C. While a chunk boundary
+  rebuilds the replica, the peak is about 3.5C (2.5C at the first boundary).
+  Neither object frees its replica (the library has no way to release it
+  yet; it is only reallocated when the same object initializes again), so
+  both replicas stay allocated through later rollouts, chunk boundaries and
+  gradient passes:
+  - the rollout object's replica, C, from the first rollout on;
+  - the eval object's replica, C x (eval batch / `--group-size`), from the
+    first eval on (step 0 runs one unless `--skip-initial-eval`). The eval
+    batch is `--eval-samples` (or `--final-eval-samples` for the final eval)
+    in `grpo_rlvr.py` and 1 in the other drivers. With groups of 8 that is
+    0.5C at `--eval-samples 4` and 2C at `--eval-samples 16`.
 
-- `auto` (default): FlashInfer decode if the extension is built; otherwise
-  FlexAttention decode with `kv_lens` padding (upstream #160: K/V are padded
-  to one of `num_kv_lens=4` buckets of `--cache-length`, so decode compiles
-  at most 4 graphs for dense and 8 for H2O instead of one per `kv_len`; a
-  one-line notice is printed and the first step spends several minutes
-  compiling). FlexAttention in the gradient cells either way. The padded
-  Flex decode has not been benchmarked against FlashInfer or eager
-  (`docs/DECODE_BENCH.md` only measured Flex *without* `kv_lens`, at 7-10
-  tok/s); build the extension for the fast path.
-- `eager`: eager decode and query-padded PyTorch SDPA in the cells, the
-  pre-Flex path kept as the A/B baseline. Slower, and far more memory at
-  K >= 16384.
-- `flex`: FlexAttention everywhere including decode, with the same `kv_lens`
-  padding as the `auto` fallback, even if FlashInfer is built. The gradient
-  cells use their own `kv_lens=None` Flex arguments under both `auto` and
-  `flex`.
-- `--disable-flashinfer` forces eager decode even if the extension is built
-  (and, with `--attn auto`, the eager cells too; it does not select Flex).
+  Add both to `dev peak`. At batch 8 with Qwen3-1.7B in bf16, C is 15 GB
+  for H2O 16384, 30 GB for H2O 32768, 31 GB for dense 33792 and 61 GB for
+  dense 66560. Only H2O 16384 fits on 80 GB, and only with a small eval
+  batch: at `--eval-samples 4` (the recipe above) the eval replica adds
+  7.5 GB to the 3.5C = 52 GB boundary peak; at `--eval-samples 16` it adds
+  30 GB and the run no longer fits. Keep the default 0 for the other arms,
+  and for H2O 16384 with avg@16 evals during training.
+- To A/B it, run 2 steps with and without the flag at the same `--seed` and
+  compare step time, `dev peak`, rewards and lengths.
+
+### Attention configuration
+
+The drivers configure attention the way `finetune` and the evaluation
+scripts do, with `get_mha_and_cache_kwargs`
+(`keys_values/finetune/longcontext_full.py`) and
+`SDPAArgs(flex_attention=<on CUDA>, flex_extend_kv=False,
+flashinfer_attention=not --disable-flashinfer)`. The MHA objects of the
+model and of the caches then pick the kernel per call
+(`MultiHeadSelfAttention._sdpa_mode`):
+
+- the first chunk of a prompt (prefill): PyTorch SDPA;
+- later chunks and single tokens that need attention weights (H2O):
+  FlashInfer if built, else the 2x FlexAttention baseline;
+- other chunks and single tokens (dense): FlexAttention, with K/V padded to
+  one of 4 `kv_lens` buckets of `--cache-length`, so at most 4 graphs per
+  query length are compiled;
+- the fast single-token graph (`--fast-generate-chunk-size N`):
+  FlexAttention with the same `kv_lens`;
+- the gradient cells: FlexAttention with their own arguments
+  (`keys_values/rl/grpo/attention.py`: `kv_lens=None`, query lengths
+  bucketed from `--chunk-size`), shown as `grad flexattention`.
+
+On CPU there is no FlexAttention: chunks use PyTorch or eager SDPA and the
+cells query-padded SDPA (`grad qpadded-pytorch`). `--disable-flashinfer`
+sets `flashinfer_attention=False`, e.g. for GQA group sizes FlashInfer
+rejects (issue #159). The first steps spend several minutes compiling
+FlexAttention graphs. `flex_extend_kv=False` is what the `finetune` CLI and
+the evaluation scripts pass: FlexAttention handles GQA itself, and expanding
+K/V would copy the whole replica per layer and token in the fast graph.
+
+`--attn` and `--evict-every` no longer exist: the library's configuration
+replaces the first, and the per-chunk eviction of the fast path replaces
+the second.
 
 ### Larger cutoffs and models (80 GB)
+
+- RoPE: the RL drivers build the model with standard RoPE at every width
+  (`keys_values/rl/grpo/rope.py`). The library default for Qwen3 (no
+  `rope_adjustments`, `block_size` 40960) divides every RoPE frequency by
+  `width / 40960` once prompt + `--max-new-tokens` exceeds 40960, which
+  changes the logits of short sequences too. Results at widths up to 40960
+  are bitwise unchanged; beyond it, positions are extrapolated.
 
 - Cutoff 49152 (48k) with K=24576, or 65536 (64k) with K=32768: change
   `--max-new-tokens` and `--cache-length`; keep `--grad-micro-batch 1`. For
@@ -422,16 +512,17 @@ run is still useful: `history.json` is rewritten after every step.
 ## 7. Known issues
 
 - **Upstream issue #159** (FlashInfer decode without attention weights
-  crashes for GQA group sizes outside {1,2,3,4,6,8}): hits the *dense* arm
-  for Qwen2.5-7B-Instruct (group 7) and Qwen2.5-14B/32B (group 5). Qwen3
-  1.7B/4B/8B have group 2 or 4 and are unaffected. H2O is never affected.
+  crashes for GQA group sizes outside {1,2,3,4,6,8}): hit the *dense* arm
+  for Qwen2.5-7B-Instruct (group 7) and Qwen2.5-14B/32B (group 5) under the
+  old `--attn auto`. With the current attention configuration the dense
+  calls on CUDA run FlexAttention, not FlashInfer. Qwen3 1.7B/4B/8B have
+  group 2 or 4 and are unaffected either way. H2O is never affected.
 - **Upstream issue #176**: `test/kvcache/test_h2o.py::test_token_pos_and_pos_log`
   fails deterministically in the CUDA fp16 case on `main`. Not caused by the
   RL code; our runs are bf16.
 - `test/attention/test_flex_attention.py::test_comparison_with_attn_weights`
   has two half-precision cases that miss the 3e-4 tolerance on GPU. Harmless;
-  the rest of the file passes and a 2-step `--attn auto` vs `--attn eager`
-  run gives the same rewards and lengths.
+  the rest of the file passes.
 - **Ubuntu `unattended-upgrades` + `needrestart` kills long jobs.** The daily
   upgrade runs `needrestart`, which restarts services whose libraries changed;
   we lost multi-day runs this way while training ran under a systemd unit.
@@ -443,3 +534,165 @@ run is still useful: `history.json` is rewritten after every step.
   the last step survives. `--save-intermediate` saves policy weights at each
   eval, and `--checkpoint <file> --eval-only` can score them, but training
   cannot be resumed from them.
+
+## 8. Long-context tasks: RULER QA and LongReason
+
+`examples/rl/grpo_longctx.py --task ruler_qa1|ruler_qa2|longreason` trains
+GRPO on two synthetic long-context benchmarks with verifiable rewards and a
+held-out eval. Data and rewards are in `keys_values/rl/longctx_tasks.py`.
+Flags, step line (`reward | sec | len spread overlong_frac raw | ctx | dev
+peak | grad`) and `history.json` follow `grpo_rlvr.py`; the model, cache and
+eval code follow `grpo_helmet.py`. `--eval-only` scores the base model (or
+`--checkpoint`) and writes `eval_base.json`.
+
+### Data sources and train/eval split
+
+- **RULER qa_1 / qa_2** (NVIDIA/RULER at commit `c3f5e3b`, the one
+  `keys_values/data/load_ruler_dev_eval.py` pins). The prompt is RULER's qa
+  template plus `" Answer:"` (`scripts/data/synthetic/constants.py`), with
+  `Document {i}:` paragraphs joined by blank lines. Generation ports
+  `read_squad`, `read_hotpotqa`, `generate_input_output` and the binary
+  search of `generate_samples` in `scripts/data/synthetic/qa.py`.
+  - qa_1: HF `rajpurkar/squad_v2`, config `squad_v2` (SQuAD 2.0, as RULER;
+    unanswerable questions dropped). The gold paragraph comes first, then the
+    other paragraphs of the same article, then random paragraphs.
+  - qa_2: HF `hotpotqa/hotpot_qa`, config `distractor`. Each question keeps
+    its 2 gold and 8 original distractor paragraphs, padded with random
+    paragraphs.
+  - Train prompts use the HF `train` split for both the questions and the
+    distractor pool; eval prompts use `validation` for both, in source order,
+    so the first N eval questions are RULER's first N samples. Train and eval
+    share no question. qa_1 also shares no paragraph (SQuAD's splits use
+    disjoint articles). qa_2 paragraphs overlap, because both HotpotQA splits
+    draw on the same Wikipedia: 41,016 of the 66,635 validation paragraphs
+    (62%) are also in the train pool, 6,599 of the 7,405 validation questions
+    (89%) have at least one gold paragraph there and 4,206 (57%) have both.
+    So qa_2 eval measures held-out questions, not unseen documents. The
+    training set is unbounded (`--n-train`, default 512). Validation pools:
+    5,928 answerable SQuAD questions, 7,405 HotpotQA questions.
+  - Two deviations from RULER: every example gets its own RNG for
+    distractor sampling and shuffling (RULER's fixed-seed shuffle puts the
+    gold paragraph at the same position in every sample, a shortcut a policy
+    could learn), and after RULER's "drop 10 documents until it fits" the
+    generator adds single documents back while the sample fits, so every
+    sample ends within about one paragraph of the target.
+  - Generation depends only on (task, split, length, question), not on
+    `--seed`, so dense and H2O arms see byte-identical prompts.
+- **LongReason** (arXiv 2501.15089): HF `lz1bytedance/LongReason`, revision
+  `2b080b6`, one split per length (`8k` ... `128k`, 794 questions each, the
+  same `example_idx` set in every split). The `prompt` field is used verbatim
+  (it asks for step-by-step analysis and a last line "The answer is X").
+  There is no training split: a question is held out iff
+  `sha256(example_idx) % 100 < 20`, which gives **145 eval / 649 train at
+  every length**, and all lengths of a question land on the same side.
+  `--n-train` defaults to the whole train split (649) for LongReason.
+
+### Lengths
+
+`--max-length 8k|16k|32k|64k|128k` (default 32k). RULER prompts are generated
+so that `tokens(prompt) + 32 <= 8192 * n` with the model tokenizer (RULER's
+definition, 32 = its QA generation budget); the chat template adds about 20
+tokens. LongReason split names are the paper's lengths; with the Qwen3
+tokenizer the prompts are shorter:
+
+| split | min | mean | max (Qwen3 tokens) |
+|---|---|---|---|
+| 16k | 11,063 | 11,929 | 12,498 |
+| 32k | 24,026 | 25,627 | 26,105 |
+| 64k | 51,476 | 53,041 | 53,781 |
+| 128k | 106,241 | 107,871 | 108,972 |
+
+Qwen3-1.7B's configured context is 40,960 tokens, so 64k and 128k inputs go
+beyond it (as in the HELMET nq 64k runs).
+
+### Rewards
+
+Thinking (`<think>...</think>`) is stripped before scoring; an unterminated
+think block scores 0.
+
+- RULER: RULER's qa metric `string_match_part`: 1 iff any reference answer
+  is contained in the output, case-insensitive (after RULER's
+  `postprocess_pred`). Eval also logs `em` (substring exact match) and `f1`
+  (unigram F1), max over references. A substring reward can be gamed by
+  listing candidates; the 32-token budget bounds this, watch eval em/f1.
+- LongReason: 1 iff the option letter equals the gold letter. The letter is
+  read after the last "the answer is" (case-insensitive; the paper reads the
+  first character after that phrase), with markup like `(C)`, `**C**`,
+  `$\boxed{C}$` allowed; fallbacks: last `\boxed{C}`, last `Answer: C`, an
+  output that is only a letter. Eval logs `parsed_frac`.
+
+`--max-new-tokens` defaults to 32 for RULER (RULER's budget, also the HELMET
+grid's) and 1024 for LongReason (the prompt asks for step-by-step analysis
+even with `--no-think`; the gold analyses are about 250 tokens). Watch
+`overlong_frac`; with thinking on, LongReason needs several thousand tokens.
+
+### Commands
+
+Run from the repo root. From a git worktree with the venv's editable install
+pointing elsewhere, prefix `PYTHONPATH=$PWD`. Grid conventions: H2O K about
+input/2; the dense arm uses `--cache-length 0`, which sizes the cache to the
+longest prompt + `--max-new-tokens` + 8 (dense needs cache >= input +
+max-new-tokens). On 80 GB, dense OOMed at HELMET nq 64k, so run dense/H2O
+pairs at 32k and H2O only at 64k, plus a 2-step dense OOM check.
+
+```bash
+COMMON="--device cuda --model Qwen/Qwen3-1.7B --no-think \
+  --group-size 8 --prompts-per-update 2 --adv-mode grpo \
+  --lr 5e-6 --optimizer paged_adamw8bit --chunk-size 1024 \
+  --fast-generate-chunk-size 0 --eval-every 100"
+RULER="$COMMON --n-eval 100"
+LR="$COMMON --task longreason --n-eval 145"
+```
+
+RULER qa_2 (HotpotQA) at 32k, dense vs H2O K=16384 (replace `ruler_qa2` by
+`ruler_qa1` for SQuAD):
+
+```bash
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 32k \
+  --steps 1500 --kv-cache-name dense-default --cache-length 0 \
+  --seed 0 --out-dir ~/runs/rulerqa2_32k_dense_s0
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 32k \
+  --steps 1500 --kv-cache-name h2o-default --cache-length 16384 \
+  --seed 0 --out-dir ~/runs/rulerqa2_32k_h2o16384_s0
+```
+
+RULER at 64k, H2O K=32768, and the dense OOM check:
+
+```bash
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 64k \
+  --steps 500 --kv-cache-name h2o-default --cache-length 32768 \
+  --grad-micro-batch 2 --seed 0 --out-dir ~/runs/rulerqa2_64k_h2o32768_s0
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 64k \
+  --steps 2 --kv-cache-name dense-default --cache-length 0 \
+  --grad-micro-batch 1 --seed 0 --out-dir ~/runs/rulerqa2_64k_densecheck
+```
+
+LongReason at 32k (prompts about 25.6k tokens, so K=12288 is about input/2),
+dense vs H2O:
+
+```bash
+python examples/rl/grpo_longctx.py $LR --max-length 32k --steps 500 \
+  --kv-cache-name dense-default --cache-length 0 \
+  --seed 0 --out-dir ~/runs/longreason_32k_dense_s0
+python examples/rl/grpo_longctx.py $LR --max-length 32k --steps 500 \
+  --kv-cache-name h2o-default --cache-length 12288 \
+  --seed 0 --out-dir ~/runs/longreason_32k_h2o12288_s0
+```
+
+LongReason at 64k (prompts about 53k tokens), H2O K=26624, and the dense OOM
+check (dense cache about 54.8k):
+
+```bash
+python examples/rl/grpo_longctx.py $LR --max-length 64k --steps 500 \
+  --kv-cache-name h2o-default --cache-length 26624 --grad-micro-batch 2 \
+  --seed 0 --out-dir ~/runs/longreason_64k_h2o26624_s0
+python examples/rl/grpo_longctx.py $LR --max-length 64k --steps 2 \
+  --kv-cache-name dense-default --cache-length 0 --grad-micro-batch 1 \
+  --seed 0 --out-dir ~/runs/longreason_64k_densecheck
+```
+
+Base-model reference numbers: add `--eval-only` (no training data is
+generated) to any of the commands above. Generating RULER prompts tokenizes
+each candidate prompt a few times: about 0.5 s per prompt at 32k and 1 s at
+64k on a laptop CPU, so the default 512 training prompts add about 4 min
+(32k) or 9 min (64k) before the step-0 eval.

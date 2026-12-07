@@ -210,7 +210,7 @@ driver has one code path.
 ## (c) What must not change
 
 - `grpo_step` numerics: no edit to `keys_values/rl/grpo/loop.py`.
-- `--grad-micro-batch`, `--attn auto` routing, `--dense-baseline`: untouched,
+- `--grad-micro-batch`, the attention configuration, `--dense-baseline`: untouched,
   they act inside each rank's `grpo_step` call.
 - The path without `--distributed`: `SingleDevice`, same loop, same RNG
   stream, same `optimizer_step=(micro == PPU-1)`. A run without the flag must
