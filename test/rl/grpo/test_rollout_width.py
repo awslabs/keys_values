@@ -26,6 +26,7 @@ from keys_values.config import Config
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.model import GPT
 from keys_values.rl.grpo.loop import grpo_step
+from keys_values.rl.grpo.rope import rl_position_encoding
 
 BLOCK_SIZE = 16
 PROMPT_LEN = 8
@@ -34,7 +35,7 @@ GROUP_SIZE = 2
 CACHE_LENGTH = 64  # no eviction, so decode and forward see the same keys
 
 
-def _model_with_caches(**gpt_kwargs):
+def _model_with_caches(native: bool = False):
     config = Config(
         block_size=BLOCK_SIZE,
         vocab_size=64,
@@ -48,6 +49,7 @@ def _model_with_caches(**gpt_kwargs):
     )
     torch.set_default_dtype(torch.float32)
     torch.manual_seed(0)
+    gpt_kwargs = {"pos_encoding": rl_position_encoding(config)} if native else {}
     with torch.device("cpu"):
         gpt_model = GPT(config, **gpt_kwargs)
         gpt_model.apply(gpt_model._init_weights)
@@ -112,14 +114,15 @@ def test_grpo_step_only_sets_rollout_width(kwargs):
     assert int(gpt_model.max_seq_length.item()) == PROMPT_LEN + MAX_NEW_TOKENS
 
 
-def test_rescored_logps_match_rollout_beyond_block_size():
+@pytest.mark.parametrize("native", [False, True])
+def test_rescored_logps_match_rollout_beyond_block_size(native):
     """With rescore_old_logps, the forward log-probs equal the sampling
-    log-probs even when prompt + completion exceed block_size under the
-    library's default (width-dependent) encoding: every pass uses the same
-    RoPE."""
-    gpt_model, config = _model_with_caches()
+    log-probs even when prompt + completion exceed block_size, under the
+    library's default (width-dependent) encoding and the RL encoding
+    (`rl_position_encoding`): every pass uses the same RoPE."""
+    gpt_model, config = _model_with_caches(native=native)
     metrics = _run_step(gpt_model, config, rescore_old_logps=True)
     assert metrics["completion_len"] + PROMPT_LEN > BLOCK_SIZE
-    # Measured: ~1e-7 now; 1.6e-5 with the old rescoring, which reset the
-    # width to the input length
+    # Measured: ~1e-7 now; 1.6e-5 for native=False with the old rescoring,
+    # which reset the width to the input length
     assert metrics["logp_skew_decode_vs_forward"] < 1e-6
