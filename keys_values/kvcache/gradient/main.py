@@ -1263,11 +1263,15 @@ class LongContextGradientModel(LongContextInferenceModel):
             )
         else:
             shard_on_device = self.gpt_model
+        if not self._use_new_code:
+            replay_logs_or_chunk_lens = self._replay_logs
+        else:
+            replay_logs_or_chunk_lens = self.chunk_sizes
         self.accumulator.run_head_model(
             gpt_model=shard_on_device,
             head_model=self.head_model,
             scale_factor=self._current_scale_factor,
-            replay_logs=self._replay_logs,
+            replay_logs_or_chunk_lens=replay_logs_or_chunk_lens,
             chunks_per_cell=self.chunks_per_cell,
             get_inputs_slice=partial(get_inputs_slice, layer_idx=self.config.n_layer),
             write_head_gradients_slice=write_head_gradients_slice,

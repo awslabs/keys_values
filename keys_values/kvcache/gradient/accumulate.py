@@ -325,11 +325,11 @@ class GradientAccumulator:
     ):
         if self._batch_size is None:
             raise IndexError("batch_size must be set")
-        old_code = isinstance(replay_logs_or_chunk_lens[0], KVCacheReplayLog_old)
+        use_new_code = not isinstance(replay_logs_or_chunk_lens[0], KVCacheReplayLog_old)
         CellComputation.check_args(
             self.config,
             self._hooks_for_cell_computation(),
-            replay_logs_or_chunk_lens if old_code else None,
+            None if use_new_code else replay_logs_or_chunk_lens,
             self._batch_size,
         )
         if len(chunks_per_cell) == 0:
@@ -341,7 +341,7 @@ class GradientAccumulator:
         self.chunks_per_cell = chunks_per_cell.copy()
         self.do_checkpointing = len(chunks_per_cell) > 1
         # Sets `self.seq_length`, `self.replay_logs` (copy)
-        if old_code:
+        if not use_new_code:
             chunk_lens = self._check_and_copy_replay_logs(
                 replay_logs_or_chunk_lens, chunks_per_cell
             )
@@ -1201,7 +1201,7 @@ class GradientAccumulator:
         gpt_model: GPT,
         head_model: HeadModel,
         scale_factor: float,
-        replay_logs: Optional[List[KVCacheReplayLog_old]],
+        replay_logs_or_chunk_lens: Union[List[KVCacheReplayLog_old], List[int]],
         chunks_per_cell: List[int],
         get_inputs_slice: GetInputSlice,
         write_head_gradients_slice: WriteOutputsSlice,
@@ -1226,9 +1226,9 @@ class GradientAccumulator:
                 :class:`keys_values.optimize.GPTShardOfBlocks`)
             head_model: Head model and loss function
             scale_factor: Scale factor the loss function is multiplied with
-            replay_logs: KV cache replay logs recorded during the initial
-                forward pass. Needed in calls of :meth:`run`, stored as
-                internal here. Only for old code (TODO: Remove with old code)
+            replay_logs_or_chunk_lens: KV cache replay logs recorded during the
+                initial forward pass (for old code); list of chunk lengths
+                (for new code). TODO: `chunk_lens` when old code removed!
             chunks_per_cell: List of number of chunks for each cell. Needed in
                 calls of :meth:`run`, stored as internal here.
             get_inputs_slice: Function `f(start, end)` which returns a slice
@@ -1246,23 +1246,12 @@ class GradientAccumulator:
             Loss function value. We use mean reduction over the sequence.
 
         """
-        use_new_code = use_new_kvcache_code(gpt_model.get_kv_caches()[0])
+        use_new_code = not isinstance(replay_logs_or_chunk_lens[0], KVCacheReplayLog_old)
         assert (
             self.replay_logs is None
         ), "Call 'run_input_embeddings' to end processing a batch"
         assert targets.ndim == 2
         num_output_tokens = targets.shape[1]
-        # For new code: Replay logs need not be passed, but are obtained
-        # from the caches
-        if replay_logs is not None:
-            if use_new_code:
-                raise ValueError("For new KVCache code, replay_logs must not be passed")
-            replay_logs_or_chunk_lens = replay_logs
-        else:
-            if not use_new_code:
-                raise ValueError("replay_logs must be given")
-            log0 = gpt_model.get_kv_caches()[0].policy.get_replay_log()
-            replay_logs_or_chunk_lens = [c.shape[-1] for c in get_chunks_from_log(log0)]
         # Initialize members which are needed for processing this batch
         self._batch_size = targets.shape[0]
         self._initialize_internal(
