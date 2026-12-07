@@ -445,7 +445,7 @@ def test_grpo_step_trains_lora_adapters():
         # Same path as the drivers' eval: inference model + greedy decode
         gpt_model.eval()
         ids = prompt_ids[:1]
-        gpt_model.max_seq_length = ids.shape[1] + max_new_tokens
+        gpt_model.set_max_seq_length(ids.shape[1] + max_new_tokens)
         inf = DefaultSingleTokenInference(
             LongContextInferenceModel(
                 gpt_model,
