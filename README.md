@@ -394,7 +394,8 @@ Single-token inference for token generation can be sped up by setting
   eviction decisions. In fact, they are taken for the whole chunk at the start.
   This is much the same as a given prompt is processed in chunks. Not using the
   cache policy for each step renders the compiled graph as simple as possible,
-  using the simplest SDPA kernel even for advanced policies like H2O.
+  using the simplest SDPA kernel even for advanced policies like H2O. Moreover,
+  the graph is completely on GPU, no transfers from CPU are needed.
 * Only when starting a new chunk, we update the KV caches properly and use their
   policies to make decisions for the next chunk.
 
@@ -421,9 +422,8 @@ from the default way of single token inference. Note:
 * By default, single token inference uses FlexAttention SDPA if it is available.
   But if `--eval.fast_generate_eager_sdpa_tmp_array_limit_gb 2` is set, we use
   eager SDPA for the single token inference instead. Here, "2" is the size of
-  temporary memory buffers for eager SDPA (in GB). Eager SDPA leads to a simpler
-  expression to be compiled. Since `q_len == 1` for single token inference,
-  FlexAttention has no speed advantage.
+  temporary memory buffers for eager SDPA (in GB). Eager SDPA leads to a somewhat
+  simpler expression to be compiled.
 
 
 ## Long Context Fine-tuning
