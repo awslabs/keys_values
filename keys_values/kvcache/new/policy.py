@@ -124,8 +124,7 @@ class DefaultKVCachePolicy(KVCachePolicy):
         chunk_idx = replay_log.chunk_idx(input_pos)
         if chunk_idx is None:
             raise ValueError(
-                f"input_pos = {input_pos} is not the start of a logged "
-                "chunk"
+                f"input_pos = {input_pos} is not the start of a logged " "chunk"
             )
         self._replay_log = replay_log
         self._replay_log_status = "play"
@@ -155,7 +154,9 @@ class DefaultKVCachePolicy(KVCachePolicy):
 
     def clone_for_replay(self, input_pos: int = 0) -> "KVCachePolicy":
         if self.replay_log_status != "record":
-            raise IndexError(f"replay_log_status = '{self.replay_log_status}', must be 'record'.")
+            raise IndexError(
+                f"replay_log_status = '{self.replay_log_status}', must be 'record'."
+            )
         replay_policy = self.clone()
         replay_policy._setup_for_replay(self._replay_log, input_pos)
         return replay_policy
@@ -225,7 +226,9 @@ class DefaultKVCachePolicy(KVCachePolicy):
         input_pos: int,
     ) -> PositionsNewEntriesType:
         if input_pos != self._input_pos:
-            raise ValueError(f"input_pos = {input_pos}, self._input_pos = {self._input_pos}: Must be the same")
+            raise ValueError(
+                f"input_pos = {input_pos}, self._input_pos = {self._input_pos}: Must be the same"
+            )
         if self._replay_log_status == "play":
             entry = self._validate_token_idx(token_idx)
             positions = entry.positions.to(device=query.device)

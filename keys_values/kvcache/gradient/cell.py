@@ -228,6 +228,7 @@ class CellComputation(nn.Module):
 
         # Only for old code:
         if replay_logs is not None:
+
             def chunks_equal(a: List[torch.Tensor], b: List[torch.Tensor]) -> bool:
                 return len(a) == len(b) and all(xa.equal(xb) for xa, xb in zip(a, b))
 
@@ -260,7 +261,9 @@ class CellComputation(nn.Module):
                     replay_log=replay_log,
                     **more_kwargs,
                 )
-                for replay_log, kwargs in zip(self.replay_logs, self._train_cache_kwargs)
+                for replay_log, kwargs in zip(
+                    self.replay_logs, self._train_cache_kwargs
+                )
             ]
         else:
             # New code: Replay policy cloned from the policy coming with
@@ -275,7 +278,7 @@ class CellComputation(nn.Module):
                         **kwargs,
                         first_chunk_idx=first_chunk_idx,
                         **more_kwargs,
-                    )
+                    ),
                 )
                 for kwargs, cache in zip(self._train_cache_kwargs, kv_caches)
             ]
@@ -393,7 +396,9 @@ class CellComputation(nn.Module):
 
             # Outer loop over chunks
             output_parts = cell_computation(
-                token_idxs=self._token_chunks[first_chunk_idx: (first_chunk_idx + num_chunks)],
+                token_idxs=self._token_chunks[
+                    first_chunk_idx : (first_chunk_idx + num_chunks)
+                ],
                 model_part=self.model_part,
                 get_inputs_slice=get_inputs_slice,
                 input_pos=self.get_input_pos(first_chunk_idx),

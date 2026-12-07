@@ -99,6 +99,15 @@ def is_index_1d(index: torch.Tensor) -> bool:
     )
 
 
+def check_index_1d(index: torch.Tensor) -> bool:
+    if is_index_1d(index):
+        return True
+    ndim = index.ndim
+    _slice = index[(0,) * (ndim - 1) + (slice(None),)]
+    shape = (1,) * (ndim - 1) + (-1,)
+    return (index == _slice.view(*shape)).all().item()
+
+
 def need_repeat_interleave(n_head: int, n_query_groups: int) -> bool:
     return n_query_groups < n_head and FUSED_SDPA_DOES_NOT_SUPPORT_ENABLE_GQA
 

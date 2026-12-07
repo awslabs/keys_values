@@ -138,7 +138,9 @@ class DefaultKVCacheDriver(KVCacheDriver):
         return_attn_weights: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.input_pos <= 0:
-            raise IndexError(f"input_pos = {self.input_pos}. Must be positive for forward")
+            raise IndexError(
+                f"input_pos = {self.input_pos}. Must be positive for forward"
+            )
         self.check_positions_for_forward(positions, key.shape[2])
         return self._prefill_or_forward_mha(
             query=query,

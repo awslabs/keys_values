@@ -342,7 +342,9 @@ class GradientAccumulator:
         self.do_checkpointing = len(chunks_per_cell) > 1
         # Sets `self.seq_length`, `self.replay_logs` (copy)
         if old_code:
-            chunk_lens = self._check_and_copy_replay_logs(replay_logs_or_chunk_lens, chunks_per_cell)
+            chunk_lens = self._check_and_copy_replay_logs(
+                replay_logs_or_chunk_lens, chunks_per_cell
+            )
         else:
             chunk_lens = replay_logs_or_chunk_lens
         self.seq_length = sum(chunk_lens)
@@ -593,7 +595,9 @@ class GradientAccumulator:
             else:
                 # New code
                 if not isinstance(kv_cache.driver, KVCacheDriverWithBuffers):
-                    raise TypeError(f"Layer {block_idx}: Cache must have driver of type KVCacheDriverWithBuffers")
+                    raise TypeError(
+                        f"Layer {block_idx}: Cache must have driver of type KVCacheDriverWithBuffers"
+                    )
                 # Clone the driver, plugging in `buffers` to be used in place of
                 # `driver.kv_buffers`
                 ir_cache = GenericKVCache(
@@ -788,9 +792,13 @@ class GradientAccumulator:
             cell = CellComputation(
                 model_part=model_part,
                 autograd_hooks=self._hooks_for_cell_computation(),
-                replay_logs=None if self.replay_logs is None else self.replay_logs[
-                    first_layer_idx : (first_layer_idx + num_layers)
-                ],
+                replay_logs=(
+                    None
+                    if self.replay_logs is None
+                    else self.replay_logs[
+                        first_layer_idx : (first_layer_idx + num_layers)
+                    ]
+                ),
                 batch_size=self._batch_size,
                 debug_tensors=self._debug_tensors,
                 **self._train_cache_kwargs,
@@ -1164,7 +1172,9 @@ class GradientAccumulator:
             raise ValueError(
                 f"input_ids.shape = {input_ids.shape}, must be 2D with latter size {self.seq_length}"
             )
-        assert self._batch_size is not None, "Call 'run_head_model' and 'run' for a new batch"
+        assert (
+            self._batch_size is not None
+        ), "Call 'run_head_model' and 'run' for a new batch"
         # We do gradient accumulation in chunks, which saves memory
         wte = gpt_model.transformer.wte
         if wte.weight.requires_grad:

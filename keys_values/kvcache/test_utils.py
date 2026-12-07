@@ -32,7 +32,8 @@ from keys_values.kvcache.new.basics import GenericKVCache
 from keys_values.kvcache.new.factory import KVCacheFactory as KVCacheFactory_new
 from keys_values.kvcache.test_shadow import (
     ShadowKVCacheFactory,
-    KVCacheReplayLog_oldornew, use_new_kvcache_code,
+    KVCacheReplayLog_oldornew,
+    use_new_kvcache_code,
 )
 from keys_values.model import GPT
 

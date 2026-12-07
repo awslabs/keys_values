@@ -577,15 +577,23 @@ class KVCacheDriver(torch.nn.Module):
             curr_pos = 0
             for i, (index, off, sz) in enumerate(positions):
                 if off != curr_pos:
-                    raise ValueError(f"Entry {i} in positions: off = {off}, must be {curr_pos}")
+                    raise ValueError(
+                        f"Entry {i} in positions: off = {off}, must be {curr_pos}"
+                    )
                 if index.ndim != 3 or index.shape[-1] != sz:
-                    raise ValueError(f"Entry {i} in positions: index.shape = {index.shape}, num = {sz}")
+                    raise ValueError(
+                        f"Entry {i} in positions: index.shape = {index.shape}, num = {sz}"
+                    )
                 curr_pos += sz
             if curr_pos != num:
-                raise ValueError(f"positions: Total length {curr_pos}, must be equal to {num}")
+                raise ValueError(
+                    f"positions: Total length {curr_pos}, must be equal to {num}"
+                )
         else:
             if positions.ndim != 3 or positions.shape[-1] < num:
-                raise ValueError(f"positions.shape = {positions.shape}: Must be 3D with final axis >= {num}")
+                raise ValueError(
+                    f"positions.shape = {positions.shape}: Must be 3D with final axis >= {num}"
+                )
 
 
 class GenericKVCache(KVCache):
@@ -660,7 +668,11 @@ class GenericKVCache(KVCache):
         else:
             # Forward: `input_pos > 0`
             positions = self.policy.forward(
-                query, key, value, token_idx, self.input_pos,
+                query,
+                key,
+                value,
+                token_idx,
+                self.input_pos,
             )
             requires_attn_weights = self.policy.requires_attn_weights()
             attn_outputs, attn_weights = self.driver.forward(

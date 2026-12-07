@@ -19,7 +19,7 @@ from keys_values.config import Config
 from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.h2o import VLengthInstantScoreMixin, REMOVE_ARG_NAMES
 from keys_values.kvcache.new.attn_weights import AttnWeightsKVCachePolicy
-from keys_values.kvcache.new.basics import KVCachePolicy, KVCacheReplayLog
+from keys_values.kvcache.new.basics import KVCachePolicy
 from keys_values.utils import bits_for_torch_dtype, bitsize_of
 
 

@@ -22,7 +22,7 @@ from keys_values.kvcache.qh2o import (
     DEFAULT_SCRATCH_BLOCKSIZE,
 )
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
-from keys_values.kvcache.new.basics import KVCachePolicy, KVCacheReplayLog
+from keys_values.kvcache.new.basics import KVCachePolicy
 from keys_values.kvcache.new.h2o import H2OKVCachePolicy
 
 

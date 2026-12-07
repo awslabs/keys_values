@@ -17,12 +17,7 @@ import torch
 
 from keys_values.config import Config
 from keys_values.kvcache.base import KVCacheParams
-from keys_values.kvcache.new.basics import (
-    KVCachePolicy,
-    KVCacheReplayLog,
-    KVCacheReplayLogStatus,
-    PositionsNewEntriesType,
-)
+from keys_values.kvcache.new.basics import PositionsNewEntriesType
 from keys_values.kvcache.new.policy import DefaultKVCachePolicy
 from keys_values.kvcache.attn_weights import (
     update_token_positions,
@@ -195,7 +190,9 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy):
         device = self._device_internal()
         is_replay = self.replay_log_status == "play"
         if self._use_initial_rule is None or (
-            not self._use_initial_rule and self.next_positions(num=1) is None
+            not is_replay
+            and not self._use_initial_rule
+            and self.next_positions(num=1) is None
         ):
             raise IndexError(
                 "Cache needs to be initialized with 'prefill' before being used"

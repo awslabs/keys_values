@@ -1404,6 +1404,13 @@ class CellComputationAutogradHooks(AutogradHooks):
                 if try_with_cast:
                     parg_delta = parg_delta.to(dtype=annot_dtype)
                 annot_delta = self._delta_for_annotation(annotation)
+                # DEBUG
+                if parg_delta.shape[-2] == 0:
+                    print(
+                        f"\n*** annot_delta = {annot_delta.shape}, parg_delta = {parg_delta.shape}"
+                    )
+                    print(annotation)
+                # END DEBUG
                 if torch.allclose(
                     annot_delta,
                     parg_delta,

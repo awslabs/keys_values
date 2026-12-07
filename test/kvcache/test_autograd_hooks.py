@@ -17,7 +17,7 @@ import torch
 import pytest
 
 from keys_values.config import Config
-from keys_values.kvcache.base import DefaultKVCacheReplayLog, KVCacheParams
+from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.gradient.autograd_hooks import (
     CellComputationAutogradHooks,
     PackArgumentAsAnnotation,

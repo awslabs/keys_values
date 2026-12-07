@@ -38,7 +38,7 @@ from keys_values.kvcache.gradient.annotation import (
 from keys_values.kvcache.new.basics import PositionsNewEntriesType
 from keys_values.kvcache.new.driver import DefaultKVCacheDriver
 from keys_values.tools.debug_utils import for_debug
-from keys_values.utils import expand_index, shape_to_tuple
+from keys_values.utils import expand_index, shape_to_tuple, check_index_1d
 
 
 class TrainingReplayKVCacheDriver(DefaultKVCacheDriver):
@@ -323,6 +323,9 @@ class TrainingReplayKVCacheDriver(DefaultKVCacheDriver):
         do_scatter = self.current_length >= self.cache_length
         if do_scatter:
             index_e = expand_index(index, head_size=self.head_size)
+            if extra_positions is not None:
+                assert check_index_1d(extra_positions)
+                extra_positions = extra_positions[0, 0, :]
             # Annotations of inputs, before new nodes are created
             self._create_node_before_creator(
                 kind="scatter-key",
