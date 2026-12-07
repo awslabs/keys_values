@@ -299,11 +299,24 @@ use).
   as much as the KV cache itself (C), and more for quantized caches, since
   the replica is dequantized. Steady state is 2C. While a chunk boundary
   rebuilds the replica, the peak is about 3.5C (2.5C at the first boundary).
-  The rollout object keeps its replica through the gradient pass (the
-  library has no way to release it yet), so add C to `dev peak`. At batch 8
-  with Qwen3-1.7B in bf16, C is 15 GB for H2O 16384, 30 GB for H2O 32768,
-  31 GB for dense 33792 and 61 GB for dense 66560. Only H2O 16384 fits on
-  80 GB; keep the default 0 for the other arms.
+  Neither object frees its replica (the library has no way to release it
+  yet; it is only reallocated when the same object initializes again), so
+  both replicas stay allocated through later rollouts, chunk boundaries and
+  gradient passes:
+  - the rollout object's replica, C, from the first rollout on;
+  - the eval object's replica, C x (eval batch / `--group-size`), from the
+    first eval on (step 0 runs one unless `--skip-initial-eval`). The eval
+    batch is `--eval-samples` (or `--final-eval-samples` for the final eval)
+    in `grpo_rlvr.py` and 1 in the other drivers. With groups of 8 that is
+    0.5C at `--eval-samples 4` and 2C at `--eval-samples 16`.
+
+  Add both to `dev peak`. At batch 8 with Qwen3-1.7B in bf16, C is 15 GB
+  for H2O 16384, 30 GB for H2O 32768, 31 GB for dense 33792 and 61 GB for
+  dense 66560. Only H2O 16384 fits on 80 GB, and only with a small eval
+  batch: at `--eval-samples 4` (the recipe above) the eval replica adds
+  7.5 GB to the 3.5C = 52 GB boundary peak; at `--eval-samples 16` it adds
+  30 GB and the run no longer fits. Keep the default 0 for the other arms,
+  and for H2O 16384 with avg@16 evals during training.
 - To A/B it, run 2 steps with and without the flag at the same `--seed` and
   compare step time, `dev peak`, rewards and lengths.
 
