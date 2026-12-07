@@ -98,13 +98,13 @@ def args_gradient_row_of_cells():
                     ([4, 10, 10, 12], tol_kwargs),  # CPU
                     ([4, 10, 10, 8, 12], tol_kwargs3),
                     ([8, 14, 14, 12], tol_kwargs),
-                    ([8, 14, 14, 12, 12], tol_kwargs2),
+                    ([8, 14, 14, 10, 12], tol_kwargs2),
                     ([8, 14, 14, 12], tol_kwargs),
-                    ([8, 14, 14, 12, 12], tol_kwargs2),
+                    ([8, 14, 14, 10, 12], tol_kwargs2),
                     ([16, 26, 26, 12], tol_kwargs),
-                    ([16, 26, 26, 16, 12], tol_kwargs3),
+                    ([16, 26, 26, 14, 12], tol_kwargs3),
                     ([16, 26, 26, 12], tol_kwargs),
-                    ([16, 26, 26, 16, 12], tol_kwargs3),
+                    ([16, 26, 26, 14, 12], tol_kwargs3),
                     ([0, 4, 4, 12], tol_kwargs),  # GPU
                     ([0, 4, 4, 4, 12], tol_kwargs3),
                     ([4, 8, 8, 12], tol_kwargs),
