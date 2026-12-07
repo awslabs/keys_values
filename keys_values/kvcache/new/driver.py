@@ -162,7 +162,8 @@ class DefaultKVCacheDriver(KVCacheDriver):
         token_positions: Optional[torch.Tensor] = None,
         return_attn_weights: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if self.input_pos == 0:
+        is_prefill = self.input_pos == 0
+        if is_prefill:
             self._prefill(key, value, token_idx)
             k_and_v = DefaultKeysAndValues(key, value)
         else:
@@ -180,6 +181,7 @@ class DefaultKVCacheDriver(KVCacheDriver):
             positions=positions,
             token_positions=token_positions,
             return_attn_weights=return_attn_weights,
+            is_prefill=is_prefill,
         )
         attn_outputs, attn_weights = self.mha(
             query=query,
@@ -202,7 +204,8 @@ class DefaultKVCacheDriver(KVCacheDriver):
         token_idx: torch.Tensor,
         positions: Optional[PositionsNewEntriesType],
         token_positions: Optional[torch.Tensor],
-        return_attn_weights,
+        return_attn_weights: bool,
+        is_prefill: bool,
     ) -> Dict[str, Any]:
         """
         Can be used in subclasses to provide additional keyword arguments for

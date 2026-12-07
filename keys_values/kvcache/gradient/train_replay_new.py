@@ -16,6 +16,7 @@ from functools import partial
 from typing import Optional, Tuple, Dict, Any
 
 import torch
+from pandas.core.dtypes.inference import is_re
 
 from keys_values.attention.base import (
     MultiHeadSelfAttention,
@@ -182,7 +183,8 @@ class TrainingReplayKVCacheDriver(DefaultKVCacheDriver):
         token_idx: torch.Tensor,
         positions: Optional[PositionsNewEntriesType],
         token_positions: Optional[torch.Tensor],
-        return_attn_weights,
+        return_attn_weights: bool,
+        is_prefill: bool,
     ) -> Dict[str, Any]:
         """
         This is called just before `self.mha(...)` in the superclass
@@ -193,7 +195,7 @@ class TrainingReplayKVCacheDriver(DefaultKVCacheDriver):
         - Calling `self._padded_query_annotation(query)`
 
         """
-        if self._node_annotations is not None:
+        if self._node_annotations is not None and not is_prefill:
             self._padded_query_annotation(query)
         if self._annotation_callback is not None:
             result = {"annotation_callback": self._annotation_callback}
@@ -402,6 +404,8 @@ class TrainingReplayKVCacheDriver(DefaultKVCacheDriver):
             shape = tuple(query.shape[:2]) + (kv_len, head_size)
             # Pick a delta which includes zeros and non-zeros
             delta_len = min(MAX_DELTA_TRANS_LENGTH, kv_len - q_len)
+            if delta_len <= 2:
+                return  # No padding in this case (e.g., prefill)
             num_nonzeros = min(delta_len - 2, q_len)
             num_zeros = delta_len - num_nonzeros
             delta = torch.cat(

@@ -1231,8 +1231,7 @@ class CellComputationAutogradHooks(AutogradHooks):
             # If there is a grace period, the unpacking is slightly more complex,
             # see header comment of :class:`CellComputationAutogradHooks`
             assert annotation.positions is not None  # Sanity check
-            num = annotation.delta.shape[2]
-            num2 = min(num, grace_period)
+            num2 = annotation.positions.shape[0]
             buff_cp = buffer.gather(2, annotation.index[:, :, :num2, :])
             positions = annotation.positions.view(1, 1, -1, 1).expand(
                 *buffer.shape[:2],
@@ -1404,13 +1403,6 @@ class CellComputationAutogradHooks(AutogradHooks):
                 if try_with_cast:
                     parg_delta = parg_delta.to(dtype=annot_dtype)
                 annot_delta = self._delta_for_annotation(annotation)
-                # DEBUG
-                if parg_delta.shape[-2] == 0:
-                    print(
-                        f"\n*** annot_delta = {annot_delta.shape}, parg_delta = {parg_delta.shape}"
-                    )
-                    print(annotation)
-                # END DEBUG
                 if torch.allclose(
                     annot_delta,
                     parg_delta,
@@ -1602,7 +1594,7 @@ class CellComputationAutogradHooks(AutogradHooks):
             assert (
                 q_len is not None and 0 < q_len <= x.shape[2]
             ), f"q_len={q_len}, x.shape[2]={x.shape[2]}"
-            return replace(annotation, delta=x[:, :, (-q_len):, :])
+            return replace(annotation, delta=x[:, :, (-q_len):, :].clone())
         elif annotation.is_scatter:
             index_len = (
                 None

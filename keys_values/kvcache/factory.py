@@ -19,6 +19,7 @@ import torch
 from keys_values.config import Config
 from keys_values.kvcache.attn_weights import AttnWeightsKVCache
 from keys_values.kvcache.base import KVCache, KVCacheParams
+from keys_values.kvcache.new.basics import GenericKVCache
 from keys_values.kvcache.basics import (
     KVCacheWithBuffers,
     DenseKVCache,
@@ -596,6 +597,8 @@ def get_grace_period(cache: KVCache) -> int:
     """
     if isinstance(cache, AttnWeightsKVCache):
         return cache.grace_period
+    elif isinstance(cache, GenericKVCache):
+        return getattr(cache.policy, "grace_period", 0)
     else:
         return 0
 

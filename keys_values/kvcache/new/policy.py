@@ -196,6 +196,9 @@ class DefaultKVCachePolicy(KVCachePolicy):
         self._validate_token_idx(token_idx)
         self._batch_size = token_idx.shape[0]
         self._input_pos = 0
+        # Reset replay log so each new sequence gets a fresh log
+        if self._replay_log_status == "record":
+            self._replay_log = KVCacheReplayLog()
         self._prefill(query, key, value, token_idx)
         self._append_to_replay_log(
             token_idx=token_idx.to(device=query.device),
@@ -231,7 +234,13 @@ class DefaultKVCachePolicy(KVCachePolicy):
             )
         if self._replay_log_status == "play":
             entry = self._validate_token_idx(token_idx)
-            positions = entry.positions.to(device=query.device)
+            if isinstance(entry.positions, list):
+                positions = [
+                    (pos.to(device=query.device), off, num)
+                    for pos, off, num in entry.positions
+                ]
+            else:
+                positions = entry.positions.to(device=query.device)
         else:
             positions = None
         positions = self._forward(

@@ -1070,7 +1070,8 @@ class LongContextInferenceModel(GPTAndHeadModel):
     ) -> torch.Tensor:
         # Ensure that all KV caches do not record replay logs
         for cache in self.gpt_model.get_kv_caches():
-            cache.switch_replay_logging(False)
+            if hasattr(cache, 'switch_replay_logging'):
+                cache.switch_replay_logging(False)
         if self.verbose is not VerbosityLevels.NONE:
             print(
                 f"\nForward pass over {len(self.chunk_sizes)} chunks, grouped into {len(self.chunks_per_cell)} cells (inference mode)"
