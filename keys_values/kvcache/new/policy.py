@@ -158,6 +158,8 @@ class DefaultKVCachePolicy(KVCachePolicy):
                 f"replay_log_status = '{self.replay_log_status}', must be 'record'."
             )
         replay_policy = self.clone()
+        if self.device is not None:
+            replay_policy.set_or_check_device(self.device)
         replay_policy._setup_for_replay(self._replay_log, input_pos)
         return replay_policy
 
