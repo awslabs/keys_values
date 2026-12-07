@@ -1108,7 +1108,7 @@ class GradientAccumulator:
             if self.replay_logs is not None:
                 log0 = self.replay_logs[0]
             else:
-                log0 = kv_caches_copy[0][1].get_replay_log()
+                log0 = kv_caches_copy[0][1].policy.get_replay_log()
             with torch.no_grad():
                 cell_computation(
                     token_idxs=get_chunks_from_log(log0),

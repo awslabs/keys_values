@@ -199,8 +199,12 @@ class QuantizedH2OKVCachePolicy(H2OKVCachePolicy):
         return _scores.view(*scores.shape)
 
     def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        kwargs = super()._base_kwargs_for_clone()
+        kwargs.pop("cache_length")
+        kwargs.pop("max_batch_size")
         return dict(
-            super()._base_kwargs_for_clone(),
+            kwargs,
+            kv_buffers=self.kv_buffers,
             combination_constant=self.combination_constant,
             scratch_blocksize=self._scratch_blocksize,
         )

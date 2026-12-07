@@ -306,7 +306,11 @@ def test_gradient_row_of_cells(
         ),
     )
     accumulator._batch_size = batch_size
-    accumulator._initialize_internal(replay_logs, chunks_per_cell)
+    if not use_new_kvc_code:
+        replay_logs_or_chunk_lens = replay_logs
+    else:
+        replay_logs_or_chunk_lens = replay_logs[0].chunk_lens()
+    accumulator._initialize_internal(replay_logs_or_chunk_lens, chunks_per_cell)
     if do_gradient_testing:
         # Replace KV cache checkpoint objects by such which do not quantize
         # the checkpoints. This allows for simple gradient testing
@@ -358,7 +362,7 @@ def test_gradient_row_of_cells(
     )
     accumulator_comp._batch_size = batch_size
     accumulator_comp._initialize_internal(
-        replay_logs,
+        replay_logs_or_chunk_lens,
         chunks_per_cell=[num_chunks],
     )
     gpt_model.zero_grad()

@@ -37,7 +37,10 @@ class KVCacheReplayLog:
         return self.entries[item]
 
     def __len__(self) -> int:
-        return sum(e.token_idx.shape[-1] for e in self.entries)
+        return sum(self.chunk_lens())
+
+    def chunk_lens(self) -> List[int]:
+        return [e.token_idx.shape[-1] for e in self.entries]
 
     @property
     def num_chunks(self) -> int:
