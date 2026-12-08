@@ -46,15 +46,15 @@ from longqa_task import build_dataset, left_pad  # noqa: E402
 from keys_values.config import Config
 from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.evaluation.metrics import sub_exact_match
-from keys_values.generate.fast_infer import create_single_token_inference
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.kvcache.factory import (
     KVCacheFactory,
     deallocate_kv_cache_buffers_of_model,
 )
-from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
+from keys_values.rl.grpo.loop import create_rollout_inference
 from keys_values.rl.grpo.rollout import generate_completions
-from keys_values.utils import VerbosityLevels
 
 
 @torch.no_grad()
@@ -72,6 +72,8 @@ def eval_accuracy(
     pad_id,
     eos_id,
     fabric,
+    disable_flashinfer,
+    config,
 ):
     deallocate_kv_cache_buffers_of_model(gpt_model)
     # H2O-family: protect the recently read tail (see issue #140 discussion).
@@ -79,6 +81,27 @@ def eval_accuracy(
         {"grace_period": cache_length // 16}
         if cache_name.startswith(("h2o", "qh2o")) and "orig" not in cache_name
         else {}
+    )
+    # Attention as finetune and eval configure it: _sdpa_mode picks PyTorch
+    # SDPA for prefill, FlashInfer for chunks that need attention weights and
+    # FlexAttention otherwise; the fast single-token graph runs FlexAttention
+    # with these kv_lens. Updates `ckw`: the caches build their own MHA.
+    get_mha_and_cache_kwargs(
+        attention_forward_temp_size_gb=None,
+        config=config,
+        kv_cache=KVCacheArgs(
+            name=cache_name,
+            cache_length=cache_length,
+            chunk_size=chunk_size,
+            cache_kwargs=ckw,
+        ),
+        sdpa=SDPAArgs(
+            flex_attention=fabric.device.type == "cuda",  # Flex needs CUDA
+            flex_extend_kv=False,
+            flashinfer_attention=not disable_flashinfer,
+        ),
+        yarn_rope=False,
+        devices=1,
     )
     gpt_model.assign_kv_caches(
         KVCacheFactory.create(
@@ -90,35 +113,17 @@ def eval_accuracy(
             cache_kwargs=ckw,
         )
     )
+    # One inference object per set of caches (it keeps the caches it was
+    # created with)
+    inference = create_rollout_inference(
+        gpt_model, chunk_size, fast_generate_chunk_size
+    )
     gpt_model.eval()
     correct, total, gen_lens = 0, 0, []
     for i in range(0, len(examples), batch_size):
         batch = examples[i : i + batch_size]
         prompt_ids = left_pad([e.prompt_ids for e in batch], pad_id).to(fabric.device)
         gpt_model.set_max_seq_length(int(prompt_ids.shape[1]) + max_new)
-        # A processing chunk cannot exceed the cache's forward capacity. Grace
-        # slots reserved by the eviction defaults reduce it (static bound:
-        # cache_length - grace; max_forward_length() needs a prefilled cache).
-        caps = [
-            kvc.cache_length
-            - (
-                getattr(kvc, "grace_period", 0)
-                or getattr(kvc, "init_grace_tokens", 0)
-                or 0
-            )
-            for kvc in gpt_model.get_kv_caches()
-            if kvc is not None
-        ]
-        eff_chunk = max(min([chunk_size] + caps), 1)
-        inference = create_single_token_inference(
-            model=LongContextInferenceModel(
-                gpt_model,
-                head_model=None,
-                chunk_size=eff_chunk,
-                verbose=VerbosityLevels.NONE,
-            ),
-            chunk_size=fast_generate_chunk_size,
-        )
         completions = generate_completions(
             inference=inference,
             prompt_ids=prompt_ids,
@@ -160,7 +165,17 @@ def main() -> None:
         "--fast-generate-chunk-size",
         type=int,
         default=0,
-        help="Use fast single token inference with this chunk size",
+        help="0 (default): per-token generation. N > 0: fast single-token "
+        "inference: tokens are generated in chunks of N by one compiled graph "
+        "(FlexAttention with kv_lens on CUDA). One inference object per "
+        "cache configuration.",
+    )
+    p.add_argument(
+        "--disable-flashinfer",
+        action="store_true",
+        help="Do not use the FlashInfer kernels (SDPAArgs(flashinfer_attention="
+        "False)), e.g. for GQA group sizes they reject; H2O chunks then use "
+        "the 2x FlexAttention baseline on CUDA.",
     )
     args = p.parse_args()
 
@@ -216,6 +231,8 @@ def main() -> None:
             pad_id,
             eos_id,
             fabric,
+            args.disable_flashinfer,
+            config,
         )
 
     for mode in task_modes:
