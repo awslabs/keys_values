@@ -258,7 +258,7 @@ class KVCachePolicy(torch.nn.Module):
         """
         return []
 
-    def clone(self) -> "KVCachePolicy":
+    def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         """
         Creates a copy of the current object. Note that the replay log must
         be copied as well (shallow copy).
@@ -271,6 +271,10 @@ class KVCachePolicy(torch.nn.Module):
         It is safe to use resulting objects on new sequences, but not
         in order to continue processing a sequence that was started with
         the current object.
+
+        Args:
+            copy_replay_log: If `False`, the replay log is not copied, and the
+                resulting object is as created from scratch
 
         """
         raise NotImplementedError
@@ -742,14 +746,14 @@ class GenericKVCache(KVCache):
         self.policy.set_seq_length(seq_length)
         self.driver.set_seq_length(seq_length)
 
-    def clone(self) -> "KVCache":
+    def clone(self, copy_replay_log: bool = True) -> "KVCache":
         """
         ATTENTION: See :meth:`KVCachePolicy.clone` comments for restrictions
         governing this method.
 
         """
         return GenericKVCache(
-            self.policy.clone(),
+            self.policy.clone(copy_replay_log),
             self.driver.clone(),
         )
 

@@ -344,11 +344,11 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
             range_is_prefix=self.range_is_prefix,
         )
 
-    def clone(self) -> KVCachePolicy:
+    def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         result = SmartInitialLastRecentlyInsertedKVCachePolicy(
             **self._base_kwargs_for_clone()
         )
-        if self._replay_log is not None:
+        if copy_replay_log and self._replay_log is not None:
             result._set_replay_log(self._replay_log)
         return result
 

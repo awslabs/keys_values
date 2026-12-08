@@ -176,9 +176,9 @@ class H2OKVCachePolicy(AttnWeightsKVCachePolicy):
             normalize_scores=self.normalize_scores,
         )
 
-    def clone(self) -> KVCachePolicy:
+    def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         result = H2OKVCachePolicy(**self._base_kwargs_for_clone())
-        if self._replay_log is not None:
+        if copy_replay_log and self._replay_log is not None:
             result._set_replay_log(self._replay_log)
         return result
 
@@ -304,9 +304,9 @@ class VLengthH2OKVCachePolicy(H2OKVCachePolicy, VLengthInstantScoreMixin):
     def get_v_norm(self) -> torch.Tensor:
         return self.v_norm[: self.batch_size, :, : self._current_length]
 
-    def clone(self) -> KVCachePolicy:
+    def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         result = VLengthH2OKVCachePolicy(**self._base_kwargs_for_clone())
-        if self._replay_log is not None:
+        if copy_replay_log and self._replay_log is not None:
             result._set_replay_log(self._replay_log)
         return result
 
@@ -390,9 +390,9 @@ class H2OOriginalKVCachePolicy(AttnWeightsKVCachePolicy):
             if k not in REMOVE_ARG_NAMES
         }
 
-    def clone(self) -> KVCachePolicy:
+    def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         result = H2OOriginalKVCachePolicy(**self._base_kwargs_for_clone())
-        if self._replay_log is not None:
+        if copy_replay_log and self._replay_log is not None:
             result._set_replay_log(self._replay_log)
         return result
 

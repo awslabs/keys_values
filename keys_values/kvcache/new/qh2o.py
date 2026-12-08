@@ -209,9 +209,9 @@ class QuantizedH2OKVCachePolicy(H2OKVCachePolicy):
             scratch_blocksize=self._scratch_blocksize,
         )
 
-    def clone(self) -> KVCachePolicy:
+    def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         result = QuantizedH2OKVCachePolicy(**self._base_kwargs_for_clone())
-        if self._replay_log is not None:
+        if copy_replay_log and self._replay_log is not None:
             result._set_replay_log(self._replay_log)
         return result
 
@@ -304,8 +304,8 @@ class QuantizedVLengthH2OKVCachePolicy(
     def get_v_norm(self) -> torch.Tensor:
         return self.v_norm[: self.batch_size, :, : self._current_length]
 
-    def clone(self) -> KVCachePolicy:
+    def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         result = QuantizedVLengthH2OKVCachePolicy(**self._base_kwargs_for_clone())
-        if self._replay_log is not None:
+        if copy_replay_log and self._replay_log is not None:
             result._set_replay_log(self._replay_log)
         return result

@@ -180,7 +180,7 @@ class DefaultKVCachePolicy(KVCachePolicy):
             )
         if self._replay_log.num_chunks == 0:
             raise IndexError("Cannot clone_for_replay with empty replay log")
-        replay_policy = self.clone()
+        replay_policy = self.clone(copy_replay_log=False)
         if self.device is not None:
             replay_policy.set_or_check_device(self.device)
         replay_policy._setup_for_replay(self._replay_log, input_pos)
@@ -374,9 +374,9 @@ class DenseKVCachePolicy(DefaultKVCachePolicy):
     def max_forward_length(self) -> int:
         return self.cache_length - self._input_pos
 
-    def clone(self) -> "KVCachePolicy":
+    def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         result = DenseKVCachePolicy(**self._base_kwargs_for_clone())
-        if self._replay_log is not None:
+        if copy_replay_log and self._replay_log is not None:
             result._set_replay_log(self._replay_log)
         return result
 
@@ -523,9 +523,9 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
             init_grace_tokens=self.init_grace_tokens,
         )
 
-    def clone(self) -> "KVCachePolicy":
+    def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         result = LastRecentlyInsertedKVCachePolicy(**self._base_kwargs_for_clone())
-        if self._replay_log is not None:
+        if copy_replay_log and self._replay_log is not None:
             result._set_replay_log(self._replay_log)
         return result
 
