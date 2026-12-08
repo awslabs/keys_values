@@ -500,3 +500,165 @@ run is still useful: `history.json` is rewritten after every step.
   the last step survives. `--save-intermediate` saves policy weights at each
   eval, and `--checkpoint <file> --eval-only` can score them, but training
   cannot be resumed from them.
+
+## 8. Long-context tasks: RULER QA and LongReason
+
+`examples/rl/grpo_longctx.py --task ruler_qa1|ruler_qa2|longreason` trains
+GRPO on two synthetic long-context benchmarks with verifiable rewards and a
+held-out eval. Data and rewards are in `keys_values/rl/longctx_tasks.py`.
+Flags, step line (`reward | sec | len spread overlong_frac raw | ctx | dev
+peak | grad`) and `history.json` follow `grpo_rlvr.py`; the model, cache and
+eval code follow `grpo_helmet.py`. `--eval-only` scores the base model (or
+`--checkpoint`) and writes `eval_base.json`.
+
+### Data sources and train/eval split
+
+- **RULER qa_1 / qa_2** (NVIDIA/RULER at commit `c3f5e3b`, the one
+  `keys_values/data/load_ruler_dev_eval.py` pins). The prompt is RULER's qa
+  template plus `" Answer:"` (`scripts/data/synthetic/constants.py`), with
+  `Document {i}:` paragraphs joined by blank lines. Generation ports
+  `read_squad`, `read_hotpotqa`, `generate_input_output` and the binary
+  search of `generate_samples` in `scripts/data/synthetic/qa.py`.
+  - qa_1: HF `rajpurkar/squad_v2`, config `squad_v2` (SQuAD 2.0, as RULER;
+    unanswerable questions dropped). The gold paragraph comes first, then the
+    other paragraphs of the same article, then random paragraphs.
+  - qa_2: HF `hotpotqa/hotpot_qa`, config `distractor`. Each question keeps
+    its 2 gold and 8 original distractor paragraphs, padded with random
+    paragraphs.
+  - Train prompts use the HF `train` split for both the questions and the
+    distractor pool; eval prompts use `validation` for both, in source order,
+    so the first N eval questions are RULER's first N samples. Train and eval
+    share no question. qa_1 also shares no paragraph (SQuAD's splits use
+    disjoint articles). qa_2 paragraphs overlap, because both HotpotQA splits
+    draw on the same Wikipedia: 41,016 of the 66,635 validation paragraphs
+    (62%) are also in the train pool, 6,599 of the 7,405 validation questions
+    (89%) have at least one gold paragraph there and 4,206 (57%) have both.
+    So qa_2 eval measures held-out questions, not unseen documents. The
+    training set is unbounded (`--n-train`, default 512). Validation pools:
+    5,928 answerable SQuAD questions, 7,405 HotpotQA questions.
+  - Two deviations from RULER: every example gets its own RNG for
+    distractor sampling and shuffling (RULER's fixed-seed shuffle puts the
+    gold paragraph at the same position in every sample, a shortcut a policy
+    could learn), and after RULER's "drop 10 documents until it fits" the
+    generator adds single documents back while the sample fits, so every
+    sample ends within about one paragraph of the target.
+  - Generation depends only on (task, split, length, question), not on
+    `--seed`, so dense and H2O arms see byte-identical prompts.
+- **LongReason** (arXiv 2501.15089): HF `lz1bytedance/LongReason`, revision
+  `2b080b6`, one split per length (`8k` ... `128k`, 794 questions each, the
+  same `example_idx` set in every split). The `prompt` field is used verbatim
+  (it asks for step-by-step analysis and a last line "The answer is X").
+  There is no training split: a question is held out iff
+  `sha256(example_idx) % 100 < 20`, which gives **145 eval / 649 train at
+  every length**, and all lengths of a question land on the same side.
+  `--n-train` defaults to the whole train split (649) for LongReason.
+
+### Lengths
+
+`--max-length 8k|16k|32k|64k|128k` (default 32k). RULER prompts are generated
+so that `tokens(prompt) + 32 <= 8192 * n` with the model tokenizer (RULER's
+definition, 32 = its QA generation budget); the chat template adds about 20
+tokens. LongReason split names are the paper's lengths; with the Qwen3
+tokenizer the prompts are shorter:
+
+| split | min | mean | max (Qwen3 tokens) |
+|---|---|---|---|
+| 16k | 11,063 | 11,929 | 12,498 |
+| 32k | 24,026 | 25,627 | 26,105 |
+| 64k | 51,476 | 53,041 | 53,781 |
+| 128k | 106,241 | 107,871 | 108,972 |
+
+Qwen3-1.7B's configured context is 40,960 tokens, so 64k and 128k inputs go
+beyond it (as in the HELMET nq 64k runs).
+
+### Rewards
+
+Thinking (`<think>...</think>`) is stripped before scoring; an unterminated
+think block scores 0.
+
+- RULER: RULER's qa metric `string_match_part`: 1 iff any reference answer
+  is contained in the output, case-insensitive (after RULER's
+  `postprocess_pred`). Eval also logs `em` (substring exact match) and `f1`
+  (unigram F1), max over references. A substring reward can be gamed by
+  listing candidates; the 32-token budget bounds this, watch eval em/f1.
+- LongReason: 1 iff the option letter equals the gold letter. The letter is
+  read after the last "the answer is" (case-insensitive; the paper reads the
+  first character after that phrase), with markup like `(C)`, `**C**`,
+  `$\boxed{C}$` allowed; fallbacks: last `\boxed{C}`, last `Answer: C`, an
+  output that is only a letter. Eval logs `parsed_frac`.
+
+`--max-new-tokens` defaults to 32 for RULER (RULER's budget, also the HELMET
+grid's) and 1024 for LongReason (the prompt asks for step-by-step analysis
+even with `--no-think`; the gold analyses are about 250 tokens). Watch
+`overlong_frac`; with thinking on, LongReason needs several thousand tokens.
+
+### Commands
+
+Run from the repo root. From a git worktree with the venv's editable install
+pointing elsewhere, prefix `PYTHONPATH=$PWD`. Grid conventions: H2O K about
+input/2; the dense arm uses `--cache-length 0`, which sizes the cache to the
+longest prompt + `--max-new-tokens` + 8 (dense needs cache >= input +
+max-new-tokens). On 80 GB, dense OOMed at HELMET nq 64k, so run dense/H2O
+pairs at 32k and H2O only at 64k, plus a 2-step dense OOM check.
+
+```bash
+COMMON="--device cuda --model Qwen/Qwen3-1.7B --no-think \
+  --group-size 8 --prompts-per-update 2 --adv-mode grpo \
+  --lr 5e-6 --optimizer paged_adamw8bit --chunk-size 1024 \
+  --fast-generate-chunk-size 0 --eval-every 100"
+RULER="$COMMON --n-eval 100"
+LR="$COMMON --task longreason --n-eval 145"
+```
+
+RULER qa_2 (HotpotQA) at 32k, dense vs H2O K=16384 (replace `ruler_qa2` by
+`ruler_qa1` for SQuAD):
+
+```bash
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 32k \
+  --steps 1500 --kv-cache-name dense-default --cache-length 0 \
+  --seed 0 --out-dir ~/runs/rulerqa2_32k_dense_s0
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 32k \
+  --steps 1500 --kv-cache-name h2o-default --cache-length 16384 \
+  --seed 0 --out-dir ~/runs/rulerqa2_32k_h2o16384_s0
+```
+
+RULER at 64k, H2O K=32768, and the dense OOM check:
+
+```bash
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 64k \
+  --steps 500 --kv-cache-name h2o-default --cache-length 32768 \
+  --grad-micro-batch 2 --seed 0 --out-dir ~/runs/rulerqa2_64k_h2o32768_s0
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 64k \
+  --steps 2 --kv-cache-name dense-default --cache-length 0 \
+  --grad-micro-batch 1 --seed 0 --out-dir ~/runs/rulerqa2_64k_densecheck
+```
+
+LongReason at 32k (prompts about 25.6k tokens, so K=12288 is about input/2),
+dense vs H2O:
+
+```bash
+python examples/rl/grpo_longctx.py $LR --max-length 32k --steps 500 \
+  --kv-cache-name dense-default --cache-length 0 \
+  --seed 0 --out-dir ~/runs/longreason_32k_dense_s0
+python examples/rl/grpo_longctx.py $LR --max-length 32k --steps 500 \
+  --kv-cache-name h2o-default --cache-length 12288 \
+  --seed 0 --out-dir ~/runs/longreason_32k_h2o12288_s0
+```
+
+LongReason at 64k (prompts about 53k tokens), H2O K=26624, and the dense OOM
+check (dense cache about 54.8k):
+
+```bash
+python examples/rl/grpo_longctx.py $LR --max-length 64k --steps 500 \
+  --kv-cache-name h2o-default --cache-length 26624 --grad-micro-batch 2 \
+  --seed 0 --out-dir ~/runs/longreason_64k_h2o26624_s0
+python examples/rl/grpo_longctx.py $LR --max-length 64k --steps 2 \
+  --kv-cache-name dense-default --cache-length 0 --grad-micro-batch 1 \
+  --seed 0 --out-dir ~/runs/longreason_64k_densecheck
+```
+
+Base-model reference numbers: add `--eval-only` (no training data is
+generated) to any of the commands above. Generating RULER prompts tokenizes
+each candidate prompt a few times: about 0.5 s per prompt at 32k and 1 s at
+64k on a laptop CPU, so the default 512 training prompts add about 4 min
+(32k) or 9 min (64k) before the step-0 eval.
