@@ -62,7 +62,7 @@ from keys_values.generate.single_token import SingleTokenLongContextInference
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.model import GPT
 from keys_values.rl.grpo.attention import gradient_train_cache_kwargs
-from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step
+from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step, has_signal
 from keys_values.rl.grpo.rollout import generate_completions
 
 
@@ -368,17 +368,24 @@ def main() -> None:
                     eos_token_id=eos_id,
                     pad_token_id=pad_id,
                     zero_grad=(k == 0),
-                    optimizer_step=(k == K - 1),
+                    # Stepped below, if the update has signal
+                    optimizer_step=False,
                     grad_scale=1.0 / K,
                     train_cache_kwargs=train_cache_kwargs,
                     inference=rollout_inference,
                 )
             )
             micro[-1]["prompt_len"] = int(prompt_ids.shape[1])
-        # New weights: drop the compiled single-token graphs, so they are
-        # rebuilt on next use (no-op for per-token generation)
-        rollout_inference.reset()
-        eval_inference.reset()
+        # No optimizer step without signal: every group had identical rewards,
+        # so the gradient is zero, but Adam's momentum would still move the
+        # weights.
+        stepped = has_signal(micro)
+        if stepped:
+            optimizer.step()
+            # New weights: drop the compiled single-token graphs, so they are
+            # rebuilt on next use (no-op for per-token generation)
+            rollout_inference.reset()
+            eval_inference.reset()
         m = {
             "step": step,
             "mean_reward": sum(x["mean_reward"] for x in micro) / K,
@@ -388,8 +395,9 @@ def main() -> None:
         }
         m["step_time_s"] = round(time.perf_counter() - t0, 2)
         # An update where every group has zero reward variance produces zero
-        # advantage -> no gradient. Track how often updates carry signal.
-        m["has_signal"] = int(any(x["advantage_std"] > 1e-6 for x in micro))
+        # advantage -> no gradient (and no optimizer step, see above). Track
+        # how often updates carry signal.
+        m["has_signal"] = int(stepped)
         n_signal += m["has_signal"]
         m["signal_rate"] = round(n_signal / step, 3)
         if step % args.eval_every == 0 or step == args.steps:

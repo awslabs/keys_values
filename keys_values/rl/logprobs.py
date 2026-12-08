@@ -157,6 +157,7 @@ def compute_logprobs(
     temperature: float = 1.0,
     compute_entropy: bool = False,
     verbose: VerbosityLevels = VerbosityLevels.SOME,
+    set_max_seq_length: bool = True,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Compute per-token log-probs via LongContextInferenceModel.
 
@@ -177,6 +178,10 @@ def compute_logprobs(
         cache_kwargs: Extra args for KV cache construction.
         temperature: Scales logits before softmax.
         compute_entropy: Whether to also return per-token entropy.
+        set_max_seq_length: If ``True`` (default), the model width is set to
+            the input length (see :class:`LongContextInferenceModel`). Pass
+            ``False`` to keep the current width, e.g. the rollout's, so a
+            width-dependent position encoding matches the sampling pass.
 
     Returns:
         Tuple of (log_probs, entropies).
@@ -208,6 +213,7 @@ def compute_logprobs(
         head_model=head,
         chunk_size=chunk_size,
         verbose=verbose,
+        set_max_seq_length=set_max_seq_length,
     )
 
     # Run the forward pass
