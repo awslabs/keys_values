@@ -157,6 +157,8 @@ class DefaultKVCachePolicy(KVCachePolicy):
             raise IndexError(
                 f"replay_log_status = '{self.replay_log_status}', must be 'record'."
             )
+        if self._replay_log.num_chunks == 0:
+            raise IndexError("Cannot clone_for_replay with empty replay log")
         replay_policy = self.clone()
         if self.device is not None:
             replay_policy.set_or_check_device(self.device)
