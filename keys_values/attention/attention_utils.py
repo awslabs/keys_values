@@ -129,6 +129,8 @@ def attention_compute_scores(
     # - key: (bs, nh_k, kv_len, hs)
     # - key_transposed: (bs, nh_k, hs, kv_len)
     q_per_kv = nh_q // nh_k
+    if not torch.compiler.is_compiling() and isinstance(scale_factor, torch.Tensor):
+        scale_factor = scale_factor.to(dtype=query.dtype, device=query.device)
     if query.numel() <= key.numel():
         key_transposed = key.mT
         arg1 = query * scale_factor
