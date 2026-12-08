@@ -543,7 +543,37 @@ def pytorch_scaled_dot_product_attention(
     if sdpa_kernels:
         if do_filter_kernels:
             sdpa_kernels = filter_sdpa_kernels(sdpa_kernels=sdpa_kernels, **kwargs)
-    if sdpa_kernels:
+    if annotation_callback is not None:
+        # Old code (SDPAFunction) ran SDPA inside a custom function's forward(),
+        # which executes in no_grad mode — flash attention never saved its output
+        # tensor as a pack arg because no_grad disables autograd tracking.
+        # SDPAFunction.setup_context only saved query, key, value explicitly via
+        # ctx.save_for_backward, which fired the pack hook with tensors already
+        # covered by annotations (ext-key, ext-value, padded-query).
+        #
+        # In new code, F.scaled_dot_product_attention runs with full autograd.
+        # Flash attention saves its output tensor (and logsumexp) for its own
+        # efficient backward — these have shapes in _shapes_to_match but no
+        # matching annotation, creating unmatched pack args.
+        #
+        # Fix: use checkpoint(use_reentrant=True) to replicate the old behavior.
+        # CheckpointFunction.forward calls ctx.save_for_backward(query, key, value)
+        # — these fire the pack hook and ARE matched by annotations — then runs
+        # SDPA inside torch.no_grad(), which prevents flash attention from saving
+        # anything. Backward recomputes SDPA outside the saved_tensors_hooks
+        # context (backward is after the `with saved_tensors_hooks` block exits),
+        # so the recomputation's internal saves don't reach the pack hook.
+        import torch.utils.checkpoint as _cp
+        _other_kwargs = {kk: vv for kk, vv in kwargs.items() if kk not in ("query", "key", "value")}
+        if sdpa_kernels:
+            def _sdpa_fn(q, k, v):
+                with sdpa_kernel(sdpa_kernels):
+                    return F.scaled_dot_product_attention(query=q, key=k, value=v, **_other_kwargs)
+        else:
+            def _sdpa_fn(q, k, v):
+                return F.scaled_dot_product_attention(query=q, key=k, value=v, **_other_kwargs)
+        attn_outputs = _cp.checkpoint(_sdpa_fn, query, key, value, use_reentrant=True)
+    elif sdpa_kernels:
         with sdpa_kernel(sdpa_kernels):
             attn_outputs = F.scaled_dot_product_attention(**kwargs)
     else:

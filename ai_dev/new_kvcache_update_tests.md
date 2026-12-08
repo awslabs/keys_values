@@ -87,3 +87,724 @@ The annotation system only created "ext-key"/"ext-value" annotations for the **e
 - Removed the `from functools import partial` import that's no longer needed
 
 **Also fixed**: Removed the debug traceback-writing code from `autograd_hooks.py:_pack_argument`.
+
+
+## Follow-up:
+
+Now, tests pass on CPU, but I still have 6 instances of this test failing on GPU:
+```
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[lastrec-cache_kwargs10-cache_lengths10-tokens_per_chunk10-chunks_per_cell10-device10-limit_num_unmatched10-tol_kwargs10-lastrec-512-cuda] - AssertionError: ([4, 10, 10, 12], [0, 4, 4, 12])
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[lastrec-cache_kwargs11-cache_lengths11-tokens_per_chunk11-chunks_per_cell11-device11-limit_num_unmatched11-tol_kwargs11-lastrec-504-cuda] - AssertionError: ([4, 10, 10, 8, 12], [0, 4, 4, 4, 12])
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[h2o-cache_kwargs12-cache_lengths12-tokens_per_chunk12-chunks_per_cell12-device12-limit_num_unmatched12-tol_kwargs12-h2o-512-cuda] - AssertionError: ([4, 10, 10, 12], [4, 8, 8, 12])
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[h2o-cache_kwargs13-cache_lengths13-tokens_per_chunk13-chunks_per_cell13-device13-limit_num_unmatched13-tol_kwargs13-h2o-504-cuda] - AssertionError: ([4, 10, 10, 8, 12], [4, 8, 8, 6, 12])
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[qh2o-cache_kwargs14-cache_lengths14-tokens_per_chunk14-chunks_per_cell14-device14-limit_num_unmatched14-tol_kwargs14-qh2o-512-cuda] - AssertionError: ([4, 10, 10, 12], [4, 8, 8, 12])
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[qh2o-cache_kwargs15-cache_lengths15-tokens_per_chunk15-chunks_per_cell15-device15-limit_num_unmatched15-tol_kwargs15-qh2o-504-cuda] - AssertionError: ([4, 10, 10, 8, 12], [4, 8, 8, 6, 12])
+```
+
+Here is the output I am getting for the final case which fails:
+```
+>           assert all(a <= b for a, b in zip(num_unmatched, limit_num_unmatched)), (
+                num_unmatched,
+                limit_num_unmatched,
+            )
+E           AssertionError: ([4, 10, 10, 8, 12], [4, 8, 8, 6, 12])
+E           assert False
+E            +  where False = all(<generator object test_gradient_row_of_cells.<locals>.<genexpr> at 0x70407fbcec20>)
+
+test/kvcache/test_gradient.py:430: AssertionError
+--------------------------------------------------------------------- Captured stdout call ----------------------------------------------------------------------
+cache_name=qh2o, cache_kwargs={'replay_log_blocksize': 64}
+cache_length=[512, 504]
+tokens_per_chunk=[504, 4, 4, 8, 4, 8, 2, 8, 2, 8, 8]
+chunks_per_cell=[1, 2, 3, 3, 2]
+qh2o-504-cuda
+cache_name:       qh2o
+cache_kwargs:     {'replay_log_blocksize': 64}
+cache_lengths:    [512, 504]
+tokens_per_chunk: [504, 4, 4, 8, 4, 8, 2, 8, 2, 8, 8]
+chunks_per_cell:  [1, 2, 3, 3, 2]
+device:           cuda:0
+config.block_size=576
+
+Forward inference pass, recording replay logs and layer inputs
+
+Gradient accumulation with activation checkpointing: [1, 2, 3, 3, 2]
+Create padded-query (0,9): (5, 8, 512, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Create ext-key (0,9): (5, 8, 512, 64)
+Matched ext-key (0,9): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Create ext-value (0,9): (5, 8, 512, 64)
+Create ext-key (0,9): (5, 4, 512, 64)
+Create ext-value (0,9): (5, 4, 512, 64)
+Matched ext-key (0,9): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,9): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,9): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Matched again ext-key (0,9): (5, 8, 512, 64)
+Matched padded-query (0,9): (5, 8, 512, 64), q_len=8
+Matched again ext-value (0,9): (5, 8, 512, 64)
+Create padded-query (1,9): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,9): (5, 8, 504, 64)
+Matched ext-key (1,9): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,9): (5, 8, 504, 64)
+Create ext-key (1,9): (5, 4, 504, 64)
+Create ext-value (1,9): (5, 4, 504, 64)
+Matched ext-key (1,9): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,9): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,9): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,9): (5, 8, 504, 64)
+Matched padded-query (1,9): (5, 8, 504, 64), q_len=8
+Matched again ext-value (1,9): (5, 8, 504, 64)
+Create scatter-key (0,9): (5, 4, 512, 64)
+Create scatter-value (0,9): (5, 4, 512, 64)
+Create padded-query (0,10): (5, 8, 512, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Create ext-key (0,10): (5, 8, 512, 64)
+Matched ext-key (0,10): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Create ext-value (0,10): (5, 8, 512, 64)
+Create ext-key (0,10): (5, 4, 512, 64)
+Create ext-value (0,10): (5, 4, 512, 64)
+Matched ext-key (0,10): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,10): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,10): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Matched again ext-key (0,10): (5, 8, 512, 64)
+Matched padded-query (0,10): (5, 8, 512, 64), q_len=8
+Matched again ext-value (0,10): (5, 8, 512, 64)
+Create scatter-key (1,9): (5, 4, 504, 64)
+Create scatter-value (1,9): (5, 4, 504, 64)
+Create padded-query (1,10): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,10): (5, 8, 504, 64)
+Matched ext-key (1,10): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,10): (5, 8, 504, 64)
+Create ext-key (1,10): (5, 4, 504, 64)
+Create ext-value (1,10): (5, 4, 504, 64)
+Matched ext-key (1,10): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,10): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,10): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,10): (5, 8, 504, 64)
+Matched padded-query (1,10): (5, 8, 504, 64), q_len=8
+Matched again ext-value (1,10): (5, 8, 504, 64)
+Unmatched scatter-key (0,9): (5, 4, 512, 64): Add with ID=40
+Unmatched scatter-value (0,9): (5, 4, 512, 64): Add with ID=41
+Unmatched scatter-key (1,9): (5, 4, 504, 64): Add with ID=42
+Unmatched scatter-value (1,9): (5, 4, 504, 64): Add with ID=43
+_unpack_from_annotation: ext-key (1,10): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=10
+_unpack_from_annotation: padded-query (1,10): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,10): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=10
+_unpack_from_annotation: ext-value (1,10): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=10
+_unpack_from_annotation: ext-key (1,10): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=10
+_unpack_from_annotation: ext-key (0,10): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=10
+_unpack_from_annotation: padded-query (0,10): (5, 8, 512, 64)
+_unpack_from_annotation: ext-value (0,10): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=10
+_unpack_from_annotation: ext-value (0,10): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=10
+_unpack_from_annotation: ext-key (0,10): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=10
+_unpack_from_annotation: ext-key (1,9): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=10
+--> Doing scatter-key (1,9): (5, 4, 504, 64) first
+_unpack_from_annotation: padded-query (1,9): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,9): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=10
+--> Doing scatter-value (1,9): (5, 4, 504, 64) first
+_unpack_from_annotation: ext-value (1,9): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=9
+_unpack_from_annotation: ext-key (1,9): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=9
+_unpack_from_annotation: ext-key (0,9): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=10
+--> Doing scatter-key (0,9): (5, 4, 512, 64) first
+_unpack_from_annotation: padded-query (0,9): (5, 8, 512, 64)
+_unpack_from_annotation: ext-value (0,9): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=10
+--> Doing scatter-value (0,9): (5, 4, 512, 64) first
+_unpack_from_annotation: ext-value (0,9): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=9
+_unpack_from_annotation: ext-key (0,9): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=9
+Create padded-query (0,6): (5, 8, 512, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Create ext-key (0,6): (5, 8, 512, 64)
+Matched ext-key (0,6): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Create ext-value (0,6): (5, 8, 512, 64)
+Create ext-key (0,6): (5, 4, 512, 64)
+Create ext-value (0,6): (5, 4, 512, 64)
+Matched ext-key (0,6): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,6): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,6): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Matched again ext-key (0,6): (5, 8, 512, 64)
+Matched padded-query (0,6): (5, 8, 512, 64), q_len=2
+Matched again ext-value (0,6): (5, 8, 512, 64)
+Create padded-query (1,6): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,6): (5, 8, 504, 64)
+Matched ext-key (1,6): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,6): (5, 8, 504, 64)
+Create ext-key (1,6): (5, 4, 504, 64)
+Create ext-value (1,6): (5, 4, 504, 64)
+Matched ext-key (1,6): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,6): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,6): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,6): (5, 8, 504, 64)
+Matched padded-query (1,6): (5, 8, 504, 64), q_len=2
+Matched again ext-value (1,6): (5, 8, 504, 64)
+Create scatter-key (0,6): (5, 4, 512, 64)
+Create scatter-value (0,6): (5, 4, 512, 64)
+Create padded-query (0,7): (5, 8, 512, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Create ext-key (0,7): (5, 8, 512, 64)
+Matched ext-key (0,7): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Create ext-value (0,7): (5, 8, 512, 64)
+Create ext-key (0,7): (5, 4, 512, 64)
+Create ext-value (0,7): (5, 4, 512, 64)
+Matched ext-key (0,7): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,7): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,7): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Matched again ext-key (0,7): (5, 8, 512, 64)
+Matched padded-query (0,7): (5, 8, 512, 64), q_len=8
+Matched again ext-value (0,7): (5, 8, 512, 64)
+Create scatter-key (1,6): (5, 4, 504, 64)
+Create scatter-value (1,6): (5, 4, 504, 64)
+Create padded-query (1,7): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,7): (5, 8, 504, 64)
+Matched ext-key (1,7): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,7): (5, 8, 504, 64)
+Create ext-key (1,7): (5, 4, 504, 64)
+Create ext-value (1,7): (5, 4, 504, 64)
+Matched ext-key (1,7): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,7): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,7): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,7): (5, 8, 504, 64)
+Matched padded-query (1,7): (5, 8, 504, 64), q_len=8
+Matched again ext-value (1,7): (5, 8, 504, 64)
+Create scatter-key (0,7): (5, 4, 512, 64)
+Create scatter-value (0,7): (5, 4, 512, 64)
+Create padded-query (0,8): (5, 8, 512, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Create ext-key (0,8): (5, 8, 512, 64)
+Matched ext-key (0,8): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Create ext-value (0,8): (5, 8, 512, 64)
+Create ext-key (0,8): (5, 4, 512, 64)
+Create ext-value (0,8): (5, 4, 512, 64)
+Matched ext-key (0,8): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,8): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,8): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Matched again ext-key (0,8): (5, 8, 512, 64)
+Matched padded-query (0,8): (5, 8, 512, 64), q_len=2
+Matched again ext-value (0,8): (5, 8, 512, 64)
+Create scatter-key (1,7): (5, 4, 504, 64)
+Create scatter-value (1,7): (5, 4, 504, 64)
+Create padded-query (1,8): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,8): (5, 8, 504, 64)
+Matched ext-key (1,8): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,8): (5, 8, 504, 64)
+Create ext-key (1,8): (5, 4, 504, 64)
+Create ext-value (1,8): (5, 4, 504, 64)
+Matched ext-key (1,8): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,8): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,8): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,8): (5, 8, 504, 64)
+Matched padded-query (1,8): (5, 8, 504, 64), q_len=2
+Matched again ext-value (1,8): (5, 8, 504, 64)
+Unmatched scatter-key (0,6): (5, 4, 512, 64): Add with ID=64
+Unmatched scatter-value (0,6): (5, 4, 512, 64): Add with ID=65
+Unmatched scatter-key (1,6): (5, 4, 504, 64): Add with ID=66
+Unmatched scatter-value (1,6): (5, 4, 504, 64): Add with ID=67
+Unmatched scatter-key (0,7): (5, 4, 512, 64): Add with ID=68
+Unmatched scatter-value (0,7): (5, 4, 512, 64): Add with ID=69
+Unmatched scatter-key (1,7): (5, 4, 504, 64): Add with ID=70
+Unmatched scatter-value (1,7): (5, 4, 504, 64): Add with ID=71
+_unpack_from_annotation: ext-key (1,8): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=8
+_unpack_from_annotation: padded-query (1,8): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,8): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=8
+_unpack_from_annotation: ext-value (1,8): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=8
+_unpack_from_annotation: ext-key (1,8): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=8
+_unpack_from_annotation: ext-key (0,8): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=8
+_unpack_from_annotation: padded-query (0,8): (5, 8, 512, 64)
+_unpack_from_annotation: ext-value (0,8): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=8
+_unpack_from_annotation: ext-value (0,8): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=8
+_unpack_from_annotation: ext-key (0,8): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=8
+_unpack_from_annotation: ext-key (1,7): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=8
+--> Doing scatter-key (1,7): (5, 4, 504, 64) first
+_unpack_from_annotation: padded-query (1,7): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,7): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=8
+--> Doing scatter-value (1,7): (5, 4, 504, 64) first
+_unpack_from_annotation: ext-value (1,7): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=7
+_unpack_from_annotation: ext-key (1,7): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=7
+_unpack_from_annotation: ext-key (0,7): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=8
+--> Doing scatter-key (0,7): (5, 4, 512, 64) first
+_unpack_from_annotation: padded-query (0,7): (5, 8, 512, 64)
+_unpack_from_annotation: ext-value (0,7): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=8
+--> Doing scatter-value (0,7): (5, 4, 512, 64) first
+_unpack_from_annotation: ext-value (0,7): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=7
+_unpack_from_annotation: ext-key (0,7): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=7
+_unpack_from_annotation: ext-key (1,6): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=7
+--> Doing scatter-key (1,6): (5, 4, 504, 64) first
+_unpack_from_annotation: padded-query (1,6): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,6): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=7
+--> Doing scatter-value (1,6): (5, 4, 504, 64) first
+_unpack_from_annotation: ext-value (1,6): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=6
+_unpack_from_annotation: ext-key (1,6): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=6
+_unpack_from_annotation: ext-key (0,6): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=7
+--> Doing scatter-key (0,6): (5, 4, 512, 64) first
+_unpack_from_annotation: padded-query (0,6): (5, 8, 512, 64)
+_unpack_from_annotation: ext-value (0,6): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=7
+--> Doing scatter-value (0,6): (5, 4, 512, 64) first
+_unpack_from_annotation: ext-value (0,6): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=6
+_unpack_from_annotation: ext-key (0,6): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=6
+Create padded-query (0,3): (5, 8, 512, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Create ext-key (0,3): (5, 8, 512, 64)
+Matched ext-key (0,3): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Create ext-value (0,3): (5, 8, 512, 64)
+Create ext-key (0,3): (5, 4, 512, 64)
+Create ext-value (0,3): (5, 4, 512, 64)
+Matched ext-key (0,3): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,3): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,3): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Matched again ext-key (0,3): (5, 8, 512, 64)
+Matched padded-query (0,3): (5, 8, 512, 64), q_len=8
+Matched again ext-value (0,3): (5, 8, 512, 64)
+Create padded-query (1,3): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,3): (5, 8, 504, 64)
+Matched ext-key (1,3): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,3): (5, 8, 504, 64)
+Create ext-key (1,3): (5, 4, 504, 64)
+Create ext-value (1,3): (5, 4, 504, 64)
+Matched ext-key (1,3): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,3): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,3): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,3): (5, 8, 504, 64)
+Matched padded-query (1,3): (5, 8, 504, 64), q_len=8
+Matched again ext-value (1,3): (5, 8, 504, 64)
+Create scatter-key (0,3): (5, 4, 512, 64)
+Create scatter-value (0,3): (5, 4, 512, 64)
+Create padded-query (0,4): (5, 8, 512, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Create ext-key (0,4): (5, 8, 512, 64)
+Matched ext-key (0,4): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Create ext-value (0,4): (5, 8, 512, 64)
+Create ext-key (0,4): (5, 4, 512, 64)
+Create ext-value (0,4): (5, 4, 512, 64)
+Matched ext-key (0,4): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,4): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,4): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Matched again ext-key (0,4): (5, 8, 512, 64)
+Matched padded-query (0,4): (5, 8, 512, 64), q_len=4
+Matched again ext-value (0,4): (5, 8, 512, 64)
+Create scatter-key (1,3): (5, 4, 504, 64)
+Create scatter-value (1,3): (5, 4, 504, 64)
+Create padded-query (1,4): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,4): (5, 8, 504, 64)
+Matched ext-key (1,4): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,4): (5, 8, 504, 64)
+Create ext-key (1,4): (5, 4, 504, 64)
+Create ext-value (1,4): (5, 4, 504, 64)
+Matched ext-key (1,4): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,4): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,4): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,4): (5, 8, 504, 64)
+Matched padded-query (1,4): (5, 8, 504, 64), q_len=4
+Matched again ext-value (1,4): (5, 8, 504, 64)
+Create scatter-key (0,4): (5, 4, 512, 64)
+Create scatter-value (0,4): (5, 4, 512, 64)
+Create padded-query (0,5): (5, 8, 512, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Create ext-key (0,5): (5, 8, 512, 64)
+Matched ext-key (0,5): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Create ext-value (0,5): (5, 8, 512, 64)
+Create ext-key (0,5): (5, 4, 512, 64)
+Create ext-value (0,5): (5, 4, 512, 64)
+Matched ext-key (0,5): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,5): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,5): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Matched again ext-key (0,5): (5, 8, 512, 64)
+Matched padded-query (0,5): (5, 8, 512, 64), q_len=8
+Matched again ext-value (0,5): (5, 8, 512, 64)
+Create scatter-key (1,4): (5, 4, 504, 64)
+Create scatter-value (1,4): (5, 4, 504, 64)
+Create padded-query (1,5): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,5): (5, 8, 504, 64)
+Matched ext-key (1,5): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,5): (5, 8, 504, 64)
+Create ext-key (1,5): (5, 4, 504, 64)
+Create ext-value (1,5): (5, 4, 504, 64)
+Matched ext-key (1,5): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,5): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,5): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,5): (5, 8, 504, 64)
+Matched padded-query (1,5): (5, 8, 504, 64), q_len=8
+Matched again ext-value (1,5): (5, 8, 504, 64)
+Unmatched scatter-key (0,3): (5, 4, 512, 64): Add with ID=64
+Unmatched scatter-value (0,3): (5, 4, 512, 64): Add with ID=65
+Unmatched scatter-key (1,3): (5, 4, 504, 64): Add with ID=66
+Unmatched scatter-value (1,3): (5, 4, 504, 64): Add with ID=67
+Unmatched scatter-key (0,4): (5, 4, 512, 64): Add with ID=68
+Unmatched scatter-value (0,4): (5, 4, 512, 64): Add with ID=69
+Unmatched scatter-key (1,4): (5, 4, 504, 64): Add with ID=70
+Unmatched scatter-value (1,4): (5, 4, 504, 64): Add with ID=71
+_unpack_from_annotation: ext-key (1,5): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=5
+_unpack_from_annotation: padded-query (1,5): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,5): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=5
+_unpack_from_annotation: ext-value (1,5): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=5
+_unpack_from_annotation: ext-key (1,5): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=5
+_unpack_from_annotation: ext-key (0,5): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=5
+_unpack_from_annotation: padded-query (0,5): (5, 8, 512, 64)
+_unpack_from_annotation: ext-value (0,5): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=5
+_unpack_from_annotation: ext-value (0,5): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=5
+_unpack_from_annotation: ext-key (0,5): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=5
+_unpack_from_annotation: ext-key (1,4): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=5
+--> Doing scatter-key (1,4): (5, 4, 504, 64) first
+_unpack_from_annotation: padded-query (1,4): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,4): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=5
+--> Doing scatter-value (1,4): (5, 4, 504, 64) first
+_unpack_from_annotation: ext-value (1,4): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=4
+_unpack_from_annotation: ext-key (1,4): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=4
+_unpack_from_annotation: ext-key (0,4): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=5
+--> Doing scatter-key (0,4): (5, 4, 512, 64) first
+_unpack_from_annotation: padded-query (0,4): (5, 8, 512, 64)
+_unpack_from_annotation: ext-value (0,4): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=5
+--> Doing scatter-value (0,4): (5, 4, 512, 64) first
+_unpack_from_annotation: ext-value (0,4): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=4
+_unpack_from_annotation: ext-key (0,4): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=4
+_unpack_from_annotation: ext-key (1,3): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=4
+--> Doing scatter-key (1,3): (5, 4, 504, 64) first
+_unpack_from_annotation: padded-query (1,3): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,3): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=4
+--> Doing scatter-value (1,3): (5, 4, 504, 64) first
+_unpack_from_annotation: ext-value (1,3): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=3
+_unpack_from_annotation: ext-key (1,3): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=3
+_unpack_from_annotation: ext-key (0,3): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=4
+--> Doing scatter-key (0,3): (5, 4, 512, 64) first
+_unpack_from_annotation: padded-query (0,3): (5, 8, 512, 64)
+_unpack_from_annotation: ext-value (0,3): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=4
+--> Doing scatter-value (0,3): (5, 4, 512, 64) first
+_unpack_from_annotation: ext-value (0,3): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=3
+_unpack_from_annotation: ext-key (0,3): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=3
+Create padded-query (0,1): (5, 8, 508, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 508, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 508, 64])
+Create ext-key (0,1): (5, 8, 508, 64)
+Matched ext-key (0,1): (5, 8, 508, 64), sort_index=torch.Size([5, 4, 508])
+Create ext-value (0,1): (5, 8, 508, 64)
+Create ext-key (0,1): (5, 4, 508, 64)
+Create ext-value (0,1): (5, 4, 508, 64)
+Matched ext-key (0,1): (5, 4, 508, 64), sort_index=None
+Matched ext-value (0,1): (5, 4, 508, 64), sort_index=None
+Matched ext-value (0,1): (5, 8, 508, 64), sort_index=torch.Size([5, 4, 508])
+Matched again ext-key (0,1): (5, 8, 508, 64)
+Matched padded-query (0,1): (5, 8, 508, 64), q_len=4
+Matched again ext-value (0,1): (5, 8, 508, 64)
+Create padded-query (1,1): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,1): (5, 8, 504, 64)
+Matched ext-key (1,1): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,1): (5, 8, 504, 64)
+Create ext-key (1,1): (5, 4, 504, 64)
+Create ext-value (1,1): (5, 4, 504, 64)
+Matched ext-key (1,1): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,1): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,1): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,1): (5, 8, 504, 64)
+Matched padded-query (1,1): (5, 8, 504, 64), q_len=4
+Matched again ext-value (1,1): (5, 8, 504, 64)
+Create cat-key (0,1): (5, 4, 508, 64)
+Create cat-value (0,1): (5, 4, 508, 64)
+Create padded-query (0,2): (5, 8, 512, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 512, 64])
+Create ext-key (0,2): (5, 8, 512, 64)
+Matched ext-key (0,2): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Create ext-value (0,2): (5, 8, 512, 64)
+Create ext-key (0,2): (5, 4, 512, 64)
+Create ext-value (0,2): (5, 4, 512, 64)
+Matched ext-key (0,2): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,2): (5, 4, 512, 64), sort_index=None
+Matched ext-value (0,2): (5, 8, 512, 64), sort_index=torch.Size([5, 4, 512])
+Matched again ext-key (0,2): (5, 8, 512, 64)
+Matched padded-query (0,2): (5, 8, 512, 64), q_len=4
+Matched again ext-value (0,2): (5, 8, 512, 64)
+Create scatter-key (1,1): (5, 4, 504, 64)
+Create scatter-value (1,1): (5, 4, 504, 64)
+Create padded-query (1,2): (5, 8, 504, 64)
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Pack broadcast-extended index: torch.Size([5, 4, 504, 64])
+Create ext-key (1,2): (5, 8, 504, 64)
+Matched ext-key (1,2): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Create ext-value (1,2): (5, 8, 504, 64)
+Create ext-key (1,2): (5, 4, 504, 64)
+Create ext-value (1,2): (5, 4, 504, 64)
+Matched ext-key (1,2): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,2): (5, 4, 504, 64), sort_index=None
+Matched ext-value (1,2): (5, 8, 504, 64), sort_index=torch.Size([5, 4, 504])
+Matched again ext-key (1,2): (5, 8, 504, 64)
+Matched padded-query (1,2): (5, 8, 504, 64), q_len=4
+Matched again ext-value (1,2): (5, 8, 504, 64)
+Unmatched cat-key (0,1): (5, 4, 508, 64): Add with ID=44
+Unmatched cat-value (0,1): (5, 4, 508, 64): Add with ID=45
+Unmatched scatter-key (1,1): (5, 4, 504, 64): Add with ID=46
+Unmatched scatter-value (1,1): (5, 4, 504, 64): Add with ID=47
+_unpack_from_annotation: ext-key (1,2): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=2
+_unpack_from_annotation: padded-query (1,2): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,2): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=2
+_unpack_from_annotation: ext-value (1,2): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=2
+_unpack_from_annotation: ext-key (1,2): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=2
+_unpack_from_annotation: ext-key (0,2): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=2
+_unpack_from_annotation: padded-query (0,2): (5, 8, 512, 64)
+_unpack_from_annotation: ext-value (0,2): (5, 8, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=2
+_unpack_from_annotation: ext-value (0,2): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=2
+_unpack_from_annotation: ext-key (0,2): (5, 4, 512, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=2
+_unpack_from_annotation: ext-key (1,1): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=2
+--> Doing scatter-key (1,1): (5, 4, 504, 64) first
+_unpack_from_annotation: padded-query (1,1): (5, 8, 504, 64)
+_unpack_from_annotation: ext-value (1,1): (5, 8, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=2
+--> Doing scatter-value (1,1): (5, 4, 504, 64) first
+_unpack_from_annotation: ext-value (1,1): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=1
+_unpack_from_annotation: ext-key (1,1): (5, 4, 504, 64), buffer=torch.Size([5, 4, 504, 64]), final_idx=1
+_unpack_from_annotation: ext-key (0,1): (5, 8, 508, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=2
+--> Doing cat-key (0,1): (5, 4, 508, 64) first
+_unpack_from_annotation: padded-query (0,1): (5, 8, 508, 64)
+_unpack_from_annotation: ext-value (0,1): (5, 8, 508, 64), buffer=torch.Size([5, 4, 512, 64]), final_idx=2
+--> Doing cat-value (0,1): (5, 4, 508, 64) first
+_unpack_from_annotation: ext-value (0,1): (5, 4, 508, 64), buffer=torch.Size([5, 4, 508, 64]), final_idx=1
+_unpack_from_annotation: ext-key (0,1): (5, 4, 508, 64), buffer=torch.Size([5, 4, 508, 64]), final_idx=1
+Number of gradients: 24
+
+Gradient accumulation without activation checkpointing
+Number of gradients: 24
+
+Comparing pack arguments with their reconstructions:
+ext-key (1,10): (5, 8, 504, 64)
+padded-query (1,10): (5, 8, 504, 64)
+ext-value (1,10): (5, 8, 504, 64)
+ext-value (1,10): (5, 4, 504, 64)
+ext-key (1,10): (5, 4, 504, 64)
+ext-key (0,10): (5, 8, 512, 64)
+padded-query (0,10): (5, 8, 512, 64)
+ext-value (0,10): (5, 8, 512, 64)
+ext-value (0,10): (5, 4, 512, 64)
+ext-key (0,10): (5, 4, 512, 64)
+ext-key (1,9): (5, 8, 504, 64)
+padded-query (1,9): (5, 8, 504, 64)
+ext-value (1,9): (5, 8, 504, 64)
+ext-value (1,9): (5, 4, 504, 64)
+ext-key (1,9): (5, 4, 504, 64)
+ext-key (0,9): (5, 8, 512, 64)
+padded-query (0,9): (5, 8, 512, 64)
+ext-value (0,9): (5, 8, 512, 64)
+ext-value (0,9): (5, 4, 512, 64)
+ext-key (0,9): (5, 4, 512, 64)
+ext-key (1,8): (5, 8, 504, 64)
+padded-query (1,8): (5, 8, 504, 64)
+ext-value (1,8): (5, 8, 504, 64)
+ext-value (1,8): (5, 4, 504, 64)
+ext-key (1,8): (5, 4, 504, 64)
+ext-key (0,8): (5, 8, 512, 64)
+padded-query (0,8): (5, 8, 512, 64)
+ext-value (0,8): (5, 8, 512, 64)
+ext-value (0,8): (5, 4, 512, 64)
+ext-key (0,8): (5, 4, 512, 64)
+ext-key (1,7): (5, 8, 504, 64)
+padded-query (1,7): (5, 8, 504, 64)
+ext-value (1,7): (5, 8, 504, 64)
+ext-value (1,7): (5, 4, 504, 64)
+ext-key (1,7): (5, 4, 504, 64)
+ext-key (0,7): (5, 8, 512, 64)
+padded-query (0,7): (5, 8, 512, 64)
+ext-value (0,7): (5, 8, 512, 64)
+ext-value (0,7): (5, 4, 512, 64)
+ext-key (0,7): (5, 4, 512, 64)
+ext-key (1,6): (5, 8, 504, 64)
+padded-query (1,6): (5, 8, 504, 64)
+ext-value (1,6): (5, 8, 504, 64)
+ext-value (1,6): (5, 4, 504, 64)
+ext-key (1,6): (5, 4, 504, 64)
+ext-key (0,6): (5, 8, 512, 64)
+padded-query (0,6): (5, 8, 512, 64)
+ext-value (0,6): (5, 8, 512, 64)
+ext-value (0,6): (5, 4, 512, 64)
+ext-key (0,6): (5, 4, 512, 64)
+ext-key (1,5): (5, 8, 504, 64)
+padded-query (1,5): (5, 8, 504, 64)
+ext-value (1,5): (5, 8, 504, 64)
+ext-value (1,5): (5, 4, 504, 64)
+ext-key (1,5): (5, 4, 504, 64)
+ext-key (0,5): (5, 8, 512, 64)
+padded-query (0,5): (5, 8, 512, 64)
+ext-value (0,5): (5, 8, 512, 64)
+ext-value (0,5): (5, 4, 512, 64)
+ext-key (0,5): (5, 4, 512, 64)
+ext-key (1,4): (5, 8, 504, 64)
+padded-query (1,4): (5, 8, 504, 64)
+ext-value (1,4): (5, 8, 504, 64)
+ext-value (1,4): (5, 4, 504, 64)
+ext-key (1,4): (5, 4, 504, 64)
+ext-key (0,4): (5, 8, 512, 64)
+padded-query (0,4): (5, 8, 512, 64)
+ext-value (0,4): (5, 8, 512, 64)
+ext-value (0,4): (5, 4, 512, 64)
+ext-key (0,4): (5, 4, 512, 64)
+ext-key (1,3): (5, 8, 504, 64)
+padded-query (1,3): (5, 8, 504, 64)
+ext-value (1,3): (5, 8, 504, 64)
+ext-value (1,3): (5, 4, 504, 64)
+ext-key (1,3): (5, 4, 504, 64)
+ext-key (0,3): (5, 8, 512, 64)
+padded-query (0,3): (5, 8, 512, 64)
+ext-value (0,3): (5, 8, 512, 64)
+ext-value (0,3): (5, 4, 512, 64)
+ext-key (0,3): (5, 4, 512, 64)
+ext-key (1,2): (5, 8, 504, 64)
+padded-query (1,2): (5, 8, 504, 64)
+ext-value (1,2): (5, 8, 504, 64)
+ext-value (1,2): (5, 4, 504, 64)
+ext-key (1,2): (5, 4, 504, 64)
+ext-key (0,2): (5, 8, 512, 64)
+padded-query (0,2): (5, 8, 512, 64)
+ext-value (0,2): (5, 8, 512, 64)
+ext-value (0,2): (5, 4, 512, 64)
+ext-key (0,2): (5, 4, 512, 64)
+ext-key (1,1): (5, 8, 504, 64)
+padded-query (1,1): (5, 8, 504, 64)
+ext-value (1,1): (5, 8, 504, 64)
+ext-value (1,1): (5, 4, 504, 64)
+ext-key (1,1): (5, 4, 504, 64)
+ext-key (0,1): (5, 8, 508, 64)
+padded-query (0,1): (5, 8, 508, 64)
+ext-value (0,1): (5, 8, 508, 64)
+ext-value (0,1): (5, 4, 508, 64)
+ext-key (0,1): (5, 4, 508, 64)
+
+Annotation usage logs (per cell):
+
+Cell(first_chunk_idx 9):
+Number of matched annotations:           28
+Number of unmatched pack args:           4
+Number of delta comparisons:             74
+Number of 4D indexes packed:             8
+Number of unmatched scatter annotations: 4
+Parked states, peak (CPU):               0 (0.0 MiB)
+Remaining unmatched annotations:
+  (0,9): (5, 4, 512, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (0,9): (5, 4, 512, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+  (1,9): (5, 4, 504, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (1,9): (5, 4, 504, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+Remaining unmatched pack arguments:
+    9: (5, 8, 512, 64), torch.float32
+   19: (5, 8, 504, 64), torch.float32
+   29: (5, 8, 512, 64), torch.float32
+   39: (5, 8, 504, 64), torch.float32
+
+Cell(first_chunk_idx 6):
+Number of matched annotations:           42
+Number of unmatched pack args:           10
+Number of delta comparisons:             184
+Number of 4D indexes packed:             12
+Number of unmatched scatter annotations: 8
+Parked states, peak (CPU):               0 (0.0 MiB)
+Remaining unmatched annotations:
+  (0,6): (5, 4, 512, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (0,6): (5, 4, 512, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+  (1,6): (5, 4, 504, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (1,6): (5, 4, 504, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+  (0,7): (5, 4, 512, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (0,7): (5, 4, 512, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+  (1,7): (5, 4, 504, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (1,7): (5, 4, 504, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+Remaining unmatched pack arguments:
+    9: (5, 8, 512, 64), torch.float32
+   19: (5, 8, 504, 64), torch.float32
+   29: (5, 8, 512, 64), torch.float32
+   39: (5, 8, 504, 64), torch.float32
+   49: (5, 8, 512, 64), torch.float32
+   59: (5, 8, 504, 64), torch.float32
+   60: (5, 4, 512, 64), torch.float32
+   61: (5, 4, 504, 64), torch.float32
+   62: (5, 4, 512, 64), torch.float32
+   63: (5, 4, 504, 64), torch.float32
+
+Cell(first_chunk_idx 3):
+Number of matched annotations:           42
+Number of unmatched pack args:           10
+Number of delta comparisons:             184
+Number of 4D indexes packed:             12
+Number of unmatched scatter annotations: 8
+Parked states, peak (CPU):               0 (0.0 MiB)
+Remaining unmatched annotations:
+  (0,3): (5, 4, 512, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (0,3): (5, 4, 512, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+  (1,3): (5, 4, 504, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (1,3): (5, 4, 504, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+  (0,4): (5, 4, 512, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (0,4): (5, 4, 512, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+  (1,4): (5, 4, 504, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (1,4): (5, 4, 504, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+Remaining unmatched pack arguments:
+    9: (5, 8, 512, 64), torch.float32
+   19: (5, 8, 504, 64), torch.float32
+   29: (5, 8, 512, 64), torch.float32
+   39: (5, 8, 504, 64), torch.float32
+   49: (5, 8, 512, 64), torch.float32
+   59: (5, 8, 504, 64), torch.float32
+   60: (5, 4, 512, 64), torch.float32
+   61: (5, 4, 504, 64), torch.float32
+   62: (5, 4, 512, 64), torch.float32
+   63: (5, 4, 504, 64), torch.float32
+
+Cell(first_chunk_idx 1):
+Number of matched annotations:           28
+Number of unmatched pack args:           8
+Number of delta comparisons:             79
+Number of 4D indexes packed:             8
+Number of unmatched scatter annotations: 4
+Parked states, peak (CPU):               0 (0.0 MiB)
+Remaining unmatched annotations:
+  (0,1): (5, 4, 508, 64), torch.float32, cat-key: cat-before (clen=508) -- delta (5, 4, 48, 64)
+  (0,1): (5, 4, 508, 64), torch.float32, cat-value: cat-before (clen=508) -- delta (5, 4, 48, 64)
+  (1,1): (5, 4, 504, 64), torch.float32, scatter-key: scatter-before -- delta (5, 4, 48, 64)
+  (1,1): (5, 4, 504, 64), torch.float32, scatter-value: scatter-before -- delta (5, 4, 48, 64)
+Remaining unmatched pack arguments:
+    9: (5, 8, 508, 64), torch.float32
+   19: (5, 8, 504, 64), torch.float32
+   29: (5, 8, 512, 64), torch.float32
+   39: (5, 8, 504, 64), torch.float32
+   40: (5, 4, 512, 64), torch.float32
+   41: (5, 4, 504, 64), torch.float32
+   42: (5, 4, 512, 64), torch.float32
+   43: (5, 4, 504, 64), torch.float32
+
+Cell(first_chunk_idx 0):
+Number of matched annotations:           0
+Number of unmatched pack args:           12
+Number of delta comparisons:             0
+Number of 4D indexes packed:             0
+Number of unmatched scatter annotations: 0
+Parked states, peak (CPU):               0 (0.0 MiB)
+All annotations have been used.
+Remaining unmatched pack arguments:
+    0: (5, 8, 504, 64), torch.float32
+    1: (5, 8, 504, 64), torch.float32
+    2: (5, 8, 504, 64), torch.float32
+    3: (5, 8, 504, 64), torch.float32
+    4: (5, 8, 504, 64), torch.float32
+    5: (5, 8, 504, 64), torch.float32
+    6: (5, 8, 504, 64), torch.float32
+    7: (5, 8, 504, 64), torch.float32
+    8: (5, 4, 504, 64), torch.float32
+    9: (5, 4, 504, 64), torch.float32
+   10: (5, 4, 504, 64), torch.float32
+   11: (5, 4, 504, 64), torch.float32
+```
