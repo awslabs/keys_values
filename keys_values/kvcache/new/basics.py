@@ -256,6 +256,11 @@ class KVCachePolicy(torch.nn.Module):
         return []
 
     def clone(self) -> "KVCachePolicy":
+        """
+        Creates a copy of the current object. Note that the replay log must
+        be copied as well (shallow copy).
+
+        """
         raise NotImplementedError
 
     # TODO: Does this need args?

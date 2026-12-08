@@ -104,6 +104,16 @@ class DefaultKVCachePolicy(KVCachePolicy):
             use_replay_logging=self._replay_log_status != "none",
         )
 
+    def _set_replay_log_in_clone(self, replay_log: Optional[KVCacheReplayLog]):
+        """
+        Supports :meth:`clone` implementations in subclasses.
+
+        """
+        if replay_log is not None:
+            if self.replay_log_status != "record":
+                raise IndexError("Cannot clone a replaying policy")
+            self._replay_log = replay_log.copy()
+
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:
         return 0, dict()
 
@@ -354,7 +364,9 @@ class DenseKVCachePolicy(DefaultKVCachePolicy):
         return self.cache_length - self._input_pos
 
     def clone(self) -> "KVCachePolicy":
-        return DenseKVCachePolicy(**self._base_kwargs_for_clone())
+        result = DenseKVCachePolicy(**self._base_kwargs_for_clone())
+        result._set_replay_log_in_clone(self._replay_log)
+        return result
 
 
 DEFAULT_INIT_GRACE_TOKENS = 16
@@ -500,7 +512,9 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
         )
 
     def clone(self) -> "KVCachePolicy":
-        return LastRecentlyInsertedKVCachePolicy(**self._base_kwargs_for_clone())
+        result = LastRecentlyInsertedKVCachePolicy(**self._base_kwargs_for_clone())
+        result._set_replay_log_in_clone(self._replay_log)
+        return result
 
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:
         tk_p = bitsize_of(self.token_pos)

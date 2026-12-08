@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import replace
-from functools import partial
 from typing import Optional, Tuple, Dict, Any
 
 import torch
@@ -555,12 +554,52 @@ class TrainingReplayKVCacheDriver(DefaultKVCacheDriver):
                 layer_idx=self.layer_idx,
                 chunk_idx=chunk_idx,
             )
-            annotation_callback = partial(
-                create_ext_annotations,
-                node_annotations=self._node_annotations.nodes,
-                annot_kwargs=annot_kwargs,
-                verbose=self.debug_print_annotations,
-            )
+            node_annotations = self._node_annotations.nodes
+            verbose = self.debug_print_annotations
+            # Capture pre-extension buffers. When extend_kv=True,
+            # `reorder_buffer_given_extra_info` calls `torch.gather(buffer, ...)`
+            # which saves the pre-extension buffer as a pack argument. We need a
+            # matching annotation for it.
+            pre_ext_key = key.detach()
+            pre_ext_value = value.detach()
+
+            def _callback(
+                key_ext: torch.Tensor,
+                value_ext: torch.Tensor,
+                extra_info: Dict[str, Any],
+                extend_kv: bool,
+            ):
+                create_ext_annotations(
+                    key=key_ext,
+                    value=value_ext,
+                    extra_info=extra_info,
+                    extend_kv=extend_kv,
+                    node_annotations=node_annotations,
+                    annot_kwargs=annot_kwargs,
+                    verbose=verbose,
+                )
+                if extend_kv:
+                    # `torch.gather(buffer, -2, index)` in
+                    # `reorder_buffer_given_extra_info` saves the pre-extension
+                    # buffer as a pack arg when a multi-dimensional sort_index
+                    # is used (3D argsort path). Create matching annotations.
+                    # Condition: sort_index is present and multi-dimensional.
+                    # extra_info=None: chain walk reaches the right buffer
+                    # state; no reorder in apply_ext_annotation needed since
+                    # the pack arg is the pre-reorder (not post-reorder) buffer.
+                    sort_index = (extra_info or {}).get("sort_index")
+                    if sort_index is not None and sort_index.ndim > 1:
+                        create_ext_annotations(
+                            key=pre_ext_key,
+                            value=pre_ext_value,
+                            extra_info=None,
+                            extend_kv=False,
+                            node_annotations=node_annotations,
+                            annot_kwargs=annot_kwargs,
+                            verbose=verbose,
+                        )
+
+            annotation_callback = _callback
         if self._debug_tensors is not None:
             name = f"c{chunk_idx}-l{self.layer_idx}-{kind}"
             if name in self._debug_tensors:
