@@ -178,7 +178,8 @@ class H2OKVCachePolicy(AttnWeightsKVCachePolicy):
 
     def clone(self) -> KVCachePolicy:
         result = H2OKVCachePolicy(**self._base_kwargs_for_clone())
-        result._set_replay_log_in_clone(self._replay_log)
+        if self._replay_log is not None:
+            result._set_replay_log(self._replay_log)
         return result
 
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:
@@ -305,7 +306,8 @@ class VLengthH2OKVCachePolicy(H2OKVCachePolicy, VLengthInstantScoreMixin):
 
     def clone(self) -> KVCachePolicy:
         result = VLengthH2OKVCachePolicy(**self._base_kwargs_for_clone())
-        result._set_replay_log_in_clone(self._replay_log)
+        if self._replay_log is not None:
+            result._set_replay_log(self._replay_log)
         return result
 
 
@@ -390,7 +392,8 @@ class H2OOriginalKVCachePolicy(AttnWeightsKVCachePolicy):
 
     def clone(self) -> KVCachePolicy:
         result = H2OOriginalKVCachePolicy(**self._base_kwargs_for_clone())
-        result._set_replay_log_in_clone(self._replay_log)
+        if self._replay_log is not None:
+            result._set_replay_log(self._replay_log)
         return result
 
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:

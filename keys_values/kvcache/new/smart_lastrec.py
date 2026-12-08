@@ -348,7 +348,8 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
         result = SmartInitialLastRecentlyInsertedKVCachePolicy(
             **self._base_kwargs_for_clone()
         )
-        result._set_replay_log_in_clone(self._replay_log)
+        if self._replay_log is not None:
+            result._set_replay_log(self._replay_log)
         return result
 
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:

@@ -60,7 +60,10 @@ class KVCacheReplayLog:
             elif _pos > input_pos:
                 break
             _pos += entry.token_idx.shape[-1]
-        return None
+        if _pos == input_pos:
+            return len(self.entries)
+        else:
+            return None
 
 
 KVCacheReplayLogStatus = Literal["none", "record", "play"]
@@ -259,6 +262,15 @@ class KVCachePolicy(torch.nn.Module):
         """
         Creates a copy of the current object. Note that the replay log must
         be copied as well (shallow copy).
+
+        ATTENTION: At present, the result is a valid copy of this object
+        only if this object has just been created or reset. Our implementation
+        copies the replay log and also processes it, but if a subclass
+        maintains scores, these are not currently copied.
+
+        It is safe to use resulting objects on new sequences, but not
+        in order to continue processing a sequence that was started with
+        the current object.
 
         """
         raise NotImplementedError
@@ -731,6 +743,11 @@ class GenericKVCache(KVCache):
         self.driver.set_seq_length(seq_length)
 
     def clone(self) -> "KVCache":
+        """
+        ATTENTION: See :meth:`KVCachePolicy.clone` comments for restrictions
+        governing this method.
+
+        """
         return GenericKVCache(
             self.policy.clone(),
             self.driver.clone(),

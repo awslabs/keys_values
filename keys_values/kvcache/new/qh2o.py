@@ -211,7 +211,8 @@ class QuantizedH2OKVCachePolicy(H2OKVCachePolicy):
 
     def clone(self) -> KVCachePolicy:
         result = QuantizedH2OKVCachePolicy(**self._base_kwargs_for_clone())
-        result._set_replay_log_in_clone(self._replay_log)
+        if self._replay_log is not None:
+            result._set_replay_log(self._replay_log)
         return result
 
 
@@ -305,5 +306,6 @@ class QuantizedVLengthH2OKVCachePolicy(
 
     def clone(self) -> KVCachePolicy:
         result = QuantizedVLengthH2OKVCachePolicy(**self._base_kwargs_for_clone())
-        result._set_replay_log_in_clone(self._replay_log)
+        if self._replay_log is not None:
+            result._set_replay_log(self._replay_log)
         return result

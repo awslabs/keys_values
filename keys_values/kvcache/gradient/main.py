@@ -1035,6 +1035,18 @@ class LongContextGradientModel(LongContextInferenceModel):
         # Replay logs from KV caches are required in
         # :meth:`_backward_accumulate_gradients` (in old code only).
         if self._use_new_code:
+            if self.offload_device is not None:
+                # Replay logs were recorded in gpt_model (the GPU clone). Copy them
+                # back to the CPU original (gpt_model_old) before
+                # the clone is deleted, so the backward pass can access them via
+                # clone_for_replay().
+                for orig_cache, gpu_cache in zip(
+                    gpt_model_old.get_kv_caches(), gpt_model.get_kv_caches()
+                ):
+                    if orig_cache is not None and gpu_cache is not None:
+                        orig_cache.policy._set_replay_log(
+                            gpu_cache.policy.get_replay_log()
+                        )
             self._replay_logs = None
         else:
             self._replay_logs = []

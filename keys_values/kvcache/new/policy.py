@@ -104,15 +104,6 @@ class DefaultKVCachePolicy(KVCachePolicy):
             use_replay_logging=self._replay_log_status != "none",
         )
 
-    def _set_replay_log_in_clone(self, replay_log: Optional[KVCacheReplayLog]):
-        """
-        Supports :meth:`clone` implementations in subclasses.
-
-        """
-        if replay_log is not None:
-            if self.replay_log_status != "record":
-                raise IndexError("Cannot clone a replaying policy")
-            self._replay_log = replay_log.copy()
 
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:
         return 0, dict()
@@ -129,6 +120,26 @@ class DefaultKVCachePolicy(KVCachePolicy):
 
     def get_replay_log(self) -> Optional[KVCacheReplayLog]:
         return self._replay_log
+
+    def _set_replay_log(self, replay_log: KVCacheReplayLog):
+        """
+        Supports :meth:`clone` implementations in subclasses.
+        Note that apart from taking a copy of `replay_log`, we also call
+        :meth:`_setup_for_replay` in order to process the log entries.
+
+        ATTENTION: We cannot guarantee that the resulting object state is the
+        same as if :meth:`prefill` and :meth:`forward` had been called regularly.
+        This is because :meth:`_setup_for_replay` only processes entries for
+        replaying, whereas the original policy may maintain scores. Do not use
+        this method externally, unless you understand the consequences.
+
+        """
+        if self.replay_log_status != "record":
+            raise IndexError("Cannot clone a replaying policy")
+        # Process all log entries
+        input_pos = len(replay_log)
+        self._setup_for_replay(replay_log.copy(), input_pos)
+        self._replay_log_status = "record"
 
     def _setup_for_replay(self, replay_log: KVCacheReplayLog, input_pos: int) -> None:
         chunk_idx = replay_log.chunk_idx(input_pos)
@@ -365,7 +376,8 @@ class DenseKVCachePolicy(DefaultKVCachePolicy):
 
     def clone(self) -> "KVCachePolicy":
         result = DenseKVCachePolicy(**self._base_kwargs_for_clone())
-        result._set_replay_log_in_clone(self._replay_log)
+        if self._replay_log is not None:
+            result._set_replay_log(self._replay_log)
         return result
 
 
@@ -513,7 +525,8 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
 
     def clone(self) -> "KVCachePolicy":
         result = LastRecentlyInsertedKVCachePolicy(**self._base_kwargs_for_clone())
-        result._set_replay_log_in_clone(self._replay_log)
+        if self._replay_log is not None:
+            result._set_replay_log(self._replay_log)
         return result
 
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:

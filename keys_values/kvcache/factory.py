@@ -573,6 +573,8 @@ def deallocate_kv_cache_buffers(caches: List[KVCache]):
             # calling :meth:`deallocate` multiple times is fine.
             if isinstance(buffers, QuantizedKVCacheBuffers):
                 buffers.dequant_buffers.deallocate()
+        elif cache is not None and isinstance(cache, GenericKVCache):
+            cache.driver.deallocate_buffers()
 
 
 def deallocate_kv_cache_buffers_of_model(gpt_model: GPT):
