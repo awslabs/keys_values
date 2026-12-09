@@ -40,7 +40,7 @@ class KVCacheReplayLog:
         return sum(self.chunk_lens())
 
     def chunk_lens(self) -> List[int]:
-        return [e.token_idx.shape[-1] for e in self.entries]
+        return [entry.token_idx.shape[-1] for entry in self.entries]
 
     @property
     def num_chunks(self) -> int:
@@ -58,7 +58,7 @@ class KVCacheReplayLog:
             if _pos == input_pos:
                 return idx
             elif _pos > input_pos:
-                break
+                return None
             _pos += entry.token_idx.shape[-1]
         if _pos == input_pos:
             return len(self.entries)
@@ -260,17 +260,17 @@ class KVCachePolicy(torch.nn.Module):
 
     def clone(self, copy_replay_log: bool = True) -> "KVCachePolicy":
         """
-        Creates a copy of the current object. Note that the replay log must
-        be copied as well (shallow copy).
+        Creates a copy of the current object. Note that the replay log is copied
+        as well (shallow copy) if `copy_replay_log == True`.
 
         ATTENTION: At present, the result is a valid copy of this object
         only if this object has just been created or reset. Our implementation
         copies the replay log and also processes it, but if a subclass
         maintains scores, these are not currently copied.
 
-        It is safe to use resulting objects on new sequences, but not
-        in order to continue processing a sequence that was started with
-        the current object.
+        It is safe to use resulting objects on new sequences, or to call
+        :meth:`clone_for_replay` on, but not in order to continue processing a
+        sequence that was started with the current object.
 
         Args:
             copy_replay_log: If `False`, the replay log is not copied, and the
