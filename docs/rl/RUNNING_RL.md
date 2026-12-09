@@ -111,8 +111,10 @@ HF_HUB_DISABLE_XET=1 litgpt download Qwen/Qwen3-1.7B
 
 ## 2. One run = one GPU
 
-The driver is single-device. Pin it with `CUDA_VISIBLE_DEVICES=<N>`; eight
-independent processes on a p4d is the intended way to use the machine, e.g.
+The driver is single-device by default (`--distributed` spreads one run over
+several GPUs, see section 4). Pin a single-device run with
+`CUDA_VISIBLE_DEVICES=<N>`; eight independent processes on a p4d is the
+intended way to use the machine, e.g.
 
 ```bash
 for g in 0 1 2 3 4 5 6 7; do
@@ -171,6 +173,33 @@ top-p 0.95; `truncated` is the fraction of samples that ran out of budget
 inside `<think>`. Eval is slow: one AIME set (n=30) at a 32k cutoff takes
 several hours, which is why the recipe below evaluates every 100 steps and
 skips the step-0 eval.
+
+Eval sets (`--eval-sets`, comma-separated; default
+`math500,aime24,aime25,amc23`, the Sparrow protocol). All are public Hub
+datasets. `--n-eval N` takes the same seeded random subset of N problems
+for every set.
+
+| Name | Hub dataset (config, split) | Problems |
+|---|---|---|
+| `math500` | `HuggingFaceH4/MATH-500` (test) | 500 |
+| `aime24` | `HuggingFaceH4/aime_2024` (train) | 30 |
+| `aime25` | `yentinglin/aime_2025` (default, train) | 30 |
+| `amc23` | `math-ai/amc23` (test) | 40 |
+| `aime26` | `MathArena/aime_2026` (default, train) | 30 |
+| `hmmt25` | `MathArena/hmmt_feb_2025` (default, train), HMMT February 2025 | 30 |
+| `olympiadbench` | `Hothan/OlympiadBench` (`OE_TO_maths_en_COMP`, train) | 581 of 674 |
+| `minerva` | `math-ai/minervamath` (default, test), Minerva Math / OCWCourses | 272 |
+
+`olympiadbench` keeps only the problems with a single final answer
+(`is_multiple_answer` false); the 93 multi-answer problems are dropped
+because the reward scores one boxed answer. `minerva` gold answers in Python
+float notation (`4.5e33`, 58 rows) are rewritten as `4.5 \times 10^{33}`,
+because math-verify parses `4.5e33` as 4.5·e·33. Every gold answer of the
+new sets parses with math-verify and its boxed form scores 1.0. For a few
+the parse does not cover the whole string (`minerva` 9 of 272, e.g.
+`np.arcsin(10/13)` or a trailing unit as in `\frac{37}{4} m`;
+`olympiadbench` 5 of 581, e.g. `t(0,4]`); those rows are kept, but an
+equivalent answer written differently from the gold may be scored 0.
 
 ## 3. The current recipe ("aa3z32k") and its arms
 
@@ -336,7 +365,120 @@ the second.
   grows to ~8 GB (4B) / ~16 GB (8B). Step and eval time grow with cutoff and
   model size; plan for multi-week runs at 64k.
 
-## 4. Runs we want
+## 4. Multi-GPU (data parallel)
+
+`--distributed` runs one GRPO run over N GPUs of one machine: rank r of N
+runs micro-batches r, r+N, ... of every step (the same problems, in the same
+order, as the single-GPU loop), the gradients are summed across ranks before
+the optimizer step, and every rank applies the identical update. Launch with
+`torchrun`, one process per GPU; the H2O K=16384 arm of the recipe on four
+GPUs is
+
+```bash
+torchrun --standalone --nproc_per_node 4 examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --seed 1 --out-dir ~/runs/aa3z32k_h2o16384_s1 --distributed
+```
+
+`--standalone` and `--nproc_per_node` are torchrun options; `--distributed`
+(plus `--dist-timeout-hours`, below) are the only new driver flags. Design and
+rationale: `docs/rl/DATA_PARALLEL_PLAN.md`.
+
+- `--prompts-per-update` must be divisible by `--nproc_per_node`. Otherwise
+  the driver stops before any download with
+  `--prompts-per-update (P) must be divisible by the world size (N)`. With
+  N = PPU (4 in the recipe) each rank runs one micro-batch per step and the
+  step takes about as long as its longest rollout instead of the sum of four.
+- Memory per GPU is what one single-GPU run uses (full model copy, own KV
+  caches, own optimizer state): ~22 GiB for H2O K=16384 with
+  `--grad-micro-batch 2`, ~32 GiB dense, for 1.7B at 32k.
+- Rank 0 alone prints the start-up and `step` lines (redirect stdout to
+  `job.log` as in section 2) and writes `history.json`, `final.pt` and, with
+  `--save-intermediate`, `step<N>.pt`. The step line and `history.json` keys
+  are those of section 2; `sec` on rank 0 includes the wait for the slowest
+  rank, so it is the true step time. Two keys are appended to every step
+  entry in all modes: `problems` (record ids in micro-batch order) and
+  `prompt_rewards` (per-prompt mean reward in the same order).
+- Eval runs on rank 0 only. The other ranks poll `out_dir/eval_done_<step>`
+  every 60 s (`eval_done_0` for the step-0 eval) and start the next step when
+  it appears; rank 0 deletes stale markers at start-up. Eval hours therefore
+  do not shrink with N (sharded eval is phase 2 of the plan, pending). The
+  final eval runs after the process group is closed, so it needs no marker.
+- Rollout seeds: with `world_size > 1` the sampler is reseeded before every
+  rollout with `seed * 1_000_003 + step * 8191 + micro`, where `micro` is
+  the global micro-batch index, so ranks sample different completions and a
+  given `(seed, step, micro)` reproduces regardless of N. A single-process
+  run keeps today's RNG stream (one `torch.manual_seed(--seed)` at start-up)
+  unless `KV_GRPO_SEED_PER_PROMPT=1` is set, which applies the same reseed
+  rule and makes its rollouts comparable with an N-GPU run.
+- The collectives (gradient all-reduce, metrics gather) have a timeout of
+  `--dist-timeout-hours` (default 6 h) instead of NCCL's 10 min: ranks reach
+  them hours apart when one group runs to 30k tokens while another stops at
+  8k. Use `--dist-timeout-hours 24` for `--max-new-tokens` >= 48k: on H100,
+  dense Qwen3-1.7B at a 64k cutoff with 4 ranks, rank 0 was still generating
+  step 11 after the other ranks had waited 6 h at the all-reduce, and NCCL
+  aborted the run. The eval wait is a file poll, not a collective, so a
+  15-30 h eval never sits inside a timeout.
+- `--eval-only` cannot be combined with `--distributed`.
+
+### GPU smoke test
+
+Both checks use the recipe's `$COMMON` from section 3; the flags given after
+it override its `--steps 200` (argparse keeps the last value).
+
+(i) N=1 under torchrun is bitwise the plain single-GPU run:
+
+```bash
+torchrun --standalone --nproc_per_node 1 examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --steps 2 --eval-every 100 --skip-initial-eval --seed 1 \
+  --out-dir ~/runs/dp_n1_dist --distributed
+CUDA_VISIBLE_DEVICES=0 python examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --steps 2 --eval-every 100 --skip-initial-eval --seed 1 \
+  --out-dir ~/runs/dp_n1_plain
+python - <<'EOF'
+import json, torch, os
+d, p = os.path.expanduser("~/runs/dp_n1_dist"), os.path.expanduser("~/runs/dp_n1_plain")
+hd, hp = json.load(open(f"{d}/history.json")), json.load(open(f"{p}/history.json"))
+for a, b in zip([e for e in hd if "reward" in e], [e for e in hp if "reward" in e]):
+    assert all(a[k] == b[k] for k in ("reward", "mean_len", "grad_peak_device_mib", "problems")), (a, b)
+sd, sp = torch.load(f"{d}/final.pt", map_location="cpu"), torch.load(f"{p}/final.pt", map_location="cpu")
+assert sd.keys() == sp.keys() and all(torch.equal(sd[k], sp[k]) for k in sd), "final.pt differs"
+print("N=1 bitwise OK")
+EOF
+```
+
+(ii) N=4 against N=1 with the same per-prompt rollout seeds on both:
+
+```bash
+KV_GRPO_SEED_PER_PROMPT=1 CUDA_VISIBLE_DEVICES=0 python examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --prompts-per-update 4 --steps 2 --eval-every 100 --skip-initial-eval --seed 1 \
+  --out-dir ~/runs/dp_smoke_n1
+KV_GRPO_SEED_PER_PROMPT=1 torchrun --standalone --nproc_per_node 4 examples/rl/grpo_rlvr.py $COMMON \
+  --kv-cache-name h2o-default --cache-length 16384 --grad-micro-batch 2 \
+  --prompts-per-update 4 --steps 2 --eval-every 100 --skip-initial-eval --seed 1 \
+  --out-dir ~/runs/dp_smoke_n4 --distributed
+python - <<'EOF'
+import json, os
+h = {n: [e for e in json.load(open(os.path.expanduser(f"~/runs/dp_smoke_{n}/history.json"))) if "reward" in e] for n in ("n1", "n4")}
+s1, s4 = h["n1"][0], h["n4"][0]
+assert s1["problems"] == s4["problems"] and s1["prompt_rewards"] == s4["prompt_rewards"] and s1["mean_len"] == s4["mean_len"], (s1, s4)
+t1, t4 = h["n1"][1], h["n4"][1]
+assert t1["problems"] == t4["problems"], (t1["problems"], t4["problems"])
+print("step 2 rewards", t1["prompt_rewards"], t4["prompt_rewards"])
+print("speedup", [a["sec"] / b["sec"] for a, b in zip(h["n1"], h["n4"])])
+EOF
+```
+
+Step 1 must agree exactly on `problems`, `prompt_rewards` and `mean_len`
+(same weights, same seeds per prompt). After step 1 the weights differ by
+the rounding of the bf16 all-reduce, so step 2 must agree on `problems` and
+its rewards agree within sampling noise, not bitwise. The `sec` ratio is the
+measured speedup (expect 3-4x when the four groups have similar lengths).
+
+## 5. Runs we want
 
 | priority | run | GPU memory |
 |---|---|---|
@@ -349,7 +491,7 @@ the second.
 Do not rerun 1.7B H2O K=8192 at the 32k cutoff: it is known to fail. The
 seed-0 runs of the first two rows are ours; start your seeds at 1.
 
-## 5. Sending results back
+## 6. Sending results back
 
 Only `history.json` and `job.log` are needed (skip `final.pt` unless asked):
 
@@ -360,7 +502,7 @@ tar czf aa3z32k_dense_s1.tgz -C ~/runs aa3z32k_dense_s1 --exclude='*.pt'
 Share the tarball, or `aws s3 cp` it to a bucket we will give you. A partial
 run is still useful: `history.json` is rewritten after every step.
 
-## 6. Known issues
+## 7. Known issues
 
 - **Upstream issue #159** (FlashInfer decode without attention weights
   crashes for GQA group sizes outside {1,2,3,4,6,8}): hit the *dense* arm
@@ -385,3 +527,165 @@ run is still useful: `history.json` is rewritten after every step.
   the last step survives. `--save-intermediate` saves policy weights at each
   eval, and `--checkpoint <file> --eval-only` can score them, but training
   cannot be resumed from them.
+
+## 8. Long-context tasks: RULER QA and LongReason
+
+`examples/rl/grpo_longctx.py --task ruler_qa1|ruler_qa2|longreason` trains
+GRPO on two synthetic long-context benchmarks with verifiable rewards and a
+held-out eval. Data and rewards are in `keys_values/rl/longctx_tasks.py`.
+Flags, step line (`reward | sec | len spread overlong_frac raw | ctx | dev
+peak | grad`) and `history.json` follow `grpo_rlvr.py`; the model, cache and
+eval code follow `grpo_helmet.py`. `--eval-only` scores the base model (or
+`--checkpoint`) and writes `eval_base.json`.
+
+### Data sources and train/eval split
+
+- **RULER qa_1 / qa_2** (NVIDIA/RULER at commit `c3f5e3b`, the one
+  `keys_values/data/load_ruler_dev_eval.py` pins). The prompt is RULER's qa
+  template plus `" Answer:"` (`scripts/data/synthetic/constants.py`), with
+  `Document {i}:` paragraphs joined by blank lines. Generation ports
+  `read_squad`, `read_hotpotqa`, `generate_input_output` and the binary
+  search of `generate_samples` in `scripts/data/synthetic/qa.py`.
+  - qa_1: HF `rajpurkar/squad_v2`, config `squad_v2` (SQuAD 2.0, as RULER;
+    unanswerable questions dropped). The gold paragraph comes first, then the
+    other paragraphs of the same article, then random paragraphs.
+  - qa_2: HF `hotpotqa/hotpot_qa`, config `distractor`. Each question keeps
+    its 2 gold and 8 original distractor paragraphs, padded with random
+    paragraphs.
+  - Train prompts use the HF `train` split for both the questions and the
+    distractor pool; eval prompts use `validation` for both, in source order,
+    so the first N eval questions are RULER's first N samples. Train and eval
+    share no question. qa_1 also shares no paragraph (SQuAD's splits use
+    disjoint articles). qa_2 paragraphs overlap, because both HotpotQA splits
+    draw on the same Wikipedia: 41,016 of the 66,635 validation paragraphs
+    (62%) are also in the train pool, 6,599 of the 7,405 validation questions
+    (89%) have at least one gold paragraph there and 4,206 (57%) have both.
+    So qa_2 eval measures held-out questions, not unseen documents. The
+    training set is unbounded (`--n-train`, default 512). Validation pools:
+    5,928 answerable SQuAD questions, 7,405 HotpotQA questions.
+  - Two deviations from RULER: every example gets its own RNG for
+    distractor sampling and shuffling (RULER's fixed-seed shuffle puts the
+    gold paragraph at the same position in every sample, a shortcut a policy
+    could learn), and after RULER's "drop 10 documents until it fits" the
+    generator adds single documents back while the sample fits, so every
+    sample ends within about one paragraph of the target.
+  - Generation depends only on (task, split, length, question), not on
+    `--seed`, so dense and H2O arms see byte-identical prompts.
+- **LongReason** (arXiv 2501.15089): HF `lz1bytedance/LongReason`, revision
+  `2b080b6`, one split per length (`8k` ... `128k`, 794 questions each, the
+  same `example_idx` set in every split). The `prompt` field is used verbatim
+  (it asks for step-by-step analysis and a last line "The answer is X").
+  There is no training split: a question is held out iff
+  `sha256(example_idx) % 100 < 20`, which gives **145 eval / 649 train at
+  every length**, and all lengths of a question land on the same side.
+  `--n-train` defaults to the whole train split (649) for LongReason.
+
+### Lengths
+
+`--max-length 8k|16k|32k|64k|128k` (default 32k). RULER prompts are generated
+so that `tokens(prompt) + 32 <= 8192 * n` with the model tokenizer (RULER's
+definition, 32 = its QA generation budget); the chat template adds about 20
+tokens. LongReason split names are the paper's lengths; with the Qwen3
+tokenizer the prompts are shorter:
+
+| split | min | mean | max (Qwen3 tokens) |
+|---|---|---|---|
+| 16k | 11,063 | 11,929 | 12,498 |
+| 32k | 24,026 | 25,627 | 26,105 |
+| 64k | 51,476 | 53,041 | 53,781 |
+| 128k | 106,241 | 107,871 | 108,972 |
+
+Qwen3-1.7B's configured context is 40,960 tokens, so 64k and 128k inputs go
+beyond it (as in the HELMET nq 64k runs).
+
+### Rewards
+
+Thinking (`<think>...</think>`) is stripped before scoring; an unterminated
+think block scores 0.
+
+- RULER: RULER's qa metric `string_match_part`: 1 iff any reference answer
+  is contained in the output, case-insensitive (after RULER's
+  `postprocess_pred`). Eval also logs `em` (substring exact match) and `f1`
+  (unigram F1), max over references. A substring reward can be gamed by
+  listing candidates; the 32-token budget bounds this, watch eval em/f1.
+- LongReason: 1 iff the option letter equals the gold letter. The letter is
+  read after the last "the answer is" (case-insensitive; the paper reads the
+  first character after that phrase), with markup like `(C)`, `**C**`,
+  `$\boxed{C}$` allowed; fallbacks: last `\boxed{C}`, last `Answer: C`, an
+  output that is only a letter. Eval logs `parsed_frac`.
+
+`--max-new-tokens` defaults to 32 for RULER (RULER's budget, also the HELMET
+grid's) and 1024 for LongReason (the prompt asks for step-by-step analysis
+even with `--no-think`; the gold analyses are about 250 tokens). Watch
+`overlong_frac`; with thinking on, LongReason needs several thousand tokens.
+
+### Commands
+
+Run from the repo root. From a git worktree with the venv's editable install
+pointing elsewhere, prefix `PYTHONPATH=$PWD`. Grid conventions: H2O K about
+input/2; the dense arm uses `--cache-length 0`, which sizes the cache to the
+longest prompt + `--max-new-tokens` + 8 (dense needs cache >= input +
+max-new-tokens). On 80 GB, dense OOMed at HELMET nq 64k, so run dense/H2O
+pairs at 32k and H2O only at 64k, plus a 2-step dense OOM check.
+
+```bash
+COMMON="--device cuda --model Qwen/Qwen3-1.7B --no-think \
+  --group-size 8 --prompts-per-update 2 --adv-mode grpo \
+  --lr 5e-6 --optimizer paged_adamw8bit --chunk-size 1024 \
+  --fast-generate-chunk-size 0 --eval-every 100"
+RULER="$COMMON --n-eval 100"
+LR="$COMMON --task longreason --n-eval 145"
+```
+
+RULER qa_2 (HotpotQA) at 32k, dense vs H2O K=16384 (replace `ruler_qa2` by
+`ruler_qa1` for SQuAD):
+
+```bash
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 32k \
+  --steps 1500 --kv-cache-name dense-default --cache-length 0 \
+  --seed 0 --out-dir ~/runs/rulerqa2_32k_dense_s0
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 32k \
+  --steps 1500 --kv-cache-name h2o-default --cache-length 16384 \
+  --seed 0 --out-dir ~/runs/rulerqa2_32k_h2o16384_s0
+```
+
+RULER at 64k, H2O K=32768, and the dense OOM check:
+
+```bash
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 64k \
+  --steps 500 --kv-cache-name h2o-default --cache-length 32768 \
+  --grad-micro-batch 2 --seed 0 --out-dir ~/runs/rulerqa2_64k_h2o32768_s0
+python examples/rl/grpo_longctx.py $RULER --task ruler_qa2 --max-length 64k \
+  --steps 2 --kv-cache-name dense-default --cache-length 0 \
+  --grad-micro-batch 1 --seed 0 --out-dir ~/runs/rulerqa2_64k_densecheck
+```
+
+LongReason at 32k (prompts about 25.6k tokens, so K=12288 is about input/2),
+dense vs H2O:
+
+```bash
+python examples/rl/grpo_longctx.py $LR --max-length 32k --steps 500 \
+  --kv-cache-name dense-default --cache-length 0 \
+  --seed 0 --out-dir ~/runs/longreason_32k_dense_s0
+python examples/rl/grpo_longctx.py $LR --max-length 32k --steps 500 \
+  --kv-cache-name h2o-default --cache-length 12288 \
+  --seed 0 --out-dir ~/runs/longreason_32k_h2o12288_s0
+```
+
+LongReason at 64k (prompts about 53k tokens), H2O K=26624, and the dense OOM
+check (dense cache about 54.8k):
+
+```bash
+python examples/rl/grpo_longctx.py $LR --max-length 64k --steps 500 \
+  --kv-cache-name h2o-default --cache-length 26624 --grad-micro-batch 2 \
+  --seed 0 --out-dir ~/runs/longreason_64k_h2o26624_s0
+python examples/rl/grpo_longctx.py $LR --max-length 64k --steps 2 \
+  --kv-cache-name dense-default --cache-length 0 --grad-micro-batch 1 \
+  --seed 0 --out-dir ~/runs/longreason_64k_densecheck
+```
+
+Base-model reference numbers: add `--eval-only` (no training data is
+generated) to any of the commands above. Generating RULER prompts tokenizes
+each candidate prompt a few times: about 0.5 s per prompt at 32k and 1 s at
+64k on a laptop CPU, so the default 512 training prompts add about 4 min
+(32k) or 9 min (64k) before the step-0 eval.

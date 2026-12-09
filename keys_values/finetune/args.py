@@ -620,8 +620,7 @@ class EvalArgs(_EvalArgs):
             given and positive. Size of `kv_lens`, which are buffer lengths
             `<= cache_length`. Must be `>= 2`. Use this if prompts are often
             shorter than `cache_length`. This is also the maximum number of
-            compiled graphs. Since each compiled graph occupies GPU memory, do
-            not use this feature if you run out of memory with it.
+            compiled graphs.
         fast_generate_min_kv_len: Only used if `fast_generate_chunk_size` is
             given and positive, and if `fast_generate_num_kv_lens` is given.
             Provides first value of `kv_lens`.
