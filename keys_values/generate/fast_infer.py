@@ -422,10 +422,11 @@ class SingleTokenFastInferenceDriver:
     - We use SDPA kernels where NaN -> -infty before the softmax
 
     Choice of `kv_lens`: The more entries, the more graphs may be compiled.
-    Since each graph needs GPU memory, you may run out of memory (in which
-    case you cannot use the feature). It also implies overhead and spikes
+    The different graphs share most of the GPU memory they use, so quite a
+    number of them can be used. More graphs implies some overhead and spikes
     which could affect inference latency. But more entries also mean less NaN
-    padding.
+    padding, so faster generation when prompts are significantly shorter than
+    the cache length.
     """
 
     def __init__(
