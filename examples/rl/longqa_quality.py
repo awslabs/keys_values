@@ -19,7 +19,7 @@ the same set of long-context QA examples under a full (dense) KV cache vs H2O
 at several cache budgets. If H2O already degrades accuracy at inference, RL
 won't fix it; if it holds, the dense-vs-H2O GRPO comparison is worth running.
 
-    python examples/longqa_quality.py --device cuda \
+    python examples/rl/longqa_quality.py --device cuda \
         --model Qwen/Qwen2.5-0.5B-Instruct \
         --context-len 8192 --n-examples 40 --h2o-budgets 1024,2048,4096
 """
@@ -30,24 +30,24 @@ import argparse
 import sys
 from pathlib import Path
 
-import lightning as L
 import torch
 from litgpt.prompts import PromptStyle, has_prompt_style, load_prompt_style
 from litgpt.tokenizer import Tokenizer
 from litgpt.utils import (
     auto_download_checkpoint,
     check_valid_checkpoint_dir,
-    load_checkpoint,
 )
 
 sys.path.insert(0, str(Path(__file__).parent))
 from longqa_task import build_dataset, left_pad  # noqa: E402
 
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
+from keys_values.finetune.utils import load_checkpoint
+from keys_values.rl.runtime import SingleDevice
 from keys_values.config import Config
 from keys_values.data.constants import LIT_MODEL_FNAME
 from keys_values.evaluation.metrics import sub_exact_match
-from keys_values.finetune.args import KVCacheArgs, SDPAArgs
-from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.kvcache.factory import (
     KVCacheFactory,
     deallocate_kv_cache_buffers_of_model,
@@ -72,7 +72,7 @@ def eval_accuracy(
     pad_id,
     eos_id,
     fabric,
-    disable_flashinfer,
+    args,
     config,
 ):
     deallocate_kv_cache_buffers_of_model(gpt_model)
@@ -85,8 +85,9 @@ def eval_accuracy(
     # Attention as finetune and eval configure it: _sdpa_mode picks PyTorch
     # SDPA for prefill, FlashInfer for chunks that need attention weights and
     # FlexAttention otherwise; the fast single-token graph runs FlexAttention
-    # with these kv_lens. Updates `ckw`: the caches build their own MHA.
-    get_mha_and_cache_kwargs(
+    # with these kv_lens. Also updates `ckw`: the caches build
+    # their own MHA.
+    mha_kwargs = get_mha_and_cache_kwargs(
         attention_forward_temp_size_gb=None,
         config=config,
         kv_cache=KVCacheArgs(
@@ -98,7 +99,7 @@ def eval_accuracy(
         sdpa=SDPAArgs(
             flex_attention=fabric.device.type == "cuda",  # Flex needs CUDA
             flex_extend_kv=False,
-            flashinfer_attention=not disable_flashinfer,
+            flashinfer_attention=not args.disable_flashinfer,
         ),
         yarn_rope=False,
         devices=1,
@@ -183,11 +184,7 @@ def main() -> None:
     task_modes = [t.strip() for t in args.tasks.split(",")]
     sparse_caches = [c.strip() for c in args.caches.split(",")]
     dtype = torch.float32 if args.device == "cpu" else torch.bfloat16
-    fabric = L.Fabric(
-        devices=1,
-        accelerator=args.device,
-        precision="32-true" if args.device == "cpu" else "bf16-true",
-    )
+    fabric = SingleDevice.create(args.device)
 
     checkpoint_dir = auto_download_checkpoint(
         model_name=args.model, access_token=args.access_token
@@ -207,7 +204,7 @@ def main() -> None:
     with fabric.init_module(empty_init=True):
         gpt_model = GPT(config)
     check_valid_checkpoint_dir(checkpoint_dir)
-    load_checkpoint(fabric, gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
+    load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
     gpt_model.to(fabric.device)
 
     print(
@@ -231,7 +228,7 @@ def main() -> None:
             pad_id,
             eos_id,
             fabric,
-            args.disable_flashinfer,
+            args,
             config,
         )
 
