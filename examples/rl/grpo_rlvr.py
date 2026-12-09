@@ -621,6 +621,25 @@ def main() -> None:
         pad_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else 0
     eos_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else None
 
+    eval_sets = {
+        k: load_problems(k, EVAL_SETS, args.n_eval)
+        for k in args.eval_sets.split(",")
+        if k
+    }
+    for k, v in eval_sets.items():
+        print(f"eval {k}: {len(v)} problems x {args.eval_samples} samples", flush=True)
+    train_records = []
+    if not args.eval_only:
+        train_records = load_problems(
+            args.train_dataset,
+            TRAIN_SETS,
+            args.train_limit,
+            difficulty_max=args.difficulty_max,
+            difficulty_min=args.difficulty_min,
+        )
+        random.Random(args.seed).shuffle(train_records)
+        print(f"train {args.train_dataset}: {len(train_records)} problems", flush=True)
+
     check_valid_checkpoint_dir(checkpoint_dir)
     cache_kwargs = {}
     if (
