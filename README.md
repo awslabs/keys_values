@@ -414,11 +414,13 @@ from the default way of single token inference. Note:
   `--eval.fast_generate_num_kv_lens` (must be `>= 2`) and
   `--eval.fast_generate_min_kv_len`.
   In this case, up to `fast_generate_num_kv_lens` compiled graphs are maintained
-  for different buffer lengths smaller or equal to the cache length.
+  for different buffer lengths smaller than or equal to the cache length.
   `fast_generate_min_kv_len` is the smallest buffer length for which a graph
-  is compiled. Since each graph needs its own GPU memory, this feature can be
-  used only if enough GPU memory is available. It can reduce runtime by faster
-  MHA computations, since less padding needs to be used.
+  is compiled. Since multiple compiled graphs tend to share most of their GPU
+  memory, you can use this feature with limited memory as well, but there is some
+  overhead for each graph. Also, you will see initial latency spikes whenever a
+  graph is compiled. The feature can reduce runtime by faster MHA computations,
+  since less padding needs to be used.
 * By default, single token inference uses FlexAttention SDPA if it is available.
   But if `--eval.fast_generate_eager_sdpa_tmp_array_limit_gb 2` is set, we use
   eager SDPA for the single token inference instead. Here, "2" is the size of
