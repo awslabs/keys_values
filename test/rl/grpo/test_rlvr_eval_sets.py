@@ -17,6 +17,7 @@ aime26,hmmt25,olympiadbench,minerva`): field mapping and reward on the gold
 answer. The network test (real Hub rows) runs only with KV_NET_TESTS=1.
 """
 
+import ast
 import importlib.util
 import os
 from pathlib import Path
@@ -129,6 +130,32 @@ def test_n_eval_subset_is_deterministic(fake_hub, key):
     a = load_problems(key, EVAL_SETS, limit=1, verbose=False)
     b = load_problems(key, EVAL_SETS, limit=1, verbose=False)
     assert len(a) == 1 and a == b
+
+
+def test_main_loads_datasets_only_in_prepare_data():
+    # `main()` loads eval and train sets once per rank, inside `prepare_data()`
+    # (#189). A merge resolution once kept a second, pre-#189 copy in `main()`.
+    tree = ast.parse(Path(_driver.__file__).read_text())
+    main = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"
+    )
+    prepare = next(
+        n
+        for n in ast.walk(main)
+        if isinstance(n, ast.FunctionDef) and n.name == "prepare_data"
+    )
+
+    def calls(node):
+        return [
+            n
+            for n in ast.walk(node)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "load_problems"
+        ]
+
+    assert len(calls(prepare)) == 2  # eval sets, train set
+    assert len(calls(main)) == len(calls(prepare))
 
 
 @pytest.mark.skipif(
