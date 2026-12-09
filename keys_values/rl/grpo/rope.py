@@ -36,11 +36,13 @@ plain RoPE extrapolation beyond it. Rollout, gradient pass and eval then use
 the same encoding regardless of the width each phase sets.
 """
 
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import torch
 
 from keys_values.config import Config
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.pos_encoding import (
     LinearPositionEncoding,
     PositionEncoding,
@@ -77,13 +79,60 @@ def rl_position_encoding(config: Config) -> PositionEncoding:
     :class:`NativeRoPEPositionEncoding` instead of the width-dependent linear
     interpolation.
 
-    The model needs it, e.g. ``mha_kwargs["pos_encoding"] = ...`` on the
-    kwargs of ``get_mha_and_cache_kwargs`` before ``GPT(config,
-    **mha_kwargs)``: RoPE is applied by ``gpt_model.mha`` in every phase
-    (decode, the fast single-token graph, chunked gradient cells, dense
-    baseline). The caches' own MHA objects use their encoding for the SDPA
-    scale only, which is ``1 / sqrt(head_size)`` either way.
+    RoPE is applied by ``gpt_model.mha`` in every phase (decode, the fast
+    single-token graph, chunked gradient cells, dense baseline); the caches'
+    own MHA objects use their encoding for the SDPA scale. The RL drivers
+    get MHA and cache kwargs from :func:`rl_mha_and_cache_kwargs`, which
+    gives both the same encoding object.
     """
     if config.rope_adjustments is not None:
         return position_encoding_factory(config)
     return NativeRoPEPositionEncoding(config)
+
+
+def rl_mha_and_cache_kwargs(
+    config: Config,
+    kv_cache: KVCacheArgs,
+    sdpa: SDPAArgs,
+    pos_encoding: Optional[PositionEncoding] = None,
+    attention_forward_temp_size_gb: Optional[float] = None,
+    devices: int = 1,
+) -> Dict[str, Any]:
+    """
+    ``get_mha_and_cache_kwargs(..., yarn_rope=False)`` for the RL drivers,
+    with :func:`rl_position_encoding` as position encoding for both the model
+    and the KV caches.
+
+    ``get_mha_and_cache_kwargs`` copies its MHA kwargs, including its default
+    ``pos_encoding``, into ``kv_cache.cache_kwargs``, and each cache builds
+    its own MHA from them. Here the same encoding object is set in the
+    returned MHA kwargs and in ``kv_cache.cache_kwargs``, so the caches use
+    the model's encoding (and its SDPA scale).
+
+    Args:
+        config: Model configuration
+        kv_cache: KV cache arguments; ``kv_cache.cache_kwargs`` is updated
+            in place, as by ``get_mha_and_cache_kwargs``.
+        sdpa: SDPA arguments
+        pos_encoding: Encoding to share, e.g. ``gpt_model.mha.pos_encoding``
+            of a model created before the caches. Defaults to
+            ``rl_position_encoding(config)``.
+        attention_forward_temp_size_gb: See ``get_mha_and_cache_kwargs``
+        devices: See ``get_mha_and_cache_kwargs``
+
+    Returns:
+        ``mha_kwargs`` for ``GPT(config, **mha_kwargs)``
+    """
+    mha_kwargs = get_mha_and_cache_kwargs(
+        attention_forward_temp_size_gb=attention_forward_temp_size_gb,
+        config=config,
+        kv_cache=kv_cache,
+        sdpa=sdpa,
+        yarn_rope=False,
+        devices=devices,
+    )
+    if pos_encoding is None:
+        pos_encoding = rl_position_encoding(config)
+    mha_kwargs["pos_encoding"] = pos_encoding
+    kv_cache.cache_kwargs["pos_encoding"] = pos_encoding
+    return mha_kwargs

@@ -51,7 +51,6 @@ from litgpt.utils import (
 )
 
 from keys_values.finetune.args import KVCacheArgs, SDPAArgs
-from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.finetune.utils import load_checkpoint
 from keys_values.rl.runtime import SingleDevice
 from keys_values.config import Config
@@ -65,6 +64,7 @@ from keys_values.rl.grpo.attention import gradient_train_cache_kwargs
 from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step, has_signal
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_mha_and_cache_kwargs
 
 # Qwen3 non-thinking mode: what Qwen3's chat template appends to the assistant
 # turn with enable_thinking=False. litgpt's Qwen3 prompt style ends at
@@ -324,7 +324,9 @@ def main() -> None:
     # FlexAttention otherwise; the fast single-token graph runs FlexAttention
     # with these kv_lens. Also updates `cache_kwargs`: the caches build
     # their own MHA.
-    mha_kwargs = get_mha_and_cache_kwargs(
+    # Standard RoPE at every width (rl_position_encoding, #204), one
+    # encoding object for the model and the caches.
+    mha_kwargs = rl_mha_and_cache_kwargs(
         attention_forward_temp_size_gb=None,
         config=config,
         kv_cache=KVCacheArgs(
@@ -338,7 +340,6 @@ def main() -> None:
             flex_extend_kv=False,
             flashinfer_attention=not args.disable_flashinfer,
         ),
-        yarn_rope=False,
         devices=1,
     )
     # Gradient cells only: FlexAttention on CUDA with their own kv_lens=None
