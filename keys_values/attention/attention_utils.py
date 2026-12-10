@@ -129,14 +129,12 @@ def attention_compute_scores(
     # - key: (bs, nh_k, kv_len, hs)
     # - key_transposed: (bs, nh_k, hs, kv_len)
     q_per_kv = nh_q // nh_k
-    if isinstance(scale_factor, torch.Tensor):
-        # A 1D `scale_factor` of higher precision (e.g., float64 vs float32)
-        # would promote `arg1` below and break `matmul(..., out=out)`, also
-        # under `torch.compile`. The device move stays eager-only.
-        if torch.compiler.is_compiling():
-            scale_factor = scale_factor.to(dtype=query.dtype)
-        else:
-            scale_factor = scale_factor.to(dtype=query.dtype, device=query.device)
+    # Note: We can only sort out device and dtype differences in `scale_factor` if
+    # `torch.compile` is not used, since even `isinstance(scale_factor, torch.Tensor)`
+    # introduces a graph break. When using `torch.compile`, make sure that
+    # `scale_factor` is correct up front.
+    if not torch.compiler.is_compiling() and isinstance(scale_factor, torch.Tensor):
+        scale_factor = scale_factor.to(dtype=query.dtype, device=query.device)
     if query.numel() <= key.numel():
         key_transposed = key.mT
         arg1 = query * scale_factor
