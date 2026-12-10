@@ -48,7 +48,6 @@ sys.path.insert(0, str(Path(__file__).parent))
 from grpo_helmet import decode_row, targets_of  # noqa: E402
 
 from keys_values.finetune.args import KVCacheArgs, SDPAArgs
-from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.finetune.utils import load_checkpoint
 from keys_values.rl.runtime import SingleDevice
 from keys_values.config import Config
@@ -63,6 +62,10 @@ from keys_values.kvcache.factory import (
 from keys_values.model import GPT
 from keys_values.rl.grpo.loop import create_rollout_inference
 from keys_values.rl.grpo.rollout import generate_completions
+from keys_values.rl.grpo.rope import (
+    rl_mha_and_cache_kwargs,
+    rl_position_encoding,
+)
 
 
 @torch.no_grad()
@@ -191,7 +194,7 @@ def main() -> None:
 
     check_valid_checkpoint_dir(checkpoint_dir)
     with fabric.init_module(empty_init=True):
-        gpt_model = GPT(config)
+        gpt_model = GPT(config, pos_encoding=rl_position_encoding(config))
     load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
     gpt_model.to(fabric.device)
     base_sd = {k: v.detach().cpu().clone() for k, v in gpt_model.state_dict().items()}
@@ -220,9 +223,12 @@ def main() -> None:
             # FlexAttention otherwise; the fast single-token graph runs FlexAttention
             # with these kv_lens. Also updates `ckw`: the caches build
             # their own MHA.
-            mha_kwargs = get_mha_and_cache_kwargs(
+            # Standard RoPE at every width (rl_position_encoding, #204): the
+            # caches share the model's encoding object.
+            mha_kwargs = rl_mha_and_cache_kwargs(
                 attention_forward_temp_size_gb=None,
                 config=config,
+                pos_encoding=gpt_model.mha.pos_encoding,
                 kv_cache=KVCacheArgs(
                     name=cache_name,
                     cache_length=cl,
@@ -234,7 +240,6 @@ def main() -> None:
                     flex_extend_kv=False,
                     flashinfer_attention=not args.disable_flashinfer,
                 ),
-                yarn_rope=False,
                 devices=1,
             )
             gpt_model.assign_kv_caches(

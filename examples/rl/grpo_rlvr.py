@@ -69,7 +69,6 @@ from litgpt.utils import (
 )
 
 from keys_values.finetune.args import KVCacheArgs, SDPAArgs
-from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.finetune.utils import load_checkpoint
 from keys_values.rl.runtime import Distributed, SingleDevice
 from keys_values.config import Config
@@ -91,6 +90,7 @@ from keys_values.rl.grpo.data_parallel import (
 from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.rl.grpo.rollout_dump import RolloutDumper
+from keys_values.rl.grpo.rope import rl_mha_and_cache_kwargs
 
 # Standard RLVR instruction (DeepSeek-R1 / DeepScaleR / Polaris all use a
 # variant of this sentence).
@@ -621,25 +621,6 @@ def main() -> None:
         pad_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else 0
     eos_id = int(tokenizer.eos_id) if tokenizer.eos_id is not None else None
 
-    eval_sets = {
-        k: load_problems(k, EVAL_SETS, args.n_eval)
-        for k in args.eval_sets.split(",")
-        if k
-    }
-    for k, v in eval_sets.items():
-        print(f"eval {k}: {len(v)} problems x {args.eval_samples} samples", flush=True)
-    train_records = []
-    if not args.eval_only:
-        train_records = load_problems(
-            args.train_dataset,
-            TRAIN_SETS,
-            args.train_limit,
-            difficulty_max=args.difficulty_max,
-            difficulty_min=args.difficulty_min,
-        )
-        random.Random(args.seed).shuffle(train_records)
-        print(f"train {args.train_dataset}: {len(train_records)} problems", flush=True)
-
     check_valid_checkpoint_dir(checkpoint_dir)
     cache_kwargs = {}
     if (
@@ -652,7 +633,9 @@ def main() -> None:
     # FlexAttention otherwise; the fast single-token graph runs FlexAttention
     # with these kv_lens. Also updates `cache_kwargs`: the caches build
     # their own MHA.
-    mha_kwargs = get_mha_and_cache_kwargs(
+    # Standard RoPE at every width (rl_position_encoding, #204), one
+    # encoding object for the model and the caches.
+    mha_kwargs = rl_mha_and_cache_kwargs(
         attention_forward_temp_size_gb=None,
         config=config,
         kv_cache=KVCacheArgs(
@@ -666,7 +649,6 @@ def main() -> None:
             flex_extend_kv=False,
             flashinfer_attention=not args.disable_flashinfer,
         ),
-        yarn_rope=False,
         devices=fabric.world_size,
     )
     # Gradient cells only: FlexAttention on CUDA with their own kv_lens=None
