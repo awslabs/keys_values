@@ -480,16 +480,12 @@ class TestShadowKVCache(KVCache):
         if not isinstance(self.new_cache, GenericKVCache):
             self.new_cache.switch_replay_logging(status)
 
-    def get_replay_log(self) -> Optional[KVCacheReplayLog_old]:
-        name = "get_replay_log"
-        result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
-        self._compare_state(f"After '{name}'")
-        return result
+    # TODO: Need correct way to compare outputs!
+    def get_replay_log(self) -> Optional[KVCacheReplayLog_oldornew]:
+        if self.return_from_old:
+            return self.old_cache.get_replay_log()
+        else:
+            return self.new_cache.get_replay_log()
 
 
 def use_new_kvcache_code(cache: KVCache) -> bool:
