@@ -383,15 +383,15 @@ class SingleTokenFastInferenceDriver:
     - Call :meth:`forward` up to `chunk_size` times. This method can be
       called as long as `num_tokens_left_in_chunk > 0`.
     - Once `num_tokens_left_in_chunk == 0`, call :meth:`update` and pass
-      the `(batch_size, chunk_size)` tokens generated. This updates the
-      original KV cache buffers and determines `next_positions` for the next
-      chunk.
+      the tokens generated since the last recent :meth:`update` call. This
+      updates the original KV cache buffers and determines `next_positions`
+      for the next chunk.
 
     Restrictions:
     - Currently, all KV caches must have the same length
     - Can only be used with KV caches which implement :meth:`next_positions_ext`.
       Given `num`, this method returns the overwrite positions which are used in
-      the next recent :meth:`forward` call with arguments `query, key, value,
+      subsequent :meth:`forward` call with arguments `query, key, value,
       token_idx` of this length.
       This means the cache policy must be such that the decision made in
       :meth:`forward` does not depend on `query, key, value, token_idx` apart
@@ -401,7 +401,7 @@ class SingleTokenFastInferenceDriver:
     :meth:`next_positions_ext`, except
     :class:`SmartInitialLastRecentlyInsertedKVCache` only allows calling this
     method once all protected ranges have been set. Normally, these ranges are
-    set with the first prefill call, so during prompt processing, so that the
+    set with the first prefill call during prompt processing, so that the
     KV cache can be used here. But in odd cases, this may fail.
 
     The "cat" case (cache buffers not yet full):
@@ -424,9 +424,10 @@ class SingleTokenFastInferenceDriver:
     Choice of `kv_lens`: The more entries, the more graphs may be compiled.
     The different graphs share most of the GPU memory they use, so quite a
     number of them can be used. More graphs implies some overhead and spikes
-    which could affect inference latency. But more entries also mean less NaN
-    padding, so faster generation when prompts are significantly shorter than
-    the cache length.
+    which could affect inference latency (if that is a problem for you, make
+    sure to compile all graphs during some warm-up period). But more entries
+    also mean less NaN padding, so faster generation when prompts are significantly
+    shorter than the cache length.
     """
 
     def __init__(
@@ -744,17 +745,18 @@ class SingleTokenFastInferenceDriver:
         # of `inference_graph` may happen only here (JIT), and we need the right
         # caches to be assigned then.
         self.model.assign_kv_caches(self._kv_caches[kv_len])
-        logits, new_key, new_value, self._token_positions = self._inference_graph[
-            kv_len
-        ](
-            token_idx=token_idx,
-            keys=self._keys_buffers,
-            values=self._values_buffers,
-            token_positions=self._token_positions,
-            next_positions=next_positions,
-            input_pos=self._input_pos,
-            max_seq_length=self._max_seq_length,
-        )
+        with torch.no_grad():
+            logits, new_key, new_value, self._token_positions = self._inference_graph[
+                kv_len
+            ](
+                token_idx=token_idx,
+                keys=self._keys_buffers,
+                values=self._values_buffers,
+                token_positions=self._token_positions,
+                next_positions=next_positions,
+                input_pos=self._input_pos,
+                max_seq_length=self._max_seq_length,
+            )
         # Update `_keys_buffers, _values_buffers` in-place.
         # This could probably be done with a single call for all layers.
         for block_idx in range(next_positions.shape[0]):
