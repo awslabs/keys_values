@@ -362,6 +362,11 @@ class TestShadowKVCache(KVCache):
         return result
 
     def clone(self) -> "KVCache":
+        """
+        Special case. We have to return a clone of this object, not just of
+        old or new.
+
+        """
         name = "clone"
         # The returned objects are not equal, so do not compare them
         result = _run_and_compare(
@@ -372,7 +377,21 @@ class TestShadowKVCache(KVCache):
             do_compare=False,
         )
         self._compare_state(f"After '{name}'")
-        return result
+        if self.return_from_old:
+            kwargs=dict(
+                old_cache=result,
+                new_cache=self.new_cache.clone(),
+            )
+        else:
+            kwargs=dict(
+                old_cache=self.old_cache.clone(),
+                new_cache=result,
+            )
+        return TestShadowKVCache(
+            **kwargs,
+            state_names=self._state_names,
+            return_from_old=self.return_from_old,
+        )
 
     def _base_kwargs_for_clone(self) -> Dict[str, Any]:
         name = "_base_kwargs_for_clone"
@@ -480,12 +499,18 @@ class TestShadowKVCache(KVCache):
         if not isinstance(self.new_cache, GenericKVCache):
             self.new_cache.switch_replay_logging(status)
 
-    # TODO: Need correct way to compare outputs!
     def get_replay_log(self) -> Optional[KVCacheReplayLog_oldornew]:
-        if self.return_from_old:
-            return self.old_cache.get_replay_log()
-        else:
-            return self.new_cache.get_replay_log()
+        name = "get_replay_log"
+        # The returned objects are not equal, so do not compare them
+        result = _run_and_compare(
+            self.old_cache,
+            self.new_cache,
+            name,
+            return_from_old=self.return_from_old,
+            do_compare=False,
+        )
+        self._compare_state(f"After '{name}'")
+        return result
 
 
 def use_new_kvcache_code(cache: KVCache) -> bool:
