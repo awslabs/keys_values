@@ -306,6 +306,17 @@ class TestShadowKVCache(KVCache):
         self._compare_state(f"After '{name}'")
         return result
 
+    def get_replay_log(self) -> Optional[KVCacheReplayLog_old]:
+        name = "get_replay_log"
+        result = _run_and_compare(
+            self.old_cache,
+            self.new_cache,
+            name,
+            return_from_old=self.return_from_old,
+        )
+        self._compare_state(f"After '{name}'")
+        return result
+
     def token_positions(self) -> torch.Tensor:
         name = "token_positions"
         result = _run_and_compare(
