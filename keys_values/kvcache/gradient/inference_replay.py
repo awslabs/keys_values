@@ -39,6 +39,7 @@ from keys_values.kvcache.smart_lastrec import (
     SmartInitialLastRecentlyInsertedKVCache,
     SmartInitialLastRecentlyInsertedKVCacheReplayLog,
 )
+from keys_values.kvcache.test_shadow import get_primary_cache
 
 
 class InferenceReplayCacheMixin:
@@ -465,6 +466,7 @@ def inference_replay_cache_factory(
         block_idx=block_idx,
         replay_log=replay_log,
     )
+    kv_cache = get_primary_cache(kv_cache)
     if isinstance(kv_cache, DenseKVCache):
         return InferenceDenseReplayCache(**kwargs)
     elif isinstance(kv_cache, LastRecentlyInsertedKVCache):
