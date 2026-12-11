@@ -597,6 +597,14 @@ def get_grace_period(cache: KVCache) -> int:
     of certain KV caches.
 
     """
+    # TestShadowKVCache wraps old + new caches; delegate to old_cache to avoid
+    # a circular import (test_shadow imports factory).
+    return_from_old = getattr(cache, "return_from_old", None)
+    if return_from_old is not None:
+        cache = getattr(cache, "old_cache", None)
+    else:
+        cache = getattr(cache, "new_cache", None)
+    assert cache is not None  # Sanity check
     if isinstance(cache, AttnWeightsKVCache):
         return cache.grace_period
     elif isinstance(cache, GenericKVCache):

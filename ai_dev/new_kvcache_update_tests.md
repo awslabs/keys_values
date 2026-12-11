@@ -967,3 +967,34 @@ In CPU offloading mode, the forward pass clones `self.gpt_model` (CPU) to a GPU 
 `deallocate_kv_cache_buffers` checks `isinstance(cache, KVCacheWithBuffers)`, which is `False` for the new-code `GenericKVCache`. So after the GPU forward, `kv_buffers.current_length = 128` is never reset. When backward shards are subsequently cloned from the CPU model, `KVCacheDriverWithBuffers.__init__` sees `current_length = 128` and warns.
 
 **Fix** ([factory.py](keys_values/kvcache/factory.py)): Add `elif isinstance(cache, GenericKVCache): cache.driver.deallocate_buffers()` to `deallocate_kv_cache_buffers`, so the shared buffers are properly deallocated (and `current_length` reset to 0) for new-code caches as well.
+
+
+## Follow-up:
+
+All tests pass both with new and with old code (so `pytest test/` and `KEYSVALS_KVCACHE_CODE_VARIANT="new" pytest test/`).
+Next, I'd like to do something I call "shadow" testing. I run it with
+`KEYSVALS_KVCACHE_CODE_VARIANT="shadow" pytest test/`, and I am getting test failures
+for `test/kvcache/test_gradient.py` and `test/gradient/test_gradient_main.py`. Can you
+tell me what is wrong, and ideally fix it? Here are failures I am getting:
+
+```
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[h2o-cache_kwargs6-cache_lengths6-tokens_per_chunk6-chunks_per_cell6-device6-limit_num_unmatched6-tol_kwargs6-h2o_gp10-512-cpu] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[h2o-cache_kwargs7-cache_lengths7-tokens_per_chunk7-chunks_per_cell7-device7-limit_num_unmatched7-tol_kwargs7-h2o_gp10-504-cpu] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[qh2o-cache_kwargs8-cache_lengths8-tokens_per_chunk8-chunks_per_cell8-device8-limit_num_unmatched8-tol_kwargs8-qh2o_gp12-512-cpu] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[qh2o-cache_kwargs9-cache_lengths9-tokens_per_chunk9-chunks_per_cell9-device9-limit_num_unmatched9-tol_kwargs9-qh2o_gp12-504-cpu] - AssertionError: Tensor-likes are not close!
+```
+
+* Check out `keys_values/kvcache/test_shadow.py` for what shadow testing is about.
+* For each `KVCache` object, I create a `TestShadowKVCache`, containing different
+  cache objects for old and new code.
+* For each method called, I run it on old and new and compare the outcomes. I then
+  return the output for only one of them.
+* The idea is to catch differences between outputs or inner states.
+* You can run tests using the virtual env at `~/virtenvs/keysvals`
+
+
+## Answer:
+
+All passing. The root cause was in [factory.py:591-605](keys_values/kvcache/factory.py#L591-L605): `get_grace_period` only checked for `AttnWeightsKVCache` and `GenericKVCache` via `isinstance`, so `TestShadowKVCache` fell through to the `else` branch and returned `0`. This caused `CellComputationAutogradHooks.initialize_cell` to be called with `grace_period=0` instead of the actual value (10 or 12), making `_unpack_scatter` skip its grace-period correction step and produce wrong buffer reconstructions.
+
+The fix adds one line before the isinstance checks: if the cache has an `old_cache` attribute (i.e., it's a `TestShadowKVCache`), recurse on `old_cache`. This avoids a circular import because `test_shadow.py` already imports `factory.py`, not the other way around.
