@@ -516,6 +516,13 @@ def use_new_replay_log(replay_log: KVCacheReplayLog_oldornew) -> bool:
     return not isinstance(replay_log, KVCacheReplayLog_old)
 
 
+def get_primary_cache(cache: KVCache) -> KVCache:
+    if isinstance(cache, TestShadowKVCache):
+        return cache.old_cache if cache.return_from_old else cache.new_cache
+    else:
+        return cache
+
+
 def get_chunks_from_log(log: KVCacheReplayLog_oldornew) -> List[torch.Tensor]:
     """
      Use this in code meant to work with new and old implementation of

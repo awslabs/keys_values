@@ -34,6 +34,7 @@ from keys_values.kvcache.test_shadow import (
     ShadowKVCacheFactory,
     KVCacheReplayLog_oldornew,
     use_new_kvcache_code,
+    get_primary_cache,
 )
 from keys_values.model import GPT
 
@@ -361,18 +362,18 @@ def debug_print_gradients(model: torch.nn.Module):
 def get_replay_logs(gpt_model: GPT) -> List[KVCacheReplayLog_oldornew]:
     kv_caches = gpt_model.get_kv_caches()
     if use_new_kvcache_code(kv_caches[0]):
-        if any(c is None or not isinstance(c, GenericKVCache) for c in kv_caches):
+        if any(c is None or not isinstance(get_primary_cache(c), GenericKVCache) for c in kv_caches):
             raise IndexError(
                 "All blocks of GPT model must have KV caches of type GenericKVCache assigned"
             )
-        return [c.policy.get_replay_log() for c in kv_caches]
+        return [get_primary_cache(c).policy.get_replay_log() for c in kv_caches]
     else:
-        if any(c is None or not isinstance(c, KVCacheWithBuffers) for c in kv_caches):
+        if any(c is None or not isinstance(get_primary_cache(c), KVCacheWithBuffers) for c in kv_caches):
             raise IndexError(
                 "All blocks of GPT model must have KV caches of type KVCacheWithBuffers assigned"
             )
-        if not all(c.do_replay_logging for c in kv_caches):
+        if not all(get_primary_cache(c).do_replay_logging for c in kv_caches):
             raise IndexError(
                 "All KV caches of GPT model must have replay logging activated"
             )
-        return [c.get_replay_log() for c in kv_caches]
+        return [get_primary_cache(c).get_replay_log() for c in kv_caches]
