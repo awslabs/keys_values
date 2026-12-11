@@ -848,3 +848,6 @@ class GenericKVCache(KVCache):
     @property
     def kv_buffers(self) -> KVCacheBuffers:
         return self.driver.kv_buffers
+
+    def get_replay_log(self) -> Optional[KVCacheReplayLog]:
+        return self.policy.get_replay_log()
