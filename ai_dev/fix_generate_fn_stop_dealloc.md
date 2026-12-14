@@ -1,31 +1,18 @@
-# KV cache buffers kept after a stop token in `generate_fn` (issue #210)
+# Free KV cache buffers when `generate_fn` stops at a stop token (#210)
 
-Tool: Claude Code. The code, the test and this note were produced by the
-assistant; no human wrote or edited the code. Steering was light. The human
-request was to start contributing to this repository. The prompts below are
-translated from Chinese and condensed; instructions about the contributor's own
-machines and bookkeeping are left out.
+Tool: Claude Code. The assistant wrote the code, the test and this note; no
+human edited them. Steering was light.
 
-## Prompts
+## Prompts (translated from Chinese, condensed)
 
-1. Work on `awslabs/keys_values`. Read the contribution, AI and security
-   policies and the open issues and PRs, so as not to duplicate or take over
-   claimed work. Read the code, starting with the inference side (token
-   generation), and look for real defects that can be reproduced, or
-   improvements backed by profiling. Only real bug fixes, or features the
-   maintainers asked for. Make local branches with a reproduction and tests.
-   Do not post anything upstream without approval.
-2. Add the prompt notes under `ai_dev/`, then review, lint and test the final
-   branch on a GPU.
+1. Start contributing to `awslabs/keys_values`: read the policies and open
+   issues/PRs, look for real reproducible defects on the inference side, keep
+   claimed work untouched, post nothing upstream without approval.
+2. Add this note, then review, lint and test the branch on a GPU.
 
-## Answer (summary)
+## Summary
 
-- `generate_fn` returned early on a completed stop sequence and skipped
-  `deallocate_kv_cache_buffers_of_model`, although
-  `deallocate_cache_buffers=True`.
-- Fix: free the buffers before that `return`.
-- Regression test `test_generate_fn_deallocates_cache_buffers` in
-  `test/generate/test_base.py`. On CPU the `stop=True` case failed before the
-  fix and both cases pass after it.
-- Not covered: closing the generator early, or an exception, still skips the
-  cleanup.
+The stop-sequence `return` in `generate_fn` skipped
+`deallocate_kv_cache_buffers_of_model`. The fix calls it there; the regression
+test covers runs with and without a stop sequence. Closing the generator early
+or an exception still skips the cleanup (not changed here).
