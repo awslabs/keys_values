@@ -196,55 +196,38 @@ class TestShadowKVCache(KVCache):
                 return_from_old=self.return_from_old,
             )
 
+    def _compare_kwargs(self, name: str) -> Dict[str, Any]:
+        return dict(
+            old_cache=self.old_cache,
+            new_cache=self.new_cache,
+            name=name,
+            return_from_old=self.return_from_old,
+        )
+
     @property
     def device(self) -> Optional[torch.device]:
         name = "device"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     @property
     def dtype(self) -> Optional[torch.dtype]:
         name = "dtype"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     @property
     def cache_length(self) -> int:
         name = "cache_length"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     @property
     def n_query_groups(self) -> int:
         name = "n_query_groups"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     @property
     def input_pos(self) -> int:
         name = "input_pos"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     def forward(
         self,
@@ -265,66 +248,36 @@ class TestShadowKVCache(KVCache):
 
     def get_keys_values(self) -> Optional[KeysAndValues]:
         name = "get_keys_values"
-        result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        result = _run_and_compare(**self._compare_kwargs(name))
         self._compare_state(f"After '{name}'")
         return result
 
     def max_forward_length(self) -> int:
         name = "max_forward_length"
-        result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        result = _run_and_compare(**self._compare_kwargs(name))
         self._compare_state(f"After '{name}'")
         return result
 
     @property
     def max_prefill_length(self) -> int:
         name = "max_prefill_length"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     def get_params(self) -> KVCacheParams:
         name = "get_params"
-        result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        result = _run_and_compare(**self._compare_kwargs(name))
         self._compare_state(f"After '{name}'")
         return result
 
     def token_positions(self) -> torch.Tensor:
         name = "token_positions"
-        result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        result = _run_and_compare(**self._compare_kwargs(name))
         self._compare_state(f"After '{name}'")
         return result
 
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:
         name = "size_estimate"
-        result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        result = _run_and_compare(**self._compare_kwargs(name))
         self._compare_state(f"After '{name}'")
         return result
 
@@ -337,12 +290,7 @@ class TestShadowKVCache(KVCache):
 
     def reset(self) -> None:
         name = "reset"
-        result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        result = _run_and_compare(**self._compare_kwargs(name))
         # Skip comparison: For new implementation, `reset` is not called for
         # the policy
         # self._compare_state(f"After '{name}'")
@@ -370,10 +318,7 @@ class TestShadowKVCache(KVCache):
         name = "clone"
         # The returned objects are not equal, so do not compare them
         result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
+            **self._compare_kwargs(name),
             do_compare=False,
         )
         self._compare_state(f"After '{name}'")
@@ -395,36 +340,27 @@ class TestShadowKVCache(KVCache):
 
     def _base_kwargs_for_clone(self) -> Dict[str, Any]:
         name = "_base_kwargs_for_clone"
-        result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        result = _run_and_compare(**self._compare_kwargs(name))
+        self._compare_state(f"After '{name}'")
+        return result
+
+    def update_requires_attn_weights(self) -> bool:
+        name = "update_requires_attn_weights"
+        result = _run_and_compare(**self._compare_kwargs(name))
         self._compare_state(f"After '{name}'")
         return result
 
     @property
     def current_length(self) -> int:
         name = "current_length"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     # kvcache.DefaultKVCache, kvcache.new.GenericKVCache
 
     @property
     def batch_size(self) -> Optional[int]:
         name = "batch_size"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     def _forward_check_args(
         self,
@@ -453,41 +389,25 @@ class TestShadowKVCache(KVCache):
     def mha(self) -> MultiHeadSelfAttention:
         name = "mha"
         return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
+            **self._compare_kwargs(name),
             do_compare=False,
         )
 
     @property
     def init_grace_tokens(self) -> int:
         name = "init_grace_tokens"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     @property
     def scores(self) -> Optional[torch.Tensor]:
         name = "scores"
-        return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
-        )
+        return _compare_attribute(**self._compare_kwargs(name))
 
     @property
     def kv_buffers(self) -> KVCacheBuffers:
         name = "kv_buffers"
         return _compare_attribute(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
+            **self._compare_kwargs(name),
             do_compare=False,
         )
 
@@ -503,10 +423,7 @@ class TestShadowKVCache(KVCache):
         name = "get_replay_log"
         # The returned objects are not equal, so do not compare them
         result = _run_and_compare(
-            self.old_cache,
-            self.new_cache,
-            name,
-            return_from_old=self.return_from_old,
+            **self._compare_kwargs(name),
             do_compare=False,
         )
         self._compare_state(f"After '{name}'")

@@ -851,3 +851,6 @@ class GenericKVCache(KVCache):
 
     def get_replay_log(self) -> Optional[KVCacheReplayLog]:
         return self.policy.get_replay_log()
+
+    def update_requires_attn_weights(self) -> bool:
+        return getattr(self.policy, "requires_attn_weights", False)
