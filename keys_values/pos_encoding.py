@@ -130,6 +130,7 @@ class LinearPositionEncoding(PositionEncoding):
         self.rope_local_base_freq = config.rope_local_base_freq
         self.rope_indices = config.rope_indices
         self._fixed_factor = None
+        self.train_context_width = None
         if config.rope_adjustments is not None:
             self._fixed_factor = config.rope_adjustments.get("factor")
             if self._fixed_factor is None:
@@ -137,8 +138,8 @@ class LinearPositionEncoding(PositionEncoding):
             self.train_context_width = config.rope_adjustments.get(
                 "original_max_seq_len"
             )
-            if self.train_context_width is None:
-                self.train_context_width = config.block_size
+        if self.train_context_width is None:
+            self.train_context_width = config.block_size
         if device is None:
             device = torch.get_default_device()
         self._device = device
