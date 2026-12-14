@@ -241,14 +241,12 @@ class LinearPositionEncoding(PositionEncoding):
         return apply_rope(x=x, cos=cos, sin=sin)
 
 
-# TODO: Remove this class. It is replaced by :class:`StaticYaRNPositionEncoding`
 class AdjustedPositionEncoding(LinearPositionEncoding):
     """
     Implements non-dynamic "adjusted RoPE", given by setting fields
     "factor", "original_max_seq_len", "low_freq_factor", "high_freq_factor" in
     `config.rope_adjustments`. Calling :meth:`set_context_width` does not
-    scale the encoding, different to :class:`YaRNPositionEncoding`.
-
+    scale the encoding, different to :class:`DynamicYaRNPositionEncoding`.
     """
 
     def __init__(
@@ -285,11 +283,6 @@ class AdjustedPositionEncoding(LinearPositionEncoding):
             )
         self.alpha = alpha
         self.beta = beta
-        if config.attention_scores_scalar is not None:
-            temp = config.attention_scores_scalar
-        else:
-            temp = config.head_size
-        self._sdpa_scale_factor = 1.0 / math.sqrt(temp)
         self.set_context_width(int(self._fixed_factor * self.train_context_width))
 
     def _cos_sin_extra_config(self) -> Dict[str, Any]:
@@ -511,13 +504,6 @@ class StaticYaRNPositionEncoding(LinearPositionEncoding):
         )
         super().__init__(config, device)
         self.extra_config = extra_config
-        self.head_size = config.head_size
-        if config.attention_scores_scalar is not None:
-            print(
-                "You have set config.attention_scores_scalar. This is not "
-                "supported, since for YaRN the scale_factor is determined by "
-                "the position encoding. The value will be ignored."
-            )
 
     def _cos_sin_extra_config(self) -> Dict[str, Any]:
         return self.extra_config
@@ -544,7 +530,7 @@ def position_encoding_factory(
         if factor is None and config.rope_adjustments is not None:
             factor = config.rope_adjustments.get("factor")
         original_max_seq_len = kwargs.pop("original_max_seq_len", None)
-        if original_max_seq_len is not None and config.rope_adjustments is not None:
+        if original_max_seq_len is None and config.rope_adjustments is not None:
             original_max_seq_len = config.rope_adjustments.get("original_max_seq_len")
         if factor is not None and original_max_seq_len is not None:
             _config, _ = _config_and_extra_config_for_static_yarn(
@@ -559,4 +545,7 @@ def position_encoding_factory(
             )
         else:
             _config = config
-        return LinearPositionEncoding(_config, **kwargs)
+        if original_max_seq_len is not None:
+            return AdjustedPositionEncoding(_config, **kwargs)
+        else:
+            return LinearPositionEncoding(_config, **kwargs)

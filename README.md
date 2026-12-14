@@ -920,9 +920,11 @@ We implement `RoPE` for position encoding, essentially following `LitGPT`.
 Position encoding can be configured by arguments starting with `--rope`. In
 terms of adjusting `RoPE` for sequence length, we support different techniques:
 
-* If `rope.yarn_variant == "none"`, we use linear interpolation with a fixed
-  scale factor and fixed attention scale factor. Uses `rope.factor`,
-  `rope.original_max_seq_len` if given.
+* If `rope.yarn_variant == "none"`, we use adjusted RoPE of Llama-3 type (if
+  `original_max_seq_len` is given) or linear interpolation with a fixed
+  scale factor (if `original_max_seq_len` is not given). In either case, a fixed
+  attention scale factor is used. Uses `rope.factor`, `rope.original_max_seq_len`
+  if given.
 * If `rope.yarn_variant == "dynamic"`, we use dynamic YaRN, where both scale
   factor and attention scale factor are variable, depending on the current
   maximum sequence length (which is in general different from the maximum
@@ -943,8 +945,7 @@ Other arguments are:
   inverse frequencies used in YaRN. This value overwrites
   `config.rope_adjustments["factor"]` in the `LitGPT` configuration. 
 * `rope.original_max_seq_len`: Maximum sequence length at pre-training time.
-  This value overwrites `config.rope_adjustments["original_max_seq_len"]`, which
-  in turn overwrites `config.block_size`.
+  This value overwrites `config.rope_adjustments["original_max_seq_len"]`.
 * `rope.yarn_beta_slow`: Used in YaRN (static, dynamic). Also called "alpha" in
   dynamic YaRN. Overwrites `config.rope_adjustments["low_freq_factor"]`. Defaults
   to `1`.

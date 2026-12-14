@@ -120,7 +120,7 @@ def get_cos_sin_for_rope(
     attention_scaling = 1.0
     if extra_config is not None:
         factor = extra_config["factor"]
-        # Check YaRN first (has beta_fast/beta_slow)
+        # Check YaRN first (has beta_fast, beta_slow)
         if "beta_fast" in extra_config or "beta_slow" in extra_config:
             # YaRN-style RoPE scaling
             beta_fast = extra_config.get("beta_fast")
@@ -161,7 +161,7 @@ def get_cos_sin_for_rope(
             )
 
             # Create linear ramp factor for blending
-            theta_extrapolation_factor = yarn_linear_ramp_factor(
+            theta_interpolation_factor = yarn_linear_ramp_factor(
                 min=low_dim,
                 max=high_dim,
                 dim=n_elem // 2,
@@ -170,14 +170,19 @@ def get_cos_sin_for_rope(
 
             # Blend extrapolation and interpolation frequencies
             theta = (
-                theta_interpolation * theta_extrapolation_factor
-                + theta_extrapolation * (1 - theta_extrapolation_factor)
+                theta_interpolation * theta_interpolation_factor
+                + theta_extrapolation * (1 - theta_interpolation_factor)
             )
         elif "original_max_seq_len" in extra_config:
             # Llama3-style RoPE scaling
             orig_context_len = extra_config["original_max_seq_len"]
-            low_freq_factor = extra_config["low_freq_factor"]
-            high_freq_factor = extra_config["high_freq_factor"]
+            low_freq_factor = extra_config.get("low_freq_factor")
+            high_freq_factor = extra_config.get("high_freq_factor")
+            if low_freq_factor is None or high_freq_factor is None:
+                raise ValueError(
+                    "If extra_config has 'original_max_seq_len', it must have "
+                    "both 'low_freq_factor' and 'high_freq_factor'"
+                )
 
             wavelen = 2 * torch.pi / theta
             ratio = orig_context_len / wavelen
@@ -187,10 +192,9 @@ def get_cos_sin_for_rope(
             smooth_factor = torch.clamp(smooth_factor, min=0.0, max=1.0)
 
             # Compute adjusted_theta without masked indexing
-            adjusted_theta = (1 - smooth_factor) * (
+            theta = (1 - smooth_factor) * (
                 theta / factor
             ) + smooth_factor * theta
-            theta = adjusted_theta
         else:
             # Linear scaling fallback
             theta = theta / factor

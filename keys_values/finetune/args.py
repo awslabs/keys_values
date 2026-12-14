@@ -809,7 +809,7 @@ class RoPEArgs:
     """
 
     yarn_variant: Literal["none", "dynamic", "static"] = "none"
-    factor: Optional[int] = None
+    factor: Optional[float] = None
     original_max_seq_len: Optional[int] = None
     yarn_beta_slow: Optional[float] = None
     yarn_beta_fast: Optional[float] = None
@@ -835,6 +835,29 @@ class RoPEArgs:
         ):
             if val is not None and val <= 0:
                 raise ValueError(f"rope.{name} must be positive")
+        if self.yarn_variant == "none":
+            should_be_none = [
+                (self.yarn_beta_slow, "yarn_beta_slow"),
+                (self.yarn_beta_fast, "yarn_beta_fast"),
+                (self.static_yarn_truncate, "static_yarn_truncate"),
+                (self.static_yarn_mscale, "static_yarn_mscale"),
+                (self.static_yarn_mscale_all_dim, "static_yarn_mscale_all_dim"),
+            ]
+        elif self.yarn_variant == "dynamic":
+            should_be_none = [
+                (self.factor, "factor"),
+                (self.static_yarn_truncate, "static_yarn_truncate"),
+                (self.static_yarn_mscale, "static_yarn_mscale"),
+                (self.static_yarn_mscale_all_dim, "static_yarn_mscale_all_dim"),
+            ]
+        else:
+            should_be_none = []
+        for val, name in should_be_none:
+            if val is not None:
+                raise ValueError(
+                    f" If rope.yarn_variant == {self.yarn_variant}, then "
+                    f"rope.{name} must not be given"
+                )
 
     def kwargs_for_factory(self) -> Dict[str, Any]:
         result: Dict[str, Any] = {"yarn_variant": self.yarn_variant}
