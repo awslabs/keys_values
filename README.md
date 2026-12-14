@@ -916,11 +916,45 @@ represented by highly optimized SDPA kernels written in CUDA.
 
 #### Position Encoding, YaRN
 
-We implement `RoPE` for position encoding, essentially following `LitGPT`. In
-terms of adjusting `RoPE` for sequence length, we use `YaRN`, see docstring
-of [YaRNPositionEncoding](./keys_values/pos_encoding.py#L259). This can be
-switched off with `--yarn_rope False`, in which case the same static RoPE
-is used for all sequences. This is not recommended.
+We implement `RoPE` for position encoding, essentially following `LitGPT`.
+Position encoding can be configured by arguments starting with `--rope`. In
+terms of adjusting `RoPE` for sequence length, we support different techniques:
+
+* If `rope.yarn_variant == "none"`, we use linear interpolation with a fixed
+  scale factor and fixed attention scale factor. Uses `rope.factor`,
+  `rope.original_max_seq_len` if given.
+* If `rope.yarn_variant == "dynamic"`, we use dynamic YaRN, where both scale
+  factor and attention scale factor are variable, depending on the current
+  maximum sequence length (which is in general different from the maximum
+  sequence length the model was pre-trained for). Uses `rope.factor`,
+  `rope.original_max_seq_len`, `rope.yarn_beta_slow`, `yarn_beta_fast` if
+  given.
+* If `rope.yarn_variant == "static"`, we use static YaRN, where scale factor
+  and attention scale factor are fixed. Inverse frequencies are blended
+  between extrapolation and interpolation, using a linear ramp. Uses `rope.factor`,
+  `rope.original_max_seq_len`, `rope.yarn_beta_slow`, `rope.yarn_beta_fast`,
+  `rope.static_yarn_truncate`, `rope.static_yarn_mscale`,
+  `rope.static_yarn_mscale_all_dim` if given.
+
+Other arguments are:
+
+* `rope.factor`: Inverse frequencies are divided by this factor in linear
+  interpolation. It also defines the "interpolation" part of the blended
+  inverse frequencies used in YaRN. This value overwrites
+  `config.rope_adjustments["factor"]` in the `LitGPT` configuration. 
+* `rope.original_max_seq_len`: Maximum sequence length at pre-training time.
+  This value overwrites `config.rope_adjustments["original_max_seq_len"]`, which
+  in turn overwrites `config.block_size`.
+* `rope.yarn_beta_slow`: Used in YaRN (static, dynamic). Also called "alpha" in
+  dynamic YaRN. Overwrites `config.rope_adjustments["low_freq_factor"]`. Defaults
+  to `1`.
+* `rope.yarn_beta_fast`: Used in YaRN (static, dynamic). Also called "beta" in
+  dynamic YaRN. Overwrites `config.rope_adjustments["high_freq_factor"]`. Defaults
+  to `32`.
+* `rope.static_yarn_truncate`: Used in static YaRN only. If `True`, low and high
+  frequency range bounds are rounded to integers. Defaults to `True.`
+* `rope.static_yarn_mscale`, `rope.static_yarn_mscale_all_dim`. Used in static
+  YaRN only.
 
 Note that KV information passed to SDPA and stored in KV caches has keys (and
 queries) encoded already. This works for fine-tuning and inference with some

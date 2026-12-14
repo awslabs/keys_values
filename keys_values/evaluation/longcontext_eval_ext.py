@@ -54,7 +54,12 @@ from keys_values.evaluation.tasks import (
     EvaluationTasks,
     EvaluationWithTasksHelper,
 )
-from keys_values.finetune.args import KVCacheArgs, SDPAArgs, EvalArgs
+from keys_values.finetune.args import (
+    KVCacheArgs,
+    SDPAArgs,
+    EvalArgs,
+    RoPEArgs,
+)
 from keys_values.finetune.batch_transform import BatchTransformFactory
 from keys_values.finetune.longcontext_full import (
     wrap_gpt_model,
@@ -400,6 +405,7 @@ def main(
         _kv_cache = _setup.get("kv_cache")
         _sdpa = _setup.get("sdpa")
         _eval_args = _setup.get("eval")
+        _rope = _setup.get("rope")
         print(f"\n{prefix}out_dir = {out_dir}, model_type = {model_type}")
         if checkpoint_dir is None:
             tasks = _setup.get("eval_tasks")
@@ -490,9 +496,19 @@ def main(
                 attention_forward_temp_size_gb = kv_cache.attention_forward_temp_size_gb
                 if attention_forward_temp_size_gb is None:
                     attention_forward_temp_size_gb = DEFAULT_TMP_ARRAY_LIMIT_GB
-        yarn_rope = hyp_pars.get("yarn_rope")
-        if yarn_rope is None:
-            yarn_rope = True
+        rope = hyp_pars.get("rope")
+        if rope is None:
+            yarn_rope = hyp_pars.get("yarn_rope")
+            if yarn_rope is None:
+                yarn_rope = True
+            if yarn_rope:
+                # Dynamic YaRN
+                rope = {"yarn_variant": "dynamic"}
+            else:
+                rope = {"yarn_variant": "none"}
+        if _rope is not None:
+            rope.update(_rope)
+        rope = RoPEArgs(**rope)
         check_valid_checkpoint_dir(checkpoint_dir)
         # If the checkpoint contains generation_config.json, load sample args.
         eval_args = load_generation_config(checkpoint_dir, EvalArgs())
@@ -620,7 +636,7 @@ def main(
                 model_config.config,
                 kv_cache,
                 sdpa,
-                yarn_rope,
+                rope,
                 devices,
             )
             # Depending on the cache type `kv_cache.name`, the arguments

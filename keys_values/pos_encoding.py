@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from dataclasses import replace
 import math
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Literal, Tuple
 
 import torch
 
@@ -27,6 +28,10 @@ from keys_values.rope_utils import (
     ContextWidthType,
     ConstantOrVector,
 )
+
+DEFAULT_YARN_ALPHA = 1.0
+
+DEFAULT_YARN_BETA = 32.0
 
 
 class PositionEncoding:
@@ -129,7 +134,11 @@ class LinearPositionEncoding(PositionEncoding):
             self._fixed_factor = config.rope_adjustments.get("factor")
             if self._fixed_factor is None:
                 raise ValueError("config.rope_adjustments must include 'factor'")
-        self.train_context_width = config.block_size
+            self.train_context_width = config.rope_adjustments.get(
+                "original_max_seq_len"
+            )
+            if self.train_context_width is None:
+                self.train_context_width = config.block_size
         if device is None:
             device = torch.get_default_device()
         self._device = device
@@ -231,11 +240,7 @@ class LinearPositionEncoding(PositionEncoding):
         return apply_rope(x=x, cos=cos, sin=sin)
 
 
-DEFAULT_YARN_ALPHA = 1.0
-
-DEFAULT_YARN_BETA = 32.0
-
-
+# TODO: Remove this class. It is replaced by :class:`StaticYaRNPositionEncoding`
 class AdjustedPositionEncoding(LinearPositionEncoding):
     """
     Implements non-dynamic "adjusted RoPE", given by setting fields
@@ -295,9 +300,9 @@ class AdjustedPositionEncoding(LinearPositionEncoding):
         }
 
 
-class YaRNPositionEncoding(LinearPositionEncoding):
+class DynamicYaRNPositionEncoding(LinearPositionEncoding):
     """
-    Implements YaRN, as detailed in:
+    Implements dynamic YaRN, as detailed in:
 
         Peng, B. etal.
         YaRN: Efficient Context Window Extension of Large Language Models
@@ -308,6 +313,7 @@ class YaRNPositionEncoding(LinearPositionEncoding):
     def __init__(
         self,
         config: Config,
+        original_max_seq_len: Optional[int] = None,
         alpha: Optional[float] = None,
         beta: Optional[float] = None,
         device: Optional[torch.device] = None,
@@ -333,7 +339,6 @@ class YaRNPositionEncoding(LinearPositionEncoding):
                 "supported, since for YaRN the scale_factor is determined by "
                 "the position encoding. The value will be ignored."
             )
-        train_context_width = None
         factor = None
         if config.rope_adjustments is not None:
             _alpha = config.rope_adjustments.get("low_freq_factor")
@@ -350,7 +355,10 @@ class YaRNPositionEncoding(LinearPositionEncoding):
                         "Cannot have config.rope_adjustments['high_freq_factor'] and beta"
                     )
                 beta = _beta
-            train_context_width = config.rope_adjustments.get("original_max_seq_len")
+            if original_max_seq_len is None:
+                original_max_seq_len = config.rope_adjustments.get(
+                    "original_max_seq_len"
+                )
             factor = config.rope_adjustments.get("factor")
             if factor is not None:
                 print(
@@ -359,8 +367,8 @@ class YaRNPositionEncoding(LinearPositionEncoding):
                     "initialize context_width, but will be updated with each "
                     "call of set_context_width."
                 )
-        if train_context_width is not None:
-            self.train_context_width = train_context_width
+        if original_max_seq_len is not None:
+            self.train_context_width = original_max_seq_len
         if factor is not None:
             self.set_context_width(int(factor * self.train_context_width))
         if alpha is None:
@@ -393,16 +401,161 @@ class YaRNPositionEncoding(LinearPositionEncoding):
         return sqrt_inv_t * sqrt_inv_t / math.sqrt(self.head_size)
 
 
+def _config_and_extra_config_for_static_yarn(
+    config: Config,
+    factor: Optional[int],
+    original_max_seq_len: Optional[int],
+    beta_slow: Optional[float],
+    beta_fast: Optional[float],
+    truncate: Optional[bool],
+    mscale: Optional[float],
+    mscale_all_dim: Optional[float],
+) -> Tuple[Config, Dict[str, Any]]:
+    _orig_factor = factor
+    has_rope_adjustments = config.rope_adjustments is not None
+    if factor is None and has_rope_adjustments:
+        factor = config.rope_adjustments.get("factor")
+    if factor is None:
+        raise ValueError(
+            "For static YaRN, factor must be provided directly or via "
+            "config.rope_adjustments['factor']"
+        )
+    if original_max_seq_len is None and has_rope_adjustments:
+        original_max_seq_len = config.rope_adjustments.get("original_max_seq_len")
+    if original_max_seq_len is None:
+        raise ValueError(
+            "For static YaRN, original_max_seq_len must be provided directly or via "
+            "config.rope_adjustments['original_max_seq_len']"
+        )
+    if beta_slow is None and has_rope_adjustments:
+        beta_slow = config.rope_adjustments.get("low_freq_factor")
+    if beta_slow is None:
+        beta_slow = DEFAULT_YARN_ALPHA
+    if beta_fast is None and has_rope_adjustments:
+        beta_fast = config.rope_adjustments.get("high_freq_factor")
+    if beta_fast is None:
+        beta_fast = DEFAULT_YARN_BETA
+    if truncate is None:
+        truncate = True
+    extra_config = dict(
+        factor=factor,
+        original_max_seq_len=original_max_seq_len,
+        beta_slow=beta_slow,
+        beta_fast=beta_fast,
+        truncate=truncate,
+        mscale=mscale,
+        mscale_all_dim=mscale_all_dim,
+    )
+    _config = config
+    if _orig_factor is not None:
+        if not has_rope_adjustments:
+            _config = replace(config, rope_adjustments=dict(factor=_orig_factor))
+        elif config.rope_adjustments.get("factor") != _orig_factor:
+            _config = replace(
+                config,
+                rope_adjustments={**config.rope_adjustments, "factor": _orig_factor},
+            )
+    return _config, extra_config
+
+
+class StaticYaRNPositionEncoding(LinearPositionEncoding):
+    """
+    Implements static YaRN, as implemented in Hugging Face
+    `transformers.src.transformers.modeling_rope_utils._compute_yarn_parameters`.
+
+    Note: We use the Hugging Face namings. What is `alpha`, `beta` in
+    :class:`DynamicYaRNPositionEncoding`, is `beta_slow`, `beta_fast` here.
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        factor: Optional[int] = None,
+        original_max_seq_len: Optional[int] = None,
+        beta_slow: Optional[float] = None,
+        beta_fast: Optional[float] = None,
+        truncate: Optional[bool] = None,
+        mscale: Optional[float] = None,
+        mscale_all_dim: Optional[float] = None,
+        device: Optional[torch.device] = None,
+    ):
+        """
+        The pre-training context width must be `config.block_size`, the
+        RoPE base b used during training must be `config.rope_base`.
+
+        If `config.rope_adjustments` is given, parameters are taken from
+        there. However, other arguments to the constructor overwrite
+        values in `config.rope_adjustments`.
+
+        Args:
+            config (Config): Configuration of model
+            factor: Overwrites `config.rope_adjustments["factor"]`
+            original_max_seq_len: Overwrites `config.rope_adjustments["original_max_seq_len"]`
+            beta_slow: Overwrites `config.rope_adjustments["low_freq_factor"]`
+            beta_fast: Overwrites `config.rope_adjustments["high_freq_factor"]`
+            truncate: Parameter for `extra_config`. Defaults to `True`
+            mscale: Parameter for `extra_config`
+            mscale_all_dim: Parameter for `extra_config`
+
+        """
+        config, extra_config = _config_and_extra_config_for_static_yarn(
+            config=config,
+            factor=factor,
+            original_max_seq_len=original_max_seq_len,
+            beta_slow=beta_slow,
+            beta_fast=beta_fast,
+            truncate=truncate,
+            mscale=mscale,
+            mscale_all_dim=mscale_all_dim,
+        )
+        super().__init__(config, device)
+        self.extra_config = extra_config
+        self.head_size = config.head_size
+        if config.attention_scores_scalar is not None:
+            print(
+                "You have set config.attention_scores_scalar. This is not "
+                "supported, since for YaRN the scale_factor is determined by "
+                "the position encoding. The value will be ignored."
+            )
+
+    def _cos_sin_extra_config(self) -> Dict[str, Any]:
+        return self.extra_config
+
+
+YARN_VARIANTS = ("none", "dynamic", "static")
+
+
 def position_encoding_factory(
     config: Config,
-    do_yarn: bool = False,
+    yarn_variant: Literal["none", "dynamic", "static"] = "none",
     **kwargs,
 ) -> PositionEncoding:
-    if do_yarn:
-        return YaRNPositionEncoding(config, **kwargs)
+    if yarn_variant not in YARN_VARIANTS:
+        raise ValueError(
+            f"yarn_variant {yarn_variant} is not supported (must be in {YARN_VARIANTS})"
+        )
+    if yarn_variant == "dynamic":
+        return DynamicYaRNPositionEncoding(config, **kwargs)
+    elif yarn_variant == "static":
+        return StaticYaRNPositionEncoding(config, **kwargs)
     else:
-        rope_adjustments = config.rope_adjustments
-        if rope_adjustments is not None and "original_max_seq_len" in rope_adjustments:
-            return AdjustedPositionEncoding(config, **kwargs)
+        factor = kwargs.pop("factor", None)
+        if factor is None and config.rope_adjustments is not None:
+            factor = config.rope_adjustments.get("factor")
+        original_max_seq_len = kwargs.pop("original_max_seq_len", None)
+        if original_max_seq_len is not None and config.rope_adjustments is not None:
+            original_max_seq_len = config.rope_adjustments.get("original_max_seq_len")
+        if factor is not None and original_max_seq_len is not None:
+            _config, _ = _config_and_extra_config_for_static_yarn(
+                config=config,
+                factor=factor,
+                original_max_seq_len=original_max_seq_len,
+                beta_slow=None,
+                beta_fast=None,
+                truncate=None,
+                mscale=None,
+                mscale_all_dim=None,
+            )
         else:
-            return LinearPositionEncoding(config, **kwargs)
+            _config = config
+        return LinearPositionEncoding(_config, **kwargs)
