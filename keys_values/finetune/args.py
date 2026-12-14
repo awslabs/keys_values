@@ -696,7 +696,7 @@ class EvalArgs(_EvalArgs):
 
 @dataclass
 class SDPAArgs:
-    """Command line arguments for gradient computation (fine-tuning)
+    """Command line arguments for scaled dot product attention
 
     Use `flex_extend_kv=True` if you encounter errors like this:
     ```
@@ -780,4 +780,111 @@ class SDPAArgs:
             (self.flex_num_kv_lens, "flex_num_kv_lens"),
         ):
             if val is not None and val <= 0:
-                raise ValueError(f"{name} must be positive")
+                raise ValueError(f"sdpa.{name} must be positive")
+
+
+@dataclass
+class RoPEArgs:
+    """Command line arguments for rotary position encoding (RoPE)
+
+    The arguments provided here (if given) overwrite those in
+    `config.rope_adjustments`.
+
+    Args:
+        yarn_variant: Variant of YaRN to be used. "none": No YaRN. "dynamic":
+            Dynamic YaRN, which depends on the current maximum sequence length.
+            "static": Static YaRN, where the maximum sequence length is fixed to
+            its original value.
+        factor: Overwrites `config.rope_adjustments["factor"]`. Must not be given
+            for dynamic YaRN, where this factor is variable and depends on the
+            current maximum sequence length.
+        original_max_seq_len: Overwrites `config.rope_adjustments["original_max_seq_len"]`
+        yarn_beta_slow: Used in dynamic and static YaRN. Note: In dynamic YaRN, this
+            is called "alpha". Overwrites `config.rope_adjustments["low_freq_factor"]`.
+        yarn_beta_fast: Used in dynamic and static YaRN. Note: In dynamic YaRN, this
+            is called "beta". Overwrites `config.rope_adjustments["high_freq_factor"]`.
+        static_yarn_truncate: Used in static YaRN. Defaults to `True`.
+        static_yarn_mscale: Used in static YaRN.
+        static_yarn_mscale_all_dim: Used in static YaRN.
+    """
+
+    yarn_variant: Literal["none", "dynamic", "static"] = "none"
+    factor: Optional[float] = None
+    original_max_seq_len: Optional[int] = None
+    yarn_beta_slow: Optional[float] = None
+    yarn_beta_fast: Optional[float] = None
+    static_yarn_truncate: Optional[bool] = None
+    static_yarn_mscale: Optional[float] = None
+    static_yarn_mscale_all_dim: Optional[float] = None
+
+    def __post_init__(self):
+        from keys_values.pos_encoding import YARN_VARIANTS
+
+        if self.yarn_variant not in YARN_VARIANTS:
+            raise ValueError(
+                f"rope.yarn_variant = {self.yarn_variant} not supported. Must "
+                f"be one of {YARN_VARIANTS}"
+            )
+        for val, name in (
+            (self.factor, "factor"),
+            (self.original_max_seq_len, "original_max_seq_len"),
+            (self.yarn_beta_slow, "yarn_beta_slow"),
+            (self.yarn_beta_fast, "yarn_beta_fast"),
+            (self.static_yarn_mscale, "static_yarn_mscale"),
+            (self.static_yarn_mscale_all_dim, "static_yarn_mscale_all_dim"),
+        ):
+            if val is not None and val <= 0:
+                raise ValueError(f"rope.{name} must be positive")
+        if self.yarn_variant == "none":
+            should_be_none = [
+                (self.yarn_beta_slow, "yarn_beta_slow"),
+                (self.yarn_beta_fast, "yarn_beta_fast"),
+                (self.static_yarn_truncate, "static_yarn_truncate"),
+                (self.static_yarn_mscale, "static_yarn_mscale"),
+                (self.static_yarn_mscale_all_dim, "static_yarn_mscale_all_dim"),
+            ]
+        elif self.yarn_variant == "dynamic":
+            should_be_none = [
+                (self.factor, "factor"),
+                (self.static_yarn_truncate, "static_yarn_truncate"),
+                (self.static_yarn_mscale, "static_yarn_mscale"),
+                (self.static_yarn_mscale_all_dim, "static_yarn_mscale_all_dim"),
+            ]
+        else:
+            should_be_none = []
+        for val, name in should_be_none:
+            if val is not None:
+                raise ValueError(
+                    f" If rope.yarn_variant == {self.yarn_variant}, then "
+                    f"rope.{name} must not be given"
+                )
+
+    def kwargs_for_factory(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"yarn_variant": self.yarn_variant}
+        if self.yarn_variant == "none":
+            args = [
+                (self.factor, "factor"),
+                (self.original_max_seq_len, "original_max_seq_len"),
+            ]
+        elif self.yarn_variant == "dynamic":
+            args = [
+                (self.original_max_seq_len, "original_max_seq_len"),
+                (self.yarn_beta_slow, "alpha"),
+                (self.yarn_beta_fast, "beta"),
+            ]
+        else:
+            assert self.yarn_variant == "static"
+            args = [
+                (self.factor, "factor"),
+                (self.original_max_seq_len, "original_max_seq_len"),
+                (self.yarn_beta_slow, "beta_slow"),
+                (self.yarn_beta_fast, "beta_fast"),
+                (self.static_yarn_truncate, "truncate"),
+                (self.static_yarn_mscale, "mscale"),
+                (self.static_yarn_mscale_all_dim, "mscale_all_dim"),
+            ]
+
+        for val, name in args:
+            if val is not None:
+                result[name] = val
+        return result

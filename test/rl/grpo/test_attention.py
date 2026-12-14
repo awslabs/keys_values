@@ -35,7 +35,7 @@ from keys_values.attention.flex_attention import (
 )
 from keys_values.config import Config
 from keys_values.finetune import longcontext_full
-from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs, RoPEArgs
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.kvcache.gradient.train_attn_weights_replay import (
     gradient_mha,
@@ -105,7 +105,7 @@ def _driver_mha_kwargs(kv_cache_name, cache_length, chunk_size, flashinfer):
             flex_extend_kv=False,
             flashinfer_attention=flashinfer,
         ),
-        yarn_rope=False,
+        rope=RoPEArgs(yarn_variant="none"),
         devices=1,
     )
     return mha_kwargs, cache_kwargs

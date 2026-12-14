@@ -72,6 +72,7 @@ from keys_values.finetune.args import (
     OptimizerArgs,
     SDPAArgs,
     LoRAArgs,
+    RoPEArgs,
 )
 from keys_values.finetune.batch_transform import (
     BatchTransformFactory,
@@ -231,12 +232,14 @@ def setup(
     attention_forward_temp_size_gb: Optional[float] = None,
     attention_backward_temp_size_gb: Optional[float] = None,
     oom_error_recovery: bool = False,
-    yarn_rope: bool = True,
     sdpa: SDPAArgs = SDPAArgs(
         flex_attention=True,
         flex_extend_kv=False,
         flex_num_q_lens=4,
         flex_num_kv_lens=4,
+    ),
+    rope: RoPEArgs = RoPEArgs(
+        yarn_variant="dynamic",
     ),
     training_state_num: Optional[int] = 3,
     record_gpu_memory_snapshots: Optional[int] = None,
@@ -299,16 +302,16 @@ def setup(
             memory errors by lowering `attention_forward_temp_size_gb`,
             `attention_backward_temp_size_gb` and trying again.
             NOTE: This feature does not properly work at the moment!
-        yarn_rope: Should YaRN be used to adjust RoPE (position encoding) to the
-            sequence length for each batch? Defaults to `True`. If not, RoPE is
-            determined by the model configuration, and is static (no dependence
-            on sequence length).
         sdpa: Configuration for scaled dot product attention (SDPA), the core
             of multi-head self attention, see
             ``keys_values.finetune.args.SDPAArgs`` for details. Set
             `sdpa.flex_attention` to `True` to activate PyTorch
             `flex_attention`. Otherwise, the zero-padded query SDPA kernel is
             used.
+        rope: Configuration for rotary position encoding (RoPE). See
+            ``keys_values.finetune.args.RoPEArgs`` for details. The default is
+            dynamic RoPE, which adapts scaling to the current maximum sequence
+            length.
         training_state_num: If not `None`, training states are stored alongside
             the `training_state_num` last recently stored checkpoints. A
             training run can be resumed from a checkpoint plus training state.
@@ -368,8 +371,8 @@ def setup(
         attention_forward_temp_size_gb,
         attention_backward_temp_size_gb,
         oom_error_recovery,
-        yarn_rope,
         sdpa,
+        rope,
         training_state_num,
         record_gpu_memory_snapshots,
         record_gpu_memory_kind,
@@ -414,8 +417,8 @@ def setup_internal(
     attention_forward_temp_size_gb: Optional[float],
     attention_backward_temp_size_gb: Optional[float],
     oom_error_recovery: bool,
-    yarn_rope: bool,
     sdpa: SDPAArgs,
+    rope: RoPEArgs,
     training_state_num: Optional[int],
     record_gpu_memory_snapshots: Optional[int],
     record_gpu_memory_kind: int,
@@ -598,8 +601,8 @@ def setup_internal(
         attention_forward_temp_size_gb=attention_forward_temp_size_gb,
         attention_backward_temp_size_gb=attention_backward_temp_size_gb,
         oom_error_recovery=oom_error_recovery,
-        yarn_rope=yarn_rope,
         sdpa=sdpa,
+        rope=rope,
         training_state_num=training_state_num,
         record_gpu_memory_snapshots=record_gpu_memory_snapshots,
         record_gpu_memory_kind=record_gpu_memory_kind,
@@ -645,8 +648,8 @@ def main(
     attention_forward_temp_size_gb: float,
     attention_backward_temp_size_gb: float,
     oom_error_recovery: bool,
-    yarn_rope: bool,
     sdpa: SDPAArgs,
+    rope: RoPEArgs,
     training_state_num: Optional[int],
     record_gpu_memory_snapshots: Optional[int],
     record_gpu_memory_kind: int,
@@ -747,7 +750,7 @@ def main(
             config,
             kv_cache,
             sdpa,
-            yarn_rope,
+            rope,
             devices,
         )
         # Depending on the cache type `kv_cache.name`, the arguments
@@ -1002,7 +1005,7 @@ def get_mha_and_cache_kwargs(
     config: Union[ConfigFull, ConfigLoRA],
     kv_cache: KVCacheArgs,
     sdpa: SDPAArgs,
-    yarn_rope: bool,
+    rope: RoPEArgs,
     devices: int,
 ) -> Dict[str, Any]:
     """
@@ -1025,7 +1028,7 @@ def get_mha_and_cache_kwargs(
     )
     mha_kwargs: Dict[str, Any] = dict(
         tmp_array_limit_gb=tmp_array_limit_forward,
-        pos_encoding=position_encoding_factory(config, do_yarn=yarn_rope),
+        pos_encoding=position_encoding_factory(config, **rope.kwargs_for_factory()),
         use_flashinfer=sdpa.flashinfer_attention,
     )
     if "sdpa_kernels" in cache_kwargs:

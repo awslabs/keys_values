@@ -51,6 +51,7 @@ from keys_values.finetune.args import (
     EvalArgs,
     KVCacheArgs,
     SDPAArgs,
+    RoPEArgs,
 )
 from keys_values.finetune.batch_transform import BatchTransformFactory
 from keys_values.finetune.longcontext_full import (
@@ -409,7 +410,7 @@ def main(
             model_config.config,
             kv_cache,
             sdpa,
-            yarn_rope,
+            RoPEArgs(yarn_variant="dynamic" if yarn_rope else "none"),
             devices,
         )
         # Depending on the cache type `kv_cache.name`, the arguments

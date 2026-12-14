@@ -41,7 +41,7 @@ from typing import Any, Dict, Optional
 import torch
 
 from keys_values.config import Config
-from keys_values.finetune.args import KVCacheArgs, SDPAArgs
+from keys_values.finetune.args import KVCacheArgs, SDPAArgs, RoPEArgs
 from keys_values.finetune.longcontext_full import get_mha_and_cache_kwargs
 from keys_values.pos_encoding import (
     LinearPositionEncoding,
@@ -128,7 +128,7 @@ def rl_mha_and_cache_kwargs(
         config=config,
         kv_cache=kv_cache,
         sdpa=sdpa,
-        yarn_rope=False,
+        rope=RoPEArgs(yarn_variant="none"),  # TODO
         devices=devices,
     )
     if pos_encoding is None:

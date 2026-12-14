@@ -40,6 +40,52 @@ def yarn_get_mscale(scale=1, mscale=1):
     return 0.1 * mscale * math.log(scale) + 1.0
 
 
+# Find correction range based on rotation counts
+# Inverse dimension formula to find dimension based on number of rotations
+def yarn_find_correction_dim(
+    num_rotations: float,
+    n_elem: int,
+    base: int,
+    max_position_embeddings: int,
+):
+    return (
+        n_elem * math.log(max_position_embeddings / (num_rotations * 2 * math.pi))
+    ) / (2 * math.log(base))
+
+
+def yarn_find_correction_range(
+    low_rot: float,
+    high_rot: float,
+    n_elem: int,
+    base: int,
+    max_position_embeddings: int,
+    truncate: bool,
+):
+    """Find dimension range bounds based on rotations"""
+    low = yarn_find_correction_dim(low_rot, n_elem, base, max_position_embeddings)
+    high = yarn_find_correction_dim(high_rot, n_elem, base, max_position_embeddings)
+    if truncate:
+        low = math.floor(low)
+        high = math.ceil(high)
+    return max(low, 0), min(high, n_elem - 1)
+
+
+def yarn_linear_ramp_factor(
+    min: float,
+    max: float,
+    dim: int,
+    device: torch.device,
+) -> torch.Tensor:
+    if min == max:
+        max += 0.001  # Prevent singularity
+
+    linear_func = (torch.arange(dim, dtype=torch.float32, device=device) - min) / (
+        max - min
+    )
+    ramp_func = torch.clamp(linear_func, 0, 1)
+    return ramp_func
+
+
 def get_cos_sin_for_rope(
     indices: torch.Tensor,
     n_elem: int,
@@ -74,73 +120,69 @@ def get_cos_sin_for_rope(
     attention_scaling = 1.0
     if extra_config is not None:
         factor = extra_config["factor"]
-        # Check YaRN first (has beta_fast/beta_slow)
+        # Check YaRN first (has beta_fast, beta_slow)
         if "beta_fast" in extra_config or "beta_slow" in extra_config:
             # YaRN-style RoPE scaling
-            beta_fast = extra_config["beta_fast"]
-            beta_slow = extra_config["beta_slow"]
-            original_max_seq_len = extra_config["original_max_seq_len"]
-
+            beta_fast = extra_config.get("beta_fast")
+            beta_slow = extra_config.get("beta_slow")
+            if beta_fast is None or beta_slow is None:
+                raise ValueError(
+                    "extra_config must have both 'beta_fast' and 'beta_slow', or none"
+                )
+            original_max_seq_len = extra_config.get("original_max_seq_len")
+            if original_max_seq_len is None:
+                raise ValueError(
+                    "If extra_config has 'beta_fast', 'beta_slow', then "
+                    "'original_max_seq_len' must also be provided."
+                )
             # Calculate attention scaling factor based on mscale and mscale_all_dim
             mscale = extra_config.get("mscale")
             mscale_all_dim = extra_config.get("mscale_all_dim")
-            if mscale and mscale_all_dim:
+            if mscale is not None and mscale_all_dim is not None:
                 attention_scaling = yarn_get_mscale(factor, mscale) / yarn_get_mscale(
                     factor, mscale_all_dim
                 )
-            elif mscale_all_dim:
-                attention_scaling = yarn_get_mscale(factor, mscale_all_dim)
-            elif mscale:
-                attention_scaling = yarn_get_mscale(factor, mscale)
-            # else: attention_scaling remains 1.0
+            else:
+                attention_scaling = yarn_get_mscale(factor)
 
             # Create two frequency sets: extrapolation (unscaled) and interpolation (scaled)
-            pos_freqs = base ** (
-                torch.arange(0, n_elem, 2, device=device).float() / n_elem
+            # Note on variable naming: "interpolation" comes from the original technique, where we interpolate the position IDs
+            # to expand the possible context length. In other words, interpolation = apply scaling factor.
+            theta_extrapolation = theta
+            theta_interpolation = theta / factor
+
+            low_dim, high_dim = yarn_find_correction_range(
+                low_rot=beta_fast,
+                high_rot=beta_slow,
+                n_elem=n_elem,
+                base=base,
+                max_position_embeddings=original_max_seq_len,
+                truncate=extra_config.get("truncate", True),
             )
-            theta_extrapolation = 1.0 / pos_freqs
-            theta_interpolation = 1.0 / (factor * pos_freqs)
-
-            # Find correction range based on rotation counts
-            # Inverse dimension formula to find dimension based on number of rotations
-            def find_correction_dim(num_rotations, dim, base_val, max_pos):
-                return (dim * math.log(max_pos / (num_rotations * 2 * math.pi))) / (
-                    2 * math.log(base_val)
-                )
-
-            low_dim = find_correction_dim(beta_fast, n_elem, base, original_max_seq_len)
-            high_dim = find_correction_dim(
-                beta_slow, n_elem, base, original_max_seq_len
-            )
-
-            # Apply truncation if specified
-            if extra_config.get("truncate", True):
-                low_dim = math.floor(low_dim)
-                high_dim = math.ceil(high_dim)
-
-            low_dim = max(low_dim, 0)
-            high_dim = min(high_dim, n_elem // 2 - 1)
 
             # Create linear ramp factor for blending
-            dim_range = torch.arange(n_elem // 2, device=device, dtype=torch.float32)
-            if low_dim == high_dim:
-                high_dim += 0.001  # Prevent singularity
-
-            linear_func = (dim_range - low_dim) / (high_dim - low_dim)
-            ramp_func = torch.clamp(linear_func, 0.0, 1.0)
+            theta_interpolation_factor = yarn_linear_ramp_factor(
+                min=low_dim,
+                max=high_dim,
+                dim=n_elem // 2,
+                device=device,
+            )
 
             # Blend extrapolation and interpolation frequencies
-            # ramp_func = 0 -> use interpolation (scaled), ramp_func = 1 -> use extrapolation (unscaled)
-            theta_extrapolation_factor = ramp_func
             theta = (
-                theta_interpolation * (1 - theta_extrapolation_factor)
-                + theta_extrapolation * theta_extrapolation_factor
+                theta_interpolation * theta_interpolation_factor
+                + theta_extrapolation * (1 - theta_interpolation_factor)
             )
         elif "original_max_seq_len" in extra_config:
             # Llama3-style RoPE scaling
             orig_context_len = extra_config["original_max_seq_len"]
-            low_freq_factor = extra_config["low_freq_factor"]
-            high_freq_factor = extra_config["high_freq_factor"]
+            low_freq_factor = extra_config.get("low_freq_factor")
+            high_freq_factor = extra_config.get("high_freq_factor")
+            if low_freq_factor is None or high_freq_factor is None:
+                raise ValueError(
+                    "If extra_config has 'original_max_seq_len', it must have "
+                    "both 'low_freq_factor' and 'high_freq_factor'"
+                )
 
             wavelen = 2 * torch.pi / theta
             ratio = orig_context_len / wavelen
@@ -150,10 +192,7 @@ def get_cos_sin_for_rope(
             smooth_factor = torch.clamp(smooth_factor, min=0.0, max=1.0)
 
             # Compute adjusted_theta without masked indexing
-            adjusted_theta = (1 - smooth_factor) * (
-                theta / factor
-            ) + smooth_factor * theta
-            theta = adjusted_theta
+            theta = (1 - smooth_factor) * (theta / factor) + smooth_factor * theta
         else:
             # Linear scaling fallback
             theta = theta / factor
