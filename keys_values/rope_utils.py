@@ -192,9 +192,7 @@ def get_cos_sin_for_rope(
             smooth_factor = torch.clamp(smooth_factor, min=0.0, max=1.0)
 
             # Compute adjusted_theta without masked indexing
-            theta = (1 - smooth_factor) * (
-                theta / factor
-            ) + smooth_factor * theta
+            theta = (1 - smooth_factor) * (theta / factor) + smooth_factor * theta
         else:
             # Linear scaling fallback
             theta = theta / factor
