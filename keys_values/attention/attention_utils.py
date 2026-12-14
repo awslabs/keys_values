@@ -129,17 +129,15 @@ def attention_compute_scores(
     # - key: (bs, nh_k, kv_len, hs)
     # - key_transposed: (bs, nh_k, hs, kv_len)
     q_per_kv = nh_q // nh_k
-    # Note: We can only sort out device and dtype differences in `scale_factor` if
-    # `torch.compile` is not used, since even `isinstance(scale_factor, torch.Tensor)`
-    # introduces a graph break. When using `torch.compile`, make sure that
-    # `scale_factor` is correct up front.
-    if not torch.compiler.is_compiling() and isinstance(scale_factor, torch.Tensor):
-        scale_factor = scale_factor.to(dtype=query.dtype, device=query.device)
+    # The following is a way to ensure that if `scale_factor` is a tensor, it has
+    # the right `dtype, device`, without inducing a graph break in `torch.compile`.
+    _scale_factor = torch.zeros((1,), dtype=query.dtype, device=query.device)
+    _scale_factor[:] = scale_factor
     if query.numel() <= key.numel():
         key_transposed = key.mT
-        arg1 = query * scale_factor
+        arg1 = query * _scale_factor
     else:
-        key_transposed = key.mT * scale_factor
+        key_transposed = key.mT * _scale_factor
         arg1 = query
     if q_per_kv == 1:
         out = torch.matmul(arg1, key_transposed, out=out)
