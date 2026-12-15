@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import itertools
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Dict
 
 import pytest
 import torch
@@ -326,6 +326,159 @@ def test_fast_matches_default_with_frozen_positions(
         num_tokens,
         sample_kwargs,
     )
+
+    # --- Reference path: _ChunkJointReference replicates update()'s joint pass ---
+    # update() processes each chunk as a single joint forward pass, which produces
+    # different KV state than sequential single-token calls.  _ChunkJointReference
+    # restores to chunk-start state at each boundary and runs the same joint pass.
+    # For h2o caches it also freezes _next_positions within each chunk to match
+    # the slot decisions captured by _set_next_positions() in the driver.
+    gpt_default = _gpt(model_seed, vocab_size, device=device)
+    lc_default = _inference_model(
+        gpt_model=gpt_default,
+        max_seq_length=max_seq_length,
+        cache_name=cache_name,
+        batch_size=batch_size,
+        chunk_size=chunk_size,
+        cache_length=cache_length,
+        device=device,
+    )
+    reference = _ChunkJointReference(
+        DefaultSingleTokenInference(lc_default), chunk_size
+    )
+    default_recorder, default_tokens = _run_generation(
+        reference,
+        prompt,
+        batch_size,
+        num_tokens,
+        sample_kwargs,
+    )
+
+    # Both paths must yield the same number of logit tensors
+    assert len(fast_recorder.logits) == len(default_recorder.logits), (
+        f"chunk_size={chunk_size}, batch_size={batch_size}, prompt_size={prompt_size}: "
+        f"logit count {len(fast_recorder.logits)} vs {len(default_recorder.logits)}"
+    )
+
+    # Logits must match at every generation step.  Both paths process identical
+    # inputs; differences would indicate the frozen-positions emulation is wrong.
+    for step, (fl, dl) in enumerate(zip(fast_recorder.logits, default_recorder.logits)):
+        torch.testing.assert_close(
+            fl,
+            dl,
+            msg=(
+                f"chunk_size={chunk_size}, batch_size={batch_size}, "
+                f"prompt_size={prompt_size}, step={step}"
+            ),
+        )
+
+    # Token samples must be exactly equal (top_k=1 makes sampling deterministic)
+    assert fast_tokens.equal(default_tokens), (
+        f"chunk_size={chunk_size}, batch_size={batch_size}, prompt_size={prompt_size}: "
+        f"tokens differ:\nfast:    {fast_tokens}\ndefault: {default_tokens}"
+    )
+
+
+def args_fast_matches_default_with_frozen_positions_in_cat_mode() -> (
+    Tuple[str, List[tuple]]
+):
+    # chunk_size, prompt_size, num_tokens, kv_lens, num_hits_should_be
+    base_list = [
+        (
+            2,
+            5,
+            9,
+            [4, 8, 12],
+            {4: 0, 8: 3, 12: 5},
+        ),
+        (
+            4,
+            5,
+            12,
+            [6, 10, 14],
+            {6: 1, 10: 4, 14: 6},
+        ),
+        (
+            3,
+            8,
+            8,
+            [8, 16],
+            {8: 0, 16: 7},
+        ),
+    ]
+    list_no_devices = [
+        a + (b, c)
+        for a, b, c in itertools.product(
+            base_list,
+            [1, 2],
+            ["lastrec-default", "h2o-default"],
+        )
+    ]
+    names, cases = product_with_devices(
+        list_no_devices,
+        "chunk_size, prompt_size, num_tokens, kv_lens, num_hits_should_be, batch_size, cache_name",
+    )
+    return names, cases
+
+
+@pytest.mark.parametrize(*args_fast_matches_default_with_frozen_positions_in_cat_mode())
+def test_fast_matches_default_with_frozen_positions_in_cat_mode(
+    device: torch.device,
+    chunk_size: int,
+    prompt_size: int,
+    num_tokens: int,
+    kv_lens: List[int],
+    num_hits_should_be: Dict[int, int],
+    batch_size: int,
+    cache_name: str,
+):
+    """
+    Same as :func:`test_fast_matches_default_with_frozen_positions`, but
+    `prompt_size < cache_length = kv_lens[-1]`, so several of the single token
+    inference calls are done in "cat" mode. Depending on `kv_lens`, several
+    graphs may be used.
+    """
+    assert not cache_name.startswith("dense"), "Not for dense KV cache"
+    vocab_size = 32
+    model_seed = 7
+    prompt_seed = 42
+    cache_length = kv_lens[-1]
+    max_seq_length = prompt_size + num_tokens
+
+    prompt = _prompt(prompt_seed, prompt_size, vocab_size)
+    # top_k=1 gives deterministic sampling without depending on the random seed
+    sample_kwargs = dict(temperature=1.0, top_k=1)
+
+    # --- FastSingleTokenInference path ---
+    gpt_fast = _gpt(model_seed, vocab_size, device=device)
+    lc_fast = _inference_model(
+        gpt_model=gpt_fast,
+        max_seq_length=max_seq_length,
+        cache_name=cache_name,
+        batch_size=batch_size,
+        chunk_size=chunk_size,
+        cache_length=cache_length,
+        device=device,
+    )
+    inference = FastSingleTokenInference(
+        lc_fast,
+        chunk_size=chunk_size,
+        kv_lens=kv_lens,
+    )
+    fast_recorder, fast_tokens = _run_generation(
+        inference,
+        prompt,
+        batch_size,
+        num_tokens,
+        sample_kwargs,
+    )
+
+    msg_parts = []
+    for k, v1 in num_hits_should_be.items():
+        v2 = inference.num_hits.get(k, 0)
+        if v1 != v2:
+            msg_parts.append(f"kv_len={k}: num_hits={v2} vs num_hits_should_be={v1}")
+    assert not msg_parts, "\n".join(msg_parts)
 
     # --- Reference path: _ChunkJointReference replicates update()'s joint pass ---
     # update() processes each chunk as a single joint forward pass, which produces

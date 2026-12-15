@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import partial
-from typing import Optional, Tuple, List
+from typing import Optional, Tuple, List, Dict
 
 import torch
 import torch.nn.functional as F
@@ -479,6 +479,7 @@ class SingleTokenFastInferenceDriver:
         self._sdpa = dict()
         self._kv_caches = dict()
         self._inference_graph = dict()
+        self.num_hits: Dict[int, int] = dict()
 
     def _check_init_args(self):
         self.cache_length = None
@@ -757,6 +758,7 @@ class SingleTokenFastInferenceDriver:
                 input_pos=self._input_pos,
                 max_seq_length=self._max_seq_length,
             )
+        self.num_hits[kv_len] = self.num_hits.get(kv_len, 0) + 1
         # Update `_keys_buffers, _values_buffers` in-place.
         # This could probably be done with a single call for all layers.
         for block_idx in range(next_positions.shape[0]):
@@ -880,6 +882,10 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
     @property
     def model(self) -> LongContextInferenceModel:
         return self._model
+
+    @property
+    def num_hits(self) -> Dict[int, int]:
+        return self._driver.num_hits
 
     def _initialize_driver(self):
         self._driver.initialize(recreate_graph=self._recreate_graph)
