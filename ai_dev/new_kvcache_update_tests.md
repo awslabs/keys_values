@@ -1036,3 +1036,179 @@ All clean. Here's a summary of the three fixes applied to [test/kvcache/test_h2o
 **`test_max_chunk_size` (two fixes):**
 - Lines 427-430: `kv_cache.debug_next_positions = []` was setting the attribute on the shadow wrapper, so neither underlying cache used sorted topk. Fixed to set it on `get_primary_cache(kv_cache)` (the `old_cache`) and also on `kv_cache.new_cache.policy` so the shadow's internal old/new comparison remains consistent.
 - Line 465: same `get_primary_cache(c)` fix for reading `debug_next_positions`.
+
+
+## Follow-up:
+
+The final test failing is `test_mha_is_passed_on` in `test/attention/test_attention.py`.
+This test checks whether certain `mha` objects are the same. Maybe this does not hold
+anymore? Please debug.
+
+
+## Answer:
+
+`test_cli` fails in both modes — it's a pre-existing environment issue (missing file), not related to shadow testing. All KV cache and attention tests pass.
+
+Here's a summary of the three fixes for `test_mha_is_passed_on`:
+
+The recurring pattern was `isinstance(kv_cache, SomeConcreteSubclass)` checks used to determine whether to pass `mha` to newly created caches. `TestShadowKVCache` inherits from `KVCache` (the base), not from any concrete subclass, so these checks always returned `False` and `mha=None` was used instead of the shared object.
+
+**[accumulate.py:581](keys_values/kvcache/gradient/accumulate.py#L581)** — `_create_inference_replay_caches`: changed `isinstance(kv_cache, DefaultKVCache)` → `isinstance(get_primary_cache(kv_cache), DefaultKVCache)`, added `get_primary_cache` to imports.
+
+**[cell.py:179](keys_values/kvcache/gradient/cell.py#L179)** — `CellComputation.__init__` (training replay cache kwargs): same fix on the `elif not use_new_code and isinstance(kv_cache, DefaultKVCache)` branch, added `get_primary_cache` to imports.
+
+## Follow-up:
+
+I ran all tests on a GPU instance. I am getting failed cases with:
+```
+KEYSVALS_KVCACHE_CODE_VARIANT="shadow" pytest test/kvcache/test_gradient_sharded.py::test_gradient_sharded
+```
+
+Namely:
+```
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs0-128-32-128-1] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs1-128-32-128-2] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs2-128-32-207-1] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs3-128-32-207-2] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-default-cache_kwargs4-128-32-128-1] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-default-cache_kwargs5-128-32-128-2] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-default-cache_kwargs6-128-32-207-1] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-default-cache_kwargs7-128-32-207-2] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-torch-quantized8-cache_kwargs8-128-32-128-1] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-torch-quantized8-cache_kwargs9-128-32-128-2] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-torch-quantized8-cache_kwargs10-128-32-207-1] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-torch-quantized8-cache_kwargs11-128-32-207-2] - ValueError: Buffers must be deallocated, use `deallocate_buffers`
+```
+
+The output for the final failed case is:
+```
+        for model in lcg_models:
+            is_offload = len(gradients) > 0
+            model.zero_grad()
+            model.train()
+            if is_offload:
+                print("\n*** Computing gradients with CPU offloading ***")
+                if use_debug_gpt_model:
+                    debug_gpt_model.zero_grad()
+            else:
+                print("\n*** Computing gradients normally (no CPU offloading) ***")
+            loss = model(input_ids, targets)
+>           loss.backward()
+
+test/kvcache/test_gradient_sharded.py:192:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+keys_values/kvcache/gradient/main.py:132: in backward
+    self._model.backward()
+keys_values/kvcache/gradient/main.py:618: in backward
+    self._backward_accumulate_gradients()
+keys_values/kvcache/gradient/main.py:1115: in _backward_accumulate_gradients
+    self._backward_accumulate_gradients_nocheck(0)
+keys_values/kvcache/gradient/main.py:1350: in _backward_accumulate_gradients_nocheck
+    shard_on_device = clone_model_shard_via_flat_vectors(
+keys_values/distributed/clone_model.py:132: in clone_model_shard_via_flat_vectors
+    [None if c is None else c.clone() for c in kv_caches[start:end]]
+                            ^^^^^^^^^
+keys_values/kvcache/test_shadow.py:323: in clone
+    result = _run_and_compare(
+keys_values/kvcache/test_shadow.py:106: in _run_and_compare
+    old_result = getattr(old_cache, name)(*args, **kwargs)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+keys_values/kvcache/h2o.py:257: in clone
+    return H2OKVCache(**self._base_kwargs_for_clone())
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+keys_values/kvcache/h2o.py:260: in _base_kwargs_for_clone
+    base_kwargs = super()._base_kwargs_for_clone()
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+keys_values/kvcache/attn_weights.py:1015: in _base_kwargs_for_clone
+    base_kwargs = super()._base_kwargs_for_clone()
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = H2OKVCache(
+  (kv_buffers): QuantizedKVCacheBuffers(
+    (quantizer_k): TorchBasicQuantizer()
+    (quantizer_v): TorchBasicQuantizer()
+  )
+)
+
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        """
+        Supports :meth:`clone` implementations in subclasses.
+        Note that the copy created by :meth:`clone` uses the same `self.mha`
+        object (shallow copy).
+
+        Returns:
+            Keyword arguments for calling the constructor in :meth:`clone`
+
+        """
+        if self.kv_buffers.buffers_are_allocated:
+>           raise ValueError(f"Buffers must be deallocated, use `deallocate_buffers`")
+E           ValueError: Buffers must be deallocated, use `deallocate_buffers`
+
+keys_values/kvcache/basics.py:286: ValueError
+--------------------------------------------------------------------- Captured stdout call ----------------------------------------------------------------------
+
+*** Computing gradients normally (no CPU offloading) ***
+
+batch_size      = 2
+seq_length      = 207
+cache_length    = 128
+chunk_sizes     = [128, 32, 32, 15]
+layers_per_cell = 2
+chunks_per_cell = [1, 1, 1, 1]
+
+Forward pass over 4 chunks, grouped into 4 cells (training mode)
+
+Deallocate KV cache buffers
+
+Allocate storage for backward computation
+
+Running backward pass over 3 rows of cells, 6 layers, using activation checkpointing
+
+There were unmatched pack arguments in some cells. Use --verbose all for full information.
+ 12 unmatched in ( 4,  3):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 4,  2):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 4,  1):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 2,  3):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 2,  2):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 2,  1):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 0,  3):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 0,  2):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 0,  1):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+
+Deallocated 12 arrays [total: 0.004 GB].
+
+*** Computing gradients with CPU offloading ***
+
+batch_size      = 2
+seq_length      = 207
+cache_length    = 128
+chunk_sizes     = [128, 32, 32, 15]
+layers_per_cell = 2
+chunks_per_cell = [1, 1, 1, 1]
+
+Forward pass over 4 chunks, grouped into 4 cells (training mode)
+
+Copied complete model to device cuda:0:
+Memory on cuda:0: Used 3.341 GB, Free 36.154 GB
+
+Deallocate KV cache buffers
+
+Deallocated weights of model on device cuda:0:
+Memory on cuda:0: Used 2.237 GB, Free 37.257 GB
+
+Allocate storage for backward computation
+
+Running backward pass over 3 rows of cells, 6 layers, using activation checkpointing
+```
+
+Can you analyse this and suggest a fix?
+
+
+## Answer:
+
+They're all skipped locally (they require GPU/`@pytest.mark.slow`), but the code path is correct. The fix is in [factory.py](keys_values/kvcache/factory.py).
+
+**Root cause:** `deallocate_kv_cache_buffers` only handled `KVCacheWithBuffers` and `GenericKVCache`. When called on a `TestShadowKVCache`, neither `isinstance` matched, so the loop did nothing — the underlying `old_cache` and `new_cache` buffers were never freed. Then later, `clone()` on the shadow cache tried to clone `old_cache` (H2OKVCache), which checks `if self.kv_buffers.buffers_are_allocated` and raises.
+
+**Fix:** At the top of the loop, detect shadow caches via `getattr(cache, "old_cache", None)` (the same no-import pattern used in `get_grace_period`) and recursively delegate to `[old_cache, new_cache]`. This ensures both underlying caches get their buffers deallocated before any `clone()` call.

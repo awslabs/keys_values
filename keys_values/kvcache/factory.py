@@ -565,7 +565,14 @@ def deallocate_kv_cache_buffers(caches: List[KVCache]):
 
     """
     for cache in caches:
-        if cache is not None and isinstance(cache, KVCacheWithBuffers):
+        if cache is None:
+            continue
+        # TestShadowKVCache wraps old + new; delegate to both underlying caches.
+        old_cache = getattr(cache, "old_cache", None)
+        if old_cache is not None:
+            deallocate_kv_cache_buffers([old_cache, getattr(cache, "new_cache", None)])
+            continue
+        if isinstance(cache, KVCacheWithBuffers):
             buffers = cache.kv_buffers
             buffers.deallocate()
             # Deallocate associated :class:`DequantizedKVCacheBuffers` buffers
@@ -573,7 +580,7 @@ def deallocate_kv_cache_buffers(caches: List[KVCache]):
             # calling :meth:`deallocate` multiple times is fine.
             if isinstance(buffers, QuantizedKVCacheBuffers):
                 buffers.dequant_buffers.deallocate()
-        elif cache is not None and isinstance(cache, GenericKVCache):
+        elif isinstance(cache, GenericKVCache):
             cache.driver.deallocate_buffers()
 
 

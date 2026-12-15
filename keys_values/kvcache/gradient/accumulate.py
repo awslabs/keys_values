@@ -58,6 +58,7 @@ from keys_values.kvcache.stack_layers import CellBlocks
 from keys_values.kvcache.test_shadow import (
     use_new_kvcache_code,
     get_chunks_from_log,
+    get_primary_cache,
 )
 from keys_values.long_context import (
     get_chunks_for_cells,
@@ -577,7 +578,7 @@ class GradientAccumulator:
             # encoding are transferred
             if not use_new_kvcache_code(kv_cache):
                 # Old code
-                if isinstance(kv_cache, DefaultKVCache):
+                if isinstance(get_primary_cache(kv_cache), DefaultKVCache):
                     extra_kwargs = dict(mha=kv_cache.mha)
                 else:
                     extra_kwargs = dict()
@@ -596,7 +597,7 @@ class GradientAccumulator:
                 )
             else:
                 # New code
-                if not isinstance(kv_cache.driver, KVCacheDriverWithBuffers):
+                if not isinstance(get_primary_cache(kv_cache).driver, KVCacheDriverWithBuffers):
                     raise TypeError(
                         f"Layer {block_idx}: Cache must have driver of type KVCacheDriverWithBuffers"
                     )
@@ -1248,9 +1249,6 @@ class GradientAccumulator:
             Loss function value. We use mean reduction over the sequence.
 
         """
-        use_new_code = not isinstance(
-            replay_logs_or_chunk_lens[0], KVCacheReplayLog_old
-        )
         assert (
             self.replay_logs is None
         ), "Call 'run_input_embeddings' to end processing a batch"

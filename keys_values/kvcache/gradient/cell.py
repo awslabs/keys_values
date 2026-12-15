@@ -35,7 +35,7 @@ from keys_values.kvcache.gradient.train_replay_new import TrainingReplayKVCacheD
 from keys_values.kvcache.new.basics import GenericKVCache
 from keys_values.kvcache.new.driver import DefaultKVCacheDriver
 from keys_values.kvcache.stack_layers import CellBlocks
-from keys_values.kvcache.test_shadow import use_new_kvcache_code, get_chunks_from_log
+from keys_values.kvcache.test_shadow import use_new_kvcache_code, get_chunks_from_log, get_primary_cache
 
 GetInputSlice = Callable[[int, int], torch.Tensor]
 
@@ -173,9 +173,9 @@ class CellComputation(nn.Module):
             # Use the same MHA object as in primary cache. Ensures that
             # position encoding is the same
             mha = None
-            if use_new_code and isinstance(kv_cache.driver, DefaultKVCacheDriver):
+            if use_new_code and isinstance(get_primary_cache(kv_cache).driver, DefaultKVCacheDriver):
                 mha = kv_cache.driver.mha
-            elif not use_new_code and isinstance(kv_cache, DefaultKVCache):
+            elif not use_new_code and isinstance(get_primary_cache(kv_cache), DefaultKVCache):
                 mha = kv_cache.mha
             if self._debug_intermediates is not None:
                 extra_kwargs = dict(
@@ -268,7 +268,7 @@ class CellComputation(nn.Module):
         else:
             # New code: Replay policy cloned from the policy coming with
             # the original cache (where events were recorded)
-            kv_caches = [c for _, c in self.model_part.get_kv_caches()]
+            kv_caches = [get_primary_cache(c) for _, c in self.model_part.get_kv_caches()]
             if not all(isinstance(c, GenericKVCache) for c in kv_caches):
                 raise TypeError("All KV caches of model_part must be GenericKVCache")
             return [
