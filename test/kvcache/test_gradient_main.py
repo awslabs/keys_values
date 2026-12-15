@@ -424,3 +424,86 @@ if __name__ == "__main__":
         cache_lengths=[128, 128],
         device=torch.device("cuda", 0),
     )
+
+
+def _gradient_vector(model):
+    gradients = []
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            assert param.grad is not None, name
+            assert torch.isfinite(param.grad).all(), name
+            gradients.append(param.grad.flatten())
+    return torch.cat(gradients).double()
+
+
+def test_gradient_approximation_error():
+    """Compare cell layout, saved-tensor packing and layer checkpoints on CPU."""
+    config = Config(
+        n_layer=2,
+        n_head=4,
+        n_query_groups=2,
+        n_embd=256,
+        block_size=128,
+        vocab_size=64,
+        padding_multiple=1,
+        rotary_percentage=1,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(0)
+        reference = GPT(config)
+        reference.apply(reference._init_weights)
+        tokens = torch.randint(config.vocab_size, (2, config.block_size + 1))
+        model = GPT(config)
+
+    inputs, targets = tokens[:, :-1], tokens[:, -32:]
+    # Keep the full context so cache eviction cannot affect the comparison.
+    params = KVCacheParams.from_config(
+        config=config,
+        max_batch_size=2,
+        cache_length=config.block_size,
+        dtype=torch.float32,
+    )
+    logits = reference(inputs)[:, -targets.size(1) :]
+    loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), targets.reshape(-1))
+    loss.backward()
+    expected = _gradient_vector(reference)
+    assert expected.norm() > 0
+
+    model.load_state_dict(reference.state_dict())
+
+    def relative_error(single_cell=False, pack=True, qname="default"):
+        model.assign_kv_caches(
+            [
+                create_kv_cache(name="lastrec-default", params=params, block_idx=i)
+                for i in range(config.n_layer)
+            ]
+        )
+        wrapper = LongContextGradientModel(
+            gpt_model=model,
+            head_model=CrossEntropyOnLogits(config),
+            layers_per_cell=1,
+            chunk_size=16,
+            chunks_per_cell_multiplier=0.25,
+            single_tokens_for_targets=True,
+            layercp_qname=qname,
+            cachecp_qname="default",
+            debug_single_cell_per_row=single_cell,
+            debug_dont_use_autograd_hooks=not pack,
+        )
+        wrapper.train()
+        wrapper.zero_grad()
+        actual_loss = wrapper(inputs, targets)
+        assert len(wrapper.chunks_per_cell) == (1 if single_cell else 2)
+        torch.testing.assert_close(actual_loss.detach(), loss.detach())
+        actual_loss.backward()
+        return ((_gradient_vector(model) - expected).norm() / expected.norm()).item()
+
+    # Change one setting at a time. Bounds apply to this fixed fixture only.
+    assert relative_error(single_cell=True, pack=False) < 1e-5
+    assert relative_error(pack=False) < 1e-5
+    unquantized = relative_error()
+    assert unquantized < 1e-5
+    error8 = relative_error(qname="torch-quantized8")
+    error4 = relative_error(qname="torch-quantized4")
+    assert unquantized < error8 < 0.02
+    assert error8 < error4 < 0.25
