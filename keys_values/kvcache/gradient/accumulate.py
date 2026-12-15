@@ -175,6 +175,20 @@ def select_entries(
     return result
 
 
+_REMOVE_STATE_NAMES = (
+    "scores",
+    "v_norm",
+    "q_errors",
+    "normalize_scores",
+    "_scratch_blocksize",
+    "combination_constant",
+)
+
+
+def _filter_state_names(names: List[str]) -> List[str]:
+    return [name for name in names if name not in _REMOVE_STATE_NAMES]
+
+
 def create_inference_replay_cache_from_cache(
     kv_cache: KVCache,
     buffers: DefaultKVCacheBuffers,
@@ -183,7 +197,6 @@ def create_inference_replay_cache_from_cache(
     replay_log: Optional[KVCacheReplayLog_old],
     cache_kwargs: Optional[Dict[str, Any]],
 ) -> KVCache:
-    ir_cache = None
     if isinstance(kv_cache, TestShadowKVCache):
         # Shadow cache. Need to do both
         assert secondary_buffers is not None
@@ -208,7 +221,7 @@ def create_inference_replay_cache_from_cache(
         ir_cache = TestShadowKVCache(
             old_cache=old_cache,
             new_cache=new_cache,
-            state_names=kv_cache._state_names,
+            state_names=_filter_state_names(kv_cache._state_names),
             return_from_old=kv_cache.return_from_old,
         )
     elif not use_new_kvcache_code(kv_cache):
