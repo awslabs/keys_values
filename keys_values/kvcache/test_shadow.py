@@ -29,6 +29,7 @@ from keys_values.kvcache.new import GenericKVCache
 from keys_values.kvcache.new.basics import (
     KVCacheReplayLog as KVCacheReplayLog_new,
     KVCachePolicy,
+    KVCacheDriver,
 )
 from keys_values.kvcache.new.factory import KVCacheFactory as KVCacheFactory_new
 from keys_values.model import GPT
@@ -90,6 +91,22 @@ def _compare(
         assert old_v == new_v, f"{prefix}:\nold_v = {old_v}\nnew_v = {new_v}"
 
 
+def _run_both(
+    old_cache: KVCache,
+    new_cache: KVCache,
+    name: str,
+    args: Optional[Tuple[Any]] = None,
+    kwargs: Optional[Dict[str, Any]] = None,
+) -> Tuple[Any, Any]:
+    if args is None:
+        args = ()
+    if kwargs is None:
+        kwargs = dict()
+    old_result = getattr(old_cache, name)(*args, **kwargs)
+    new_result = getattr(new_cache, name)(*args, **kwargs)
+    return old_result, new_result
+
+
 def _run_and_compare(
     old_cache: KVCache,
     new_cache: KVCache,
@@ -99,12 +116,9 @@ def _run_and_compare(
     return_from_old: bool = True,
     do_compare: bool = True,
 ) -> Any:
-    if args is None:
-        args = ()
-    if kwargs is None:
-        kwargs = dict()
-    old_result = getattr(old_cache, name)(*args, **kwargs)
-    new_result = getattr(new_cache, name)(*args, **kwargs)
+    old_result, new_result = _run_both(
+        old_cache, new_cache, name, args, kwargs,
+    )
     if do_compare:
         old_no_tuple = not isinstance(old_result, tuple)
         if old_no_tuple:
@@ -424,13 +438,18 @@ class TestShadowKVCache(KVCache):
 
     def get_replay_log(self) -> Optional[KVCacheReplayLog_oldornew]:
         name = "get_replay_log"
-        # The returned objects are not equal, so do not compare them
-        result = _run_and_compare(
-            **self._compare_kwargs(name),
-            do_compare=False,
+        log_old, log_new = _run_both(
+            old_cache=self.old_cache,
+            new_cache=self.new_cache,
+            name=name,
+        )
+        compare_replay_logs(
+            log_old=log_old,
+            log_new=log_new,
+            prefix="obj." + name,
         )
         self._compare_state(f"After '{name}'")
-        return result
+        return log_old if self.return_from_old else log_new
 
 
 def use_new_kvcache_code(cache: KVCache) -> bool:
@@ -652,3 +671,27 @@ def get_cache_or_policy(
 ) -> Union[KVCache, KVCachePolicy]:
     _cache = get_primary_cache(cache)
     return _cache.policy if use_new_kvcache_code(_cache) else _cache
+
+
+def get_cache_or_driver(
+    cache: KVCache,
+) -> Union[KVCache, KVCacheDriver]:
+    _cache = get_primary_cache(cache)
+    return _cache.driver if use_new_kvcache_code(_cache) else _cache
+
+
+def compare_replay_logs(
+    log_old: KVCacheReplayLog_old,
+    log_new: KVCacheReplayLog_new,
+    prefix: str = "",
+):
+    len_old = len(log_old)
+    len_new = len(log_new)
+    assert len_old == len_new, prefix + f"len(log_old) = {len_old}, len(log_new) = {len_new}"
+    num_old = len(log_old.token_chunks)
+    num_new = log_new.num_chunks
+    assert num_old == num_new, prefix + f"num_chunks(log_old) = {num_old}, num_chunks(log_new) = {num_new}"
+    for i, (c_old, c_new) in enumerate(zip(log_old.token_chunks, [e.token_idx for e in log_new.entries])):
+        assert (c_old == c_new).all().item(), prefix + f"chunk {i}: log_old = {c_old}, log_new = {c_new}"
+    # TODO:
+    # Compare log_old.extract_index with log_new positions entries

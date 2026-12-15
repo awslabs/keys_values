@@ -58,7 +58,8 @@ from keys_values.kvcache.stack_layers import CellBlocks
 from keys_values.kvcache.test_shadow import (
     use_new_kvcache_code,
     get_chunks_from_log,
-    get_primary_cache,
+    TestShadowKVCache,
+    get_cache_or_driver,
 )
 from keys_values.long_context import (
     get_chunks_for_cells,
@@ -172,6 +173,73 @@ def select_entries(
         result.append(entries[pos])
         num_used[cache_length] = pos + 1
     return result
+
+
+def create_inference_replay_cache_from_cache(
+    kv_cache: KVCache,
+    buffers: DefaultKVCacheBuffers,
+    block_idx: int,
+    secondary_buffers: Optional[DefaultKVCacheBuffers],
+    replay_log: Optional[KVCacheReplayLog_old],
+    cache_kwargs: Optional[Dict[str, Any]],
+) -> KVCache:
+    ir_cache = None
+    if isinstance(kv_cache, TestShadowKVCache):
+        # Shadow cache. Need to do both
+        assert secondary_buffers is not None
+        if not kv_cache.return_from_old:
+            raise NotImplementedError("return_from_old == False not implemented for shadow cache")
+        old_cache = create_inference_replay_cache_from_cache(
+            kv_cache=kv_cache.old_cache,
+            buffers=buffers,
+            block_idx=block_idx,
+            secondary_buffers=None,
+            replay_log=replay_log,
+            cache_kwargs=cache_kwargs,
+        )
+        new_cache = create_inference_replay_cache_from_cache(
+            kv_cache=kv_cache.new_cache,
+            buffers=secondary_buffers,
+            block_idx=block_idx,
+            secondary_buffers=None,
+            replay_log=None,
+            cache_kwargs=None,
+        )
+        ir_cache = TestShadowKVCache(
+            old_cache=old_cache,
+            new_cache=new_cache,
+            state_names=kv_cache._state_names,
+            return_from_old=kv_cache.return_from_old,
+        )
+    elif not use_new_kvcache_code(kv_cache):
+        # Old code
+        if isinstance(kv_cache, DefaultKVCache):
+            extra_kwargs = dict(mha=kv_cache.mha)
+        else:
+            extra_kwargs = dict()
+        ir_cache = inference_replay_cache_factory(
+            kv_cache=kv_cache,
+            config=kv_cache.config,
+            buffers=buffers,
+            block_idx=block_idx,
+            replay_log=replay_log,
+            **extra_kwargs,
+            **cache_kwargs,
+        )
+    else:
+        # New code
+        if not isinstance(kv_cache.driver, KVCacheDriverWithBuffers):
+            raise TypeError(
+                f"Layer {block_idx}: Cache must have driver of type KVCacheDriverWithBuffers"
+            )
+        # Clone the driver, plugging in `buffers` to be used in place of
+        # `driver.kv_buffers`
+        ir_cache = GenericKVCache(
+            policy=kv_cache.policy.clone_for_replay(0),
+            driver=kv_cache.driver.clone_with_buffers(buffers),
+        )
+        ir_cache.driver.reset()
+    return ir_cache
 
 
 class GradientAccumulator:
@@ -568,6 +636,7 @@ class GradientAccumulator:
         cache_buffers, checkpoints = self._get_checkpoints_and_buffers(model_part)
         # For easy reference outside of inference replay caches
         self._kv_cache_checkpoints = checkpoints
+        buffer_params = KVCacheBuffersParams.from_params(self._cache_params)
         infer_replay_caches = []
         for (block_idx, kv_cache), buffers, checkpoint in zip(
             model_part.get_kv_caches(),
@@ -576,42 +645,25 @@ class GradientAccumulator:
         ):
             # Use the same MHA object. Ensures that properties like position
             # encoding are transferred
-            if not use_new_kvcache_code(kv_cache):
-                # Old code
-                if isinstance(get_primary_cache(kv_cache), DefaultKVCache):
-                    extra_kwargs = dict(mha=kv_cache.mha)
-                else:
-                    extra_kwargs = dict()
-                ir_cache = inference_replay_cache_factory(
-                    kv_cache=kv_cache,
-                    config=self.config,
-                    buffers=buffers,
-                    block_idx=block_idx,
-                    replay_log=self.replay_logs[block_idx],
-                    **extra_kwargs,
-                    **self.cache_kwargs,
-                )
-                # Set hook to write checkpoints
-                ir_cache.set_checkpoint_hook(
-                    checkpoint_hook=partial(checkpoint_hook, checkpoints=checkpoint),
+            if isinstance(kv_cache, TestShadowKVCache):
+                secondary_buffer = DefaultKVCacheBuffers(
+                    params=buffer_params,
+                    cache_length=buffers.cache_length,
                 )
             else:
-                # New code
-                if not isinstance(get_primary_cache(kv_cache).driver, KVCacheDriverWithBuffers):
-                    raise TypeError(
-                        f"Layer {block_idx}: Cache must have driver of type KVCacheDriverWithBuffers"
-                    )
-                # Clone the driver, plugging in `buffers` to be used in place of
-                # `driver.kv_buffers`
-                ir_cache = GenericKVCache(
-                    policy=kv_cache.policy.clone_for_replay(0),
-                    driver=kv_cache.driver.clone_with_buffers(buffers),
-                )
-                ir_cache.driver.reset()
-                # Set hook to write checkpoints
-                ir_cache.driver.set_checkpoint_hook(
-                    checkpoint_hook=partial(checkpoint_hook, checkpoints=checkpoint),
-                )
+                secondary_buffer = None
+            ir_cache = create_inference_replay_cache_from_cache(
+                kv_cache=kv_cache,
+                buffers=buffers,
+                block_idx=block_idx,
+                secondary_buffers=secondary_buffer,
+                replay_log=None if self.replay_logs is None else self.replay_logs[block_idx],
+                cache_kwargs=self.cache_kwargs,
+            )
+            # Set hook to write checkpoints
+            get_cache_or_driver(ir_cache).set_checkpoint_hook(
+                checkpoint_hook=partial(checkpoint_hook, checkpoints=checkpoint),
+            )
             infer_replay_caches.append(ir_cache)
 
         return infer_replay_caches
