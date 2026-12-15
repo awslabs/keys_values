@@ -31,7 +31,7 @@ from keys_values.kvcache.gradient.train_attn_weights_replay import (
 )
 from keys_values.kvcache.gradient.train_replay_new import TrainingReplayKVCacheDriver
 from keys_values.kvcache.new import GenericKVCache
-from keys_values.kvcache.test_shadow import use_new_kvcache_code
+from keys_values.kvcache.test_shadow import use_new_kvcache_code, get_primary_cache
 from keys_values.kvcache.test_utils import (
     create_kv_cache,
     cache_names_and_devices,
@@ -182,7 +182,7 @@ def test_inference_replay(cache_name, device, cache_kwargs):
                     block_idx=0,
                     replay_log=replay_log,
                 )
-                if isinstance(kv_cache, AttnWeightsKVCache):
+                if isinstance(get_primary_cache(kv_cache), AttnWeightsKVCache):
                     ir_cache = ForTestInferenceAttnWeightsReplayCache(**kwargs)
                 else:
                     ir_cache = inference_replay_cache_factory(

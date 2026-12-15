@@ -1070,7 +1070,7 @@ class LongContextInferenceModel(GPTAndHeadModel):
     ) -> torch.Tensor:
         # Ensure that all KV caches do not record replay logs
         for cache in self.gpt_model.get_kv_caches():
-            if hasattr(cache, 'switch_replay_logging'):
+            if hasattr(cache, "switch_replay_logging"):
                 cache.switch_replay_logging(False)
         if self.verbose is not VerbosityLevels.NONE:
             print(

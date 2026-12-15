@@ -998,3 +998,41 @@ FAILED test/kvcache/test_gradient.py::test_gradient_row_of_cells[qh2o-cache_kwar
 All passing. The root cause was in [factory.py:591-605](keys_values/kvcache/factory.py#L591-L605): `get_grace_period` only checked for `AttnWeightsKVCache` and `GenericKVCache` via `isinstance`, so `TestShadowKVCache` fell through to the `else` branch and returned `0`. This caused `CellComputationAutogradHooks.initialize_cell` to be called with `grace_period=0` instead of the actual value (10 or 12), making `_unpack_scatter` skip its grace-period correction step and produce wrong buffer reconstructions.
 
 The fix adds one line before the isinstance checks: if the cache has an `old_cache` attribute (i.e., it's a `TestShadowKVCache`), recurse on `old_cache`. This avoids a circular import because `test_shadow.py` already imports `factory.py`, not the other way around.
+
+
+## Follow-up:
+
+I am now looking at `test/kvcache/test_replay.py`. Running with `KEYSVALS_KVCACHE_CODE_VARIANT="shadow"`
+gives many failed cases for `test_inference_replay`. They all pass with
+`KEYSVALS_KVCACHE_CODE_VARIANT="new"`. Can you debug?
+
+
+## Answer:
+
+All 24 `test_inference_replay` cases pass now.
+
+**Root cause:** line 185 in the test checked `isinstance(kv_cache, AttnWeightsKVCache)` to decide whether to use `ForTestInferenceAttnWeightsReplayCache` (which forces `update_requires_attn_weights()` to return `True`, keeping the same SDPA kernel as the original pass). For a `TestShadowKVCache`, that check always returns `False` even when the wrapped old cache is an `AttnWeightsKVCache`, so the replay fell back to `InferenceAttnWeightsReplayCache` with its default `update_requires_attn_weights() = False`. That switched to a different SDPA code path, producing small bfloat16 differences that broke the comparison.
+
+**Fix:** replace `isinstance(kv_cache, AttnWeightsKVCache)` with `isinstance(get_primary_cache(kv_cache), AttnWeightsKVCache)`, and import `get_primary_cache` from `test_shadow`. `get_primary_cache` unwraps a shadow cache to its `old_cache`, so the check sees the actual underlying type.
+
+
+## Follow-up:
+
+Great. Could you go over all tests in `test/kvcache/`? In the sense that
+```
+KEYSVALS_KVCACHE_CODE_VARIANT="shadow" pytest test/kvcache/
+```
+should all pass, or be fixed. For example, I see `test/kvcache/test_h2o.py` failing.
+
+
+## Answer:
+
+All clean. Here's a summary of the three fixes applied to [test/kvcache/test_h2o.py](test/kvcache/test_h2o.py):
+
+**`test_token_pos_and_pos_log` (two fixes):**
+- Line 274: reverted from `kv_cache.token_positions()` back to accessing the full `token_pos` buffer directly (`get_primary_cache(kv_cache).token_pos`). `token_positions()` returns a frozen slice of the current length, so it doesn't see tokens inserted afterward — `token_pos` is the live pre-allocated buffer.
+- Line 319: `kv_cache.next_positions` → `get_primary_cache(kv_cache).next_positions`, since `TestShadowKVCache` doesn't forward that attribute.
+
+**`test_max_chunk_size` (two fixes):**
+- Lines 427-430: `kv_cache.debug_next_positions = []` was setting the attribute on the shadow wrapper, so neither underlying cache used sorted topk. Fixed to set it on `get_primary_cache(kv_cache)` (the `old_cache`) and also on `kv_cache.new_cache.policy` so the shadow's internal old/new comparison remains consistent.
+- Line 465: same `get_primary_cache(c)` fix for reading `debug_next_positions`.

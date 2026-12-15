@@ -26,7 +26,10 @@ from keys_values.kvcache.base import (
 from keys_values.kvcache.consts import split_name
 from keys_values.kvcache.factory import KVCacheFactory as KVCacheFactory_old
 from keys_values.kvcache.new import GenericKVCache
-from keys_values.kvcache.new.basics import KVCacheReplayLog as KVCacheReplayLog_new
+from keys_values.kvcache.new.basics import (
+    KVCacheReplayLog as KVCacheReplayLog_new,
+    KVCachePolicy,
+)
 from keys_values.kvcache.new.factory import KVCacheFactory as KVCacheFactory_new
 from keys_values.model import GPT
 
@@ -323,12 +326,12 @@ class TestShadowKVCache(KVCache):
         )
         self._compare_state(f"After '{name}'")
         if self.return_from_old:
-            kwargs=dict(
+            kwargs = dict(
                 old_cache=result,
                 new_cache=self.new_cache.clone(),
             )
         else:
-            kwargs=dict(
+            kwargs = dict(
                 old_cache=self.old_cache.clone(),
                 new_cache=result,
             )
@@ -642,3 +645,10 @@ class ShadowKVCacheFactory:
             )
             for old_cache, new_cache in zip(old_caches, new_caches)
         ]
+
+
+def get_cache_or_policy(
+    cache: KVCache,
+) -> Union[KVCache, KVCachePolicy]:
+    _cache = get_primary_cache(cache)
+    return _cache.policy if use_new_kvcache_code(_cache) else _cache

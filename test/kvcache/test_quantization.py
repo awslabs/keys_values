@@ -197,10 +197,7 @@ def test_concatenation(dtype, blocks_over_heads, name, device):
         vocab_size=vocab_size,
         device=device,
     )
-    if use_new_kvcache_code(kv_cache):
-        kv_cache(data["query"], data["key"], data["value"], data["token_idx"])
-    else:
-        kv_cache._prefill(data["key"], data["value"], data["token_idx"])
+    kv_cache(data["query"], data["key"], data["value"], data["token_idx"])
     positions = random_index(
         params,
         0,
@@ -241,10 +238,7 @@ def test_quantizer_states(dtype, blocks_over_heads, name, device):
         vocab_size=vocab_size,
         device=device,
     )
-    if use_new_kvcache_code(kv_cache):
-        kv_cache(data["query"], data["key"], data["value"], data["token_idx"])
-    else:
-        kv_cache._prefill(data["key"], data["value"], data["token_idx"])
+    kv_cache(data["query"], data["key"], data["value"], data["token_idx"])
     kv_buffers = kv_cache.kv_buffers
     quantizer_k = kv_buffers.quantizer_k
     quantizer_v = kv_buffers.quantizer_v

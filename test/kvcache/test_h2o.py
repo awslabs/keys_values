@@ -18,13 +18,13 @@ import torch
 from torch.linalg import vector_norm
 import pytest
 
-from keys_values.long_context import LongContextInferenceModel
-from keys_values.config import Config
 
 from keys_values.attention import DefaultKeysAndValues
+from keys_values.config import Config
 from keys_values.head_model import CrossEntropyOnLogits
 from keys_values.head_model_factory import HeadModelFactory
 from keys_values.kvcache.base import KVCacheParams
+from keys_values.kvcache.test_shadow import use_new_kvcache_code, get_cache_or_policy
 from keys_values.kvcache.test_utils import (
     compute_attn_weights,
     create_kv_cache,
@@ -35,7 +35,7 @@ from keys_values.kvcache.test_utils import (
     random_args_cache_forward,
     range_from_args,
 )
-from keys_values.kvcache.test_shadow import use_new_kvcache_code
+from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 from keys_values.utils import expand_index, copy_parameters, randint_torch
 
@@ -271,7 +271,7 @@ def test_token_pos_and_pos_log(device, dtype):
         .view(1, 1, -1)
         .expand(*shape, -1)
     )
-    _token_pos = kv_cache.policy.token_pos if use_new_kvc_code else kv_cache.token_pos
+    _token_pos = get_cache_or_policy(kv_cache).token_pos
     torch.testing.assert_close(_token_pos[:, :, :num_prefill], other)
     # Try to insert too large of a piece
     assert kv_cache.max_forward_length() <= cache_length - num_prefill
@@ -316,7 +316,7 @@ def test_token_pos_and_pos_log(device, dtype):
         rtol=0.0005,
     )
     next_positions = scores.argsort(dim=-1)
-    _next_pos_fn = kv_cache.policy.next_positions if use_new_kvc_code else kv_cache.next_positions
+    _next_pos_fn = get_cache_or_policy(kv_cache).next_positions
     torch.testing.assert_close(next_positions, _next_pos_fn(pos))
     # Insert chunk and evict due to scores
     num = 4
@@ -422,12 +422,14 @@ def test_max_chunk_size():
                 block_idx=0,
                 **cache_kwargs,
             )
-            # For new code, debug_next_positions must be set on the policy to
-            # force sorted topk so positions match between the two models
-            if use_new_kvcache_code(kv_cache):
-                kv_cache.policy.debug_next_positions = []
-            else:
-                kv_cache.debug_next_positions = []
+            # debug_next_positions forces sorted topk so eviction positions
+            # match between the two models. Must be set on the underlying cache,
+            # not on a shadow wrapper.
+            get_cache_or_policy(kv_cache).debug_next_positions = []
+            # For shadow testing: also set on the secondary cache so that the
+            # old/new comparison inside the shadow wrapper still passes.
+            if hasattr(kv_cache, "new_cache"):
+                kv_cache.new_cache.policy.debug_next_positions = []
             gpt_model.assign_kv_caches([kv_cache])
             gpt_models.append(gpt_model)
         head_model_name = CrossEntropyOnLogits.NAME
@@ -461,10 +463,7 @@ def test_max_chunk_size():
         print("next_positions used per chunk")
         kv_caches = [model.gpt_model.get_kv_caches()[0] for model in models]
         # For new code, debug_next_positions is on the policy
-        next_pos = [
-            (c.policy.debug_next_positions if use_new_kvcache_code(c) else c.debug_next_positions)
-            for c in kv_caches
-        ]
+        next_pos = [get_cache_or_policy(c).debug_next_positions for c in kv_caches]
         assert len(next_pos[0]) == len(next_pos[1])
         for i, (np0, np1) in enumerate(zip(next_pos[0], next_pos[1])):
             print(f"Chunk {i}")

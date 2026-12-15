@@ -104,7 +104,6 @@ class DefaultKVCachePolicy(KVCachePolicy):
             use_replay_logging=self._replay_log_status != "none",
         )
 
-
     def size_estimate(self) -> Tuple[int, Dict[str, int]]:
         return 0, dict()
 

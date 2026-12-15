@@ -564,14 +564,25 @@ def pytorch_scaled_dot_product_attention(
         # context (backward is after the `with saved_tensors_hooks` block exits),
         # so the recomputation's internal saves don't reach the pack hook.
         import torch.utils.checkpoint as _cp
-        _other_kwargs = {kk: vv for kk, vv in kwargs.items() if kk not in ("query", "key", "value")}
+
+        _other_kwargs = {
+            kk: vv for kk, vv in kwargs.items() if kk not in ("query", "key", "value")
+        }
         if sdpa_kernels:
+
             def _sdpa_fn(q, k, v):
                 with sdpa_kernel(sdpa_kernels):
-                    return F.scaled_dot_product_attention(query=q, key=k, value=v, **_other_kwargs)
+                    return F.scaled_dot_product_attention(
+                        query=q, key=k, value=v, **_other_kwargs
+                    )
+
         else:
+
             def _sdpa_fn(q, k, v):
-                return F.scaled_dot_product_attention(query=q, key=k, value=v, **_other_kwargs)
+                return F.scaled_dot_product_attention(
+                    query=q, key=k, value=v, **_other_kwargs
+                )
+
         attn_outputs = _cp.checkpoint(_sdpa_fn, query, key, value, use_reentrant=True)
     elif sdpa_kernels:
         with sdpa_kernel(sdpa_kernels):

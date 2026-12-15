@@ -325,7 +325,9 @@ class GradientAccumulator:
     ):
         if self._batch_size is None:
             raise IndexError("batch_size must be set")
-        use_new_code = not isinstance(replay_logs_or_chunk_lens[0], KVCacheReplayLog_old)
+        use_new_code = not isinstance(
+            replay_logs_or_chunk_lens[0], KVCacheReplayLog_old
+        )
         CellComputation.check_args(
             self.config,
             self._hooks_for_cell_computation(),
@@ -1246,7 +1248,9 @@ class GradientAccumulator:
             Loss function value. We use mean reduction over the sequence.
 
         """
-        use_new_code = not isinstance(replay_logs_or_chunk_lens[0], KVCacheReplayLog_old)
+        use_new_code = not isinstance(
+            replay_logs_or_chunk_lens[0], KVCacheReplayLog_old
+        )
         assert (
             self.replay_logs is None
         ), "Call 'run_input_embeddings' to end processing a batch"

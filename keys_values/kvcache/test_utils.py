@@ -362,13 +362,19 @@ def debug_print_gradients(model: torch.nn.Module):
 def get_replay_logs(gpt_model: GPT) -> List[KVCacheReplayLog_oldornew]:
     kv_caches = gpt_model.get_kv_caches()
     if use_new_kvcache_code(kv_caches[0]):
-        if any(c is None or not isinstance(get_primary_cache(c), GenericKVCache) for c in kv_caches):
+        if any(
+            c is None or not isinstance(get_primary_cache(c), GenericKVCache)
+            for c in kv_caches
+        ):
             raise IndexError(
                 "All blocks of GPT model must have KV caches of type GenericKVCache assigned"
             )
         return [get_primary_cache(c).policy.get_replay_log() for c in kv_caches]
     else:
-        if any(c is None or not isinstance(get_primary_cache(c), KVCacheWithBuffers) for c in kv_caches):
+        if any(
+            c is None or not isinstance(get_primary_cache(c), KVCacheWithBuffers)
+            for c in kv_caches
+        ):
             raise IndexError(
                 "All blocks of GPT model must have KV caches of type KVCacheWithBuffers assigned"
             )
