@@ -1466,3 +1466,146 @@ The fix adds a replay-log copy step for shadow caches after CPU-offloaded forwar
 | Shadow, offload | GPU clone | GPU clone | **No — this was missing** |
 
 In the shadow offload case, the backward's `create_inference_replay_cache_from_cache` reaches `kv_cache.new_cache.policy.clone_for_replay(0)` on the CPU original, whose new policy replay log was never populated. The fix copies it over, exactly the same way the existing `self._use_new_code` branch does for `GenericKVCache`.
+
+
+## Follow-up:
+
+I ran tests on a GPU instance. I am getting failed cases with:
+```
+KEYSVALS_KVCACHE_CODE_VARIANT="shadow" pytest test/kvcache/test_gradient_sharded.py::test_gradient_sharded
+```
+Namely:
+```
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs0-128-32-128-1] - AssertionError: After 'get_params': obj.token_pos: Tensor:
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs1-128-32-128-2] - AssertionError: After 'get_params': obj.token_pos: Tensor:
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs2-128-32-207-1] - AssertionError: After 'get_params': obj.token_pos: Tensor:
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs3-128-32-207-2] - AssertionError: After 'get_params': obj.token_pos: Tensor:
+```
+Output for one of them:
+```
+test/kvcache/test_gradient_sharded.py:192:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+keys_values/kvcache/gradient/main.py:132: in backward
+    self._model.backward()
+keys_values/kvcache/gradient/main.py:618: in backward
+    self._backward_accumulate_gradients()
+keys_values/kvcache/gradient/main.py:1130: in _backward_accumulate_gradients
+    self._backward_accumulate_gradients_nocheck(0)
+keys_values/kvcache/gradient/main.py:1272: in _backward_accumulate_gradients_nocheck
+    self._create_members_for_backward()
+keys_values/kvcache/gradient/main.py:874: in _create_members_for_backward
+    cache_params = self.gpt_model.get_kv_cache_params(0)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+keys_values/model.py:389: in get_kv_cache_params
+    return None if kv_cache is None else kv_cache.get_params()
+                                         ^^^^^^^^^^^^^^^^^^^^^
+keys_values/kvcache/test_shadow.py:293: in get_params
+    self._compare_state(f"After '{name}'")
+keys_values/kvcache/test_shadow.py:208: in _compare_state
+    _compare_attribute(
+keys_values/kvcache/test_shadow.py:168: in _compare_attribute
+    _compare(old_v, new_v, _prefix)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+old_v = tensor([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ..., 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
+new_v = tensor([  0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,
+         14,  15, 128, 129, 130, 131, 13...11,
+        112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125,
+        126, 127], dtype=torch.int32)
+prefix = "After 'get_params': obj.token_pos"
+
+    def _compare(
+        old_v: Any,
+        new_v: Any,
+        prefix: str,
+    ):
+        assert type(old_v) == type(
+            new_v
+        ), f"{prefix}: type(old_v) = {type(old_v)} != {type(new_v)} = type(new_v)"
+        # May need to specialize to further types which (1) occur, and (2) for
+        # which `==` comparison does not work
+        if isinstance(old_v, _EXCLUDE_FROM_COMPARISON):
+            return
+        if isinstance(old_v, torch.Tensor):
+            assert (
+                old_v.shape == new_v.shape
+            ), f"{prefix}: old_v.shape = {old_v.shape}, new_v.shape = {new_v.shape}"
+            assert (
+                old_v.dtype == new_v.dtype
+            ), f"{prefix}: old_v.dtype = {old_v.dtype}, new_v.dtype = {new_v.dtype}"
+>           torch.testing.assert_close(
+                old_v,
+                new_v,
+                msg=partial(_error_message, prefix=prefix + ": Tensor"),
+E               AssertionError: After 'get_params': obj.token_pos: Tensor:
+E               Tensor-likes are not equal!
+E
+E               Mismatched elements: 127 / 128 (99.2%)
+E               Greatest absolute difference: 206 at index (94,)
+E               Greatest relative difference: 1.0 at index (1,)
+
+keys_values/kvcache/test_shadow.py:66: AssertionError
+--------------------------------------------------------------------- Captured stdout call ----------------------------------------------------------------------
+
+*** Computing gradients normally (no CPU offloading) ***
+
+batch_size      = 2
+seq_length      = 207
+cache_length    = 128
+chunk_sizes     = [128, 32, 32, 15]
+layers_per_cell = 2
+chunks_per_cell = [1, 1, 1, 1]
+
+Forward pass over 4 chunks, grouped into 4 cells (training mode)
+
+Deallocate KV cache buffers
+
+Allocate storage for backward computation
+
+Running backward pass over 3 rows of cells, 6 layers, using activation checkpointing
+
+There were unmatched pack arguments in some cells. Use --verbose all for full information.
+  4 unmatched in ( 4,  3):   6 matches,  16 comparisons,   0 scatter/cat,   0 4D indexes
+  8 unmatched in ( 4,  2):   6 matches,  16 comparisons,   0 scatter/cat,   0 4D indexes
+  8 unmatched in ( 4,  1):   6 matches,  16 comparisons,   0 scatter/cat,   0 4D indexes
+  4 unmatched in ( 2,  3):   6 matches,  16 comparisons,   0 scatter/cat,   0 4D indexes
+  8 unmatched in ( 2,  2):   6 matches,  16 comparisons,   0 scatter/cat,   0 4D indexes
+  8 unmatched in ( 2,  1):   6 matches,  16 comparisons,   0 scatter/cat,   0 4D indexes
+  4 unmatched in ( 0,  3):   6 matches,  16 comparisons,   0 scatter/cat,   0 4D indexes
+  8 unmatched in ( 0,  2):   6 matches,  16 comparisons,   0 scatter/cat,   0 4D indexes
+  8 unmatched in ( 0,  1):   6 matches,  16 comparisons,   0 scatter/cat,   0 4D indexes
+
+Deallocated 12 arrays [total: 0.004 GB].
+
+*** Computing gradients with CPU offloading ***
+
+batch_size      = 2
+seq_length      = 207
+cache_length    = 128
+chunk_sizes     = [128, 32, 32, 15]
+layers_per_cell = 2
+chunks_per_cell = [1, 1, 1, 1]
+
+Forward pass over 4 chunks, grouped into 4 cells (training mode)
+
+Copied complete model to device cuda:0:
+Memory on cuda:0: Used 3.372 GB, Free 36.123 GB
+
+Deallocate KV cache buffers
+
+Deallocated weights of model on device cuda:0:
+Memory on cuda:0: Used 1.966 GB, Free 37.529 GB
+
+Allocate storage for backward computation
+```
+
+What is wrong?
+
+
+## Answer:
+
+**What was wrong:** My previous fix used `_set_replay_log()`, which does two things: stores the replay log *and* replays all entries through the policy via `_setup_for_replay`. That replay updated `token_pos` (and other state) on `gpt_model_old`'s new cache, but left the old cache untouched — breaking the shadow state comparison.
+
+**Why direct assignment works:** `clone_for_replay(0)` only needs `_replay_log` to be non-empty and `_replay_log_status == "record"`. It immediately calls `self.clone(copy_replay_log=False)` to get a fresh copy, then runs `_setup_for_replay` on *that* fresh clone. So the original policy's state never needs to be advanced — just the log reference.

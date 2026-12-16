@@ -1065,7 +1065,13 @@ class LongContextGradientModel(LongContextInferenceModel):
                         and gpu_cache is not None
                         and isinstance(orig_cache, TestShadowKVCache)
                     ):
-                        orig_cache.new_cache.policy._set_replay_log(
+                        # Assign directly, not via _set_replay_log, because
+                        # _set_replay_log replays all entries as a side effect
+                        # and updates token_pos, which would break the shadow
+                        # state comparison (old cache stays stale).
+                        # clone_for_replay() replays from scratch on its own
+                        # fresh clone, so just the log itself is needed here.
+                        orig_cache.new_cache.policy._replay_log = (
                             gpu_cache.new_cache.policy.get_replay_log()
                         )
 
