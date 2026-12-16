@@ -1053,27 +1053,6 @@ class LongContextGradientModel(LongContextInferenceModel):
             for kv_cache in gpt_model.get_kv_caches():
                 self._replay_logs.append(kv_cache.get_replay_log())
                 kv_cache.switch_replay_logging(False)
-            # For shadow caches with CPU offloading, the forward pass ran on a
-            # GPU clone (gpt_model), so the new cache's replay log was recorded
-            # there. Copy it back to the CPU original so clone_for_replay() works.
-            if self.offload_device is not None:
-                for orig_cache, gpu_cache in zip(
-                    gpt_model_old.get_kv_caches(), gpt_model.get_kv_caches()
-                ):
-                    if (
-                        orig_cache is not None
-                        and gpu_cache is not None
-                        and isinstance(orig_cache, TestShadowKVCache)
-                    ):
-                        # Assign directly, not via _set_replay_log, because
-                        # _set_replay_log replays all entries as a side effect
-                        # and updates token_pos, which would break the shadow
-                        # state comparison (old cache stays stale).
-                        # clone_for_replay() replays from scratch on its own
-                        # fresh clone, so just the log itself is needed here.
-                        orig_cache.new_cache.policy._replay_log = (
-                            gpu_cache.new_cache.policy.get_replay_log()
-                        )
 
         deallocate_kv_cache_buffers_of_model(gpt_model)
         if self.offload_device is not None:
