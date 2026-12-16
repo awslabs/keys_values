@@ -724,20 +724,19 @@ def _compare_slot_positions(
         assert positions is not None, prefix + f"chunk_idx={chunk_idx}, input_pos={input_pos}: log_new[chunk_idx].positions is None"
         if isinstance(positions, list):
             positions = torch.cat([x[0] for x in positions], dim=-1)
-        if positions.shape[-1] > num:
-            print(prefix + f"chunk_idx={chunk_idx}: Special positions case: Skipping")
-        else:
-            index_old = log_old.extract_index(
-                input_pos=input_pos,
-                num=num,
-                dtype=positions.dtype,
-                device=positions.device,
-            )
-            num_diff = (positions != index_old).sum().item()
-            assert num_diff == 0, (
-                f"{prefix}chunk_idx={chunk_idx}: positions differ in {num_diff}"
-                f" of {positions.numel()} entries:\npositions_new:\n"
-                f"{positions}\npositions_old:\n{index_old}"
-            )
+        # Special case: `positions.shape[-1] > num`
+        positions = positions[:, :, :num]
+        index_old = log_old.extract_index(
+            input_pos=input_pos,
+            num=num,
+            dtype=positions.dtype,
+            device=positions.device,
+        )
+        num_diff = (positions != index_old).sum().item()
+        assert num_diff == 0, (
+            f"{prefix}chunk_idx={chunk_idx}: positions differ in {num_diff}"
+            f" of {positions.numel()} entries:\npositions_new:\n"
+            f"{positions}\npositions_old:\n{index_old}"
+        )
         input_pos += num
         chunk_idx += 1
