@@ -40,7 +40,7 @@ _EXCLUDE_FROM_COMPARISON = (MultiHeadSelfAttention,)
 KVCacheReplayLog_oldornew = Union[KVCacheReplayLog_old, KVCacheReplayLog_new]
 
 
-def _error_message(prefix: str, msg: str) -> str:
+def _error_message(msg: str, prefix: str) -> str:
     return prefix + ":\n" + msg
 
 
@@ -701,7 +701,7 @@ def compare_replay_logs(
     assert len_old == len_new, _prefix + f"len(log_old) = {len_old}, len(log_new) = {len_new}"
     num_old = len(log_old.token_chunks)
     num_new = log_new.num_chunks
-    assert num_old == num_new, p_refix + f"num_chunks(log_old) = {num_old}, num_chunks(log_new) = {num_new}"
+    assert num_old == num_new, _prefix + f"num_chunks(log_old) = {num_old}, num_chunks(log_new) = {num_new}"
     for i, (c_old, c_new) in enumerate(zip(log_old.token_chunks, [e.token_idx for e in log_new.entries])):
         assert (c_old == c_new).all().item(), _prefix + f"chunk {i}: log_old = {c_old}, log_new = {c_new}"
     # Compare log_old.extract_index with log_new positions entries
