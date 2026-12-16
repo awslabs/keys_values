@@ -1212,3 +1212,125 @@ They're all skipped locally (they require GPU/`@pytest.mark.slow`), but the code
 **Root cause:** `deallocate_kv_cache_buffers` only handled `KVCacheWithBuffers` and `GenericKVCache`. When called on a `TestShadowKVCache`, neither `isinstance` matched, so the loop did nothing — the underlying `old_cache` and `new_cache` buffers were never freed. Then later, `clone()` on the shadow cache tried to clone `old_cache` (H2OKVCache), which checks `if self.kv_buffers.buffers_are_allocated` and raises.
 
 **Fix:** At the top of the loop, detect shadow caches via `getattr(cache, "old_cache", None)` (the same no-import pattern used in `get_grace_period`) and recursively delegate to `[old_cache, new_cache]`. This ensures both underlying caches get their buffers deallocated before any `clone()` call.
+
+
+## Follow-up:
+
+I ran all tests on a GPU instance. I am getting failed cases with:
+```
+KEYSVALS_KVCACHE_CODE_VARIANT="new" pytest test/kvcache/test_gradient_sharded.py::test_gradient_sharded
+```
+Namely:
+```
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-default-cache_kwargs6-128-32-207-1] - RuntimeError: Expected all tensors to be on the same device, but got index is on cuda:0, different from other tensors on cpu (when checking argument in meth...
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-default-cache_kwargs7-128-32-207-2] - RuntimeError: Expected all tensors to be on the same device, but got index is on cuda:0, different from other tensors on cpu (when checking argument in meth...
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-torch-quantized8-cache_kwargs10-128-32-207-1] - RuntimeError: Expected all tensors to be on the same device, but got index is on cuda:0, different from other tensors on cpu (when checking argument in meth...
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-torch-quantized8-cache_kwargs11-128-32-207-2] - RuntimeError: Expected all tensors to be on the same device, but got index is on cuda:0, different from other tensors on cpu (when checking argument in meth...
+```
+And for the final failed case:
+```
+            if tp_is_1d and index_is_1d:
+                # Note: We keep `token_positions` 1D even if `batch_size < bs`
+                token_positions[0, 0, index[0, 0, :]] = new_tps
+            else:
+>               token_positions[:batch_size, ...].scatter_(
+                    -1,
+                    index,
+                    index_to_3d(new_tps, batch_size, n_query_groups),
+                )
+E               RuntimeError: Expected all tensors to be on the same device, but got index is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA_scatter__src)
+
+keys_values/kvcache/attn_weights.py:311: RuntimeError
+--------------------------------------------------------------------- Captured stdout call ----------------------------------------------------------------------
+
+*** Computing gradients normally (no CPU offloading) ***
+
+batch_size      = 2
+seq_length      = 207
+cache_length    = 128
+chunk_sizes     = [128, 32, 32, 15]
+layers_per_cell = 2
+chunks_per_cell = [1, 1, 1, 1]
+
+Forward pass over 4 chunks, grouped into 4 cells (training mode)
+
+Deallocate KV cache buffers
+
+Allocate storage for backward computation
+
+Running backward pass over 3 rows of cells, 6 layers, using activation checkpointing
+
+There were unmatched pack arguments in some cells. Use --verbose all for full information.
+  8 unmatched in ( 4,  3):  10 matches,  34 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 4,  2):  10 matches,  34 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 4,  1):  10 matches,  34 comparisons,   0 scatter/cat,   4 4D indexes
+  8 unmatched in ( 2,  3):  10 matches,  34 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 2,  2):  10 matches,  34 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 2,  1):  10 matches,  34 comparisons,   0 scatter/cat,   4 4D indexes
+  8 unmatched in ( 0,  3):  10 matches,  34 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 0,  2):  10 matches,  34 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 0,  1):  10 matches,  34 comparisons,   0 scatter/cat,   4 4D indexes
+
+Deallocated 12 arrays [total: 0.004 GB].
+
+*** Computing gradients with CPU offloading ***
+
+batch_size      = 2
+seq_length      = 207
+cache_length    = 128
+chunk_sizes     = [128, 32, 32, 15]
+layers_per_cell = 2
+chunks_per_cell = [1, 1, 1, 1]
+
+Forward pass over 4 chunks, grouped into 4 cells (training mode)
+
+Copied complete model to device cuda:0:
+Memory on cuda:0: Used 3.360 GB, Free 36.134 GB
+
+Deallocate KV cache buffers
+```
+
+Can you fix this?
+
+
+## Answer:
+
+The fix adds `index = index.to(device)` at [attn_weights.py:259](keys_values/kvcache/attn_weights.py#L259), right after the `assert index is not None` check and before `index` is used. This ensures `index` is moved to whatever device `token_positions` is on — CPU when CPU offloading is active, CUDA otherwise. The scatter at line 312 and the index assignment at line 309 will then operate on matching devices.
+
+## Follow-up:
+
+But if I run
+```
+KEYSVALS_KVCACHE_CODE_VARIANT="old" pytest test/kvcache/test_gradient_sharded.py::test_gradient_sharded
+```
+the test does not fail. Please explain.
+
+
+## Answer:
+
+Now I have a clear picture. Here's why the old code doesn't fail but the new one does:
+
+**Old code path** (`InferenceReplayCacheMixin.next_positions`, [inference_replay.py:91-105](keys_values/kvcache/gradient/inference_replay.py#L91-L105)):
+
+```python
+def next_positions(self, num: int) -> torch.Tensor:
+    kwargs = {"dtype": torch.int64, "device": self.device}
+    ...
+    return self.replay_log.extract_index(self.input_pos, num, **kwargs)
+```
+
+It creates `index` **on demand** using `device=self.device`. When the cache is moved to CPU for offloading, `self.device` is CPU, so `index` is also CPU. No mismatch.
+
+**New code path** (`new/attn_weights.py:166-168`):
+
+```python
+def next_positions(self, num: int) -> Optional[torch.Tensor]:
+    return (
+        None if self._next_positions is None else self._next_positions[:, :, :num]
+    )
+```
+
+It returns the **stored** `self._next_positions`, which was computed by `scores.argsort()` / `scores.topk()` during the forward pass on CUDA. `_next_positions` is not in `_parameter_names()`, so `_convert_or_check_device` doesn't move it when the cache is transferred to CPU for offloading. Meanwhile, `self.token_pos` *is* in `_parameter_names()` and gets moved to CPU. Result: `token_pos` on CPU, `index` on CUDA → crash.
+
+The fix (`index = index.to(device)` before the scatter) is the right minimal fix — it's idiomatic for this kind of cross-device situation (no-op when already on the correct device).
+

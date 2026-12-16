@@ -256,6 +256,7 @@ def update_token_positions(
             token_positions[:batch_size, :, start:end] = new_tps.view(1, 1, -1)
     else:
         assert index is not None
+        index = index.to(device)
         shape = (batch_size, n_query_groups, num)
         assert index.shape == shape, (index.shape, shape)
         index_is_1d = is_index_1d(index)
