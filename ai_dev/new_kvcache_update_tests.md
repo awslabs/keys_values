@@ -1297,6 +1297,7 @@ Can you fix this?
 
 The fix adds `index = index.to(device)` at [attn_weights.py:259](keys_values/kvcache/attn_weights.py#L259), right after the `assert index is not None` check and before `index` is used. This ensures `index` is moved to whatever device `token_positions` is on — CPU when CPU offloading is active, CUDA otherwise. The scatter at line 312 and the index assignment at line 309 will then operate on matching devices.
 
+
 ## Follow-up:
 
 But if I run
@@ -1334,3 +1335,134 @@ It returns the **stored** `self._next_positions`, which was computed by `scores.
 
 The fix (`index = index.to(device)` before the scatter) is the right minimal fix — it's idiomatic for this kind of cross-device situation (no-op when already on the correct device).
 
+
+## Follow-up:
+
+I ran all tests on a GPU instance. I am getting failed cases with:
+```
+KEYSVALS_KVCACHE_CODE_VARIANT="shadow" pytest test/kvcache/test_gradient_sharded.py::test_gradient_sharded
+```
+Namely:
+```
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs2-128-32-207-1] - IndexError: Cannot clone_for_replay with empty replay log
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[lastrec-default-cache_kwargs3-128-32-207-2] - IndexError: Cannot clone_for_replay with empty replay log
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-default-cache_kwargs6-128-32-207-1] - IndexError: Cannot clone_for_replay with empty replay log
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-default-cache_kwargs7-128-32-207-2] - IndexError: Cannot clone_for_replay with empty replay log
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-torch-quantized8-cache_kwargs10-128-32-207-1] - IndexError: Cannot clone_for_replay with empty replay log
+FAILED test/kvcache/test_gradient_sharded.py::test_gradient_sharded[h2o-torch-quantized8-cache_kwargs11-128-32-207-2] - IndexError: Cannot clone_for_replay with empty replay log
+```
+For the final failed case:
+```
+>           loss.backward()
+
+test/kvcache/test_gradient_sharded.py:192:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+keys_values/kvcache/gradient/main.py:132: in backward
+    self._model.backward()
+keys_values/kvcache/gradient/main.py:618: in backward
+    self._backward_accumulate_gradients()
+keys_values/kvcache/gradient/main.py:1115: in _backward_accumulate_gradients
+    self._backward_accumulate_gradients_nocheck(0)
+keys_values/kvcache/gradient/main.py:1379: in _backward_accumulate_gradients_nocheck
+    self.accumulator.run(
+keys_values/kvcache/gradient/accumulate.py:828: in run
+    infer_replay_caches = self._create_inference_replay_caches(model_part)
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+keys_values/kvcache/gradient/accumulate.py:668: in _create_inference_replay_caches
+    ir_cache = create_inference_replay_cache_from_cache(
+keys_values/kvcache/gradient/accumulate.py:213: in create_inference_replay_cache_from_cache
+    new_cache = create_inference_replay_cache_from_cache(
+keys_values/kvcache/gradient/accumulate.py:251: in create_inference_replay_cache_from_cache
+    policy=kv_cache.policy.clone_for_replay(0),
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = H2OKVCachePolicy(), input_pos = 0
+
+    def clone_for_replay(self, input_pos: int = 0) -> "KVCachePolicy":
+        if self.replay_log_status != "record":
+            raise IndexError(
+                f"replay_log_status = '{self.replay_log_status}', must be 'record'."
+            )
+        if self._replay_log.num_chunks == 0:
+>           raise IndexError("Cannot clone_for_replay with empty replay log")
+E           IndexError: Cannot clone_for_replay with empty replay log
+
+keys_values/kvcache/new/policy.py:181: IndexError
+--------------------------------------------------------------------- Captured stdout call ----------------------------------------------------------------------
+
+*** Computing gradients normally (no CPU offloading) ***
+
+batch_size      = 2
+seq_length      = 207
+cache_length    = 128
+chunk_sizes     = [128, 32, 32, 15]
+layers_per_cell = 2
+chunks_per_cell = [1, 1, 1, 1]
+
+Forward pass over 4 chunks, grouped into 4 cells (training mode)
+
+Deallocate KV cache buffers
+
+Allocate storage for backward computation
+
+Running backward pass over 3 rows of cells, 6 layers, using activation checkpointing
+
+There were unmatched pack arguments in some cells. Use --verbose all for full information.
+ 12 unmatched in ( 4,  3):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 4,  2):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 4,  1):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 2,  3):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 2,  2):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 2,  1):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 12 unmatched in ( 0,  3):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 0,  2):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+ 16 unmatched in ( 0,  1):   6 matches,  16 comparisons,   0 scatter/cat,   4 4D indexes
+
+Deallocated 12 arrays [total: 0.004 GB].
+
+*** Computing gradients with CPU offloading ***
+
+batch_size      = 2
+seq_length      = 207
+cache_length    = 128
+chunk_sizes     = [128, 32, 32, 15]
+layers_per_cell = 2
+chunks_per_cell = [1, 1, 1, 1]
+
+Forward pass over 4 chunks, grouped into 4 cells (training mode)
+
+Copied complete model to device cuda:0:
+Memory on cuda:0: Used 3.434 GB, Free 36.060 GB
+
+Deallocate KV cache buffers
+
+Deallocated weights of model on device cuda:0:
+Memory on cuda:0: Used 2.419 GB, Free 37.076 GB
+
+Allocate storage for backward computation
+
+Running backward pass over 3 rows of cells, 6 layers, using activation checkpointing
+```
+
+Can you fix this?
+
+* In this mode, I shadow anything done by old KV cache code with what the new code
+  would do, comparing outputs and states all the time.
+* I extended this to inference replay caches as well
+
+
+## Answer:
+
+The fix adds a replay-log copy step for shadow caches after CPU-offloaded forward passes, mirroring what line 1043–1049 already does for pure-new-code caches. Here's the root cause summary:
+
+**Why this only fails with shadow + CPU offloading:**
+
+| Mode | Forward runs on | Replay log lives after forward | Copied back? |
+|---|---|---|---|
+| New code, no offload | CPU original | CPU original | n/a |
+| New code, offload | GPU clone | GPU clone | Yes (line 1043–1049) |
+| Shadow, no offload | CPU original | CPU original | n/a — no copy needed |
+| Shadow, offload | GPU clone | GPU clone | **No — this was missing** |
+
+In the shadow offload case, the backward's `create_inference_replay_cache_from_cache` reaches `kv_cache.new_cache.policy.clone_for_replay(0)` on the CPU original, whose new policy replay log was never populated. The fix copies it over, exactly the same way the existing `self._use_new_code` branch does for `GenericKVCache`.
