@@ -28,7 +28,7 @@ import torch
 
 from keys_values.config import Config
 from keys_values.head_model import CrossEntropyOnLogits, HeadModel
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 

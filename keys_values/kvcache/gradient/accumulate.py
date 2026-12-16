@@ -15,7 +15,7 @@ from collections import Counter
 import contextlib
 from functools import partial
 from itertools import accumulate
-from typing import List, Optional, Dict, Any, Tuple, Iterable, Union
+from typing import List, Optional, Dict, Any, Tuple, Iterable
 
 import torch
 
@@ -23,16 +23,8 @@ from keys_values.config import Config
 
 from keys_values.gpu_memory import RecordGPUMemory
 from keys_values.head_model import HeadModel
-from keys_values.kvcache.base import (
-    KVCache,
-    DefaultKVCache,
-    KVCacheParams,
-    KVCacheReplayLog as KVCacheReplayLog_old,
-)
-from keys_values.kvcache.buffers import (
-    KVCacheBuffersParams,
-    DefaultKVCacheBuffers,
-)
+from keys_values.kvcache.base import KVCache, KVCacheParams
+from keys_values.kvcache.buffers import KVCacheBuffersParams, DefaultKVCacheBuffers
 from keys_values.kvcache.consts import SUPPORTED_QUANTIZERS
 from keys_values.kvcache.new import GenericKVCache, KVCacheDriverWithBuffers
 from keys_values.kvcache.quant_buffers import create_quantized_kv_buffers
@@ -53,14 +45,7 @@ from keys_values.kvcache.gradient.checkpoints import (
     KVCacheBufferDefaultCheckpoints,
     QuantizerStateForCheckpoint,
 )
-from keys_values.kvcache.gradient.inference_replay import inference_replay_cache_factory
 from keys_values.kvcache.stack_layers import CellBlocks
-from keys_values.kvcache.test_shadow import (
-    use_new_kvcache_code,
-    get_chunks_from_log,
-    TestShadowKVCache,
-    get_cache_or_driver,
-)
 from keys_values.long_context import (
     get_chunks_for_cells,
     compute_loss_for_chunk,
@@ -193,65 +178,18 @@ def create_inference_replay_cache_from_cache(
     kv_cache: KVCache,
     buffers: DefaultKVCacheBuffers,
     block_idx: int,
-    secondary_buffers: Optional[DefaultKVCacheBuffers],
-    replay_log: Optional[KVCacheReplayLog_old],
-    cache_kwargs: Optional[Dict[str, Any]],
 ) -> KVCache:
-    if isinstance(kv_cache, TestShadowKVCache):
-        # Shadow cache. Need to do both
-        assert secondary_buffers is not None
-        if not kv_cache.return_from_old:
-            raise NotImplementedError("return_from_old == False not implemented for shadow cache")
-        old_cache = create_inference_replay_cache_from_cache(
-            kv_cache=kv_cache.old_cache,
-            buffers=buffers,
-            block_idx=block_idx,
-            secondary_buffers=None,
-            replay_log=replay_log,
-            cache_kwargs=cache_kwargs,
+    if not isinstance(kv_cache.driver, KVCacheDriverWithBuffers):
+        raise TypeError(
+            f"Layer {block_idx}: Cache must have driver of type KVCacheDriverWithBuffers"
         )
-        new_cache = create_inference_replay_cache_from_cache(
-            kv_cache=kv_cache.new_cache,
-            buffers=secondary_buffers,
-            block_idx=block_idx,
-            secondary_buffers=None,
-            replay_log=None,
-            cache_kwargs=None,
-        )
-        ir_cache = TestShadowKVCache(
-            old_cache=old_cache,
-            new_cache=new_cache,
-            state_names=_filter_state_names(kv_cache._state_names),
-            return_from_old=kv_cache.return_from_old,
-        )
-    elif not use_new_kvcache_code(kv_cache):
-        # Old code
-        if isinstance(kv_cache, DefaultKVCache):
-            extra_kwargs = dict(mha=kv_cache.mha)
-        else:
-            extra_kwargs = dict()
-        ir_cache = inference_replay_cache_factory(
-            kv_cache=kv_cache,
-            config=kv_cache.config,
-            buffers=buffers,
-            block_idx=block_idx,
-            replay_log=replay_log,
-            **extra_kwargs,
-            **cache_kwargs,
-        )
-    else:
-        # New code
-        if not isinstance(kv_cache.driver, KVCacheDriverWithBuffers):
-            raise TypeError(
-                f"Layer {block_idx}: Cache must have driver of type KVCacheDriverWithBuffers"
-            )
-        # Clone the driver, plugging in `buffers` to be used in place of
-        # `driver.kv_buffers`
-        ir_cache = GenericKVCache(
-            policy=kv_cache.policy.clone_for_replay(0),
-            driver=kv_cache.driver.clone_with_buffers(buffers),
-        )
-        ir_cache.driver.reset()
+    # Clone the driver, plugging in `buffers` to be used in place of
+    # `driver.kv_buffers`
+    ir_cache = GenericKVCache(
+        policy=kv_cache.policy.clone_for_replay(0),
+        driver=kv_cache.driver.clone_with_buffers(buffers),
+    )
+    ir_cache.driver.reset()
     return ir_cache
 
 
@@ -362,7 +300,6 @@ class GradientAccumulator:
         return self._annotation_usage_logs
 
     def _clear_internal(self):
-        self.replay_logs = None
         self.chunks_per_cell = None
         self.seq_length = None
         self.do_checkpointing = None
@@ -380,40 +317,17 @@ class GradientAccumulator:
             del self._buffers_per_length
             self._buffers_per_length = None
 
-    def _check_and_copy_replay_logs(
-        self,
-        replay_logs: List[KVCacheReplayLog_old],
-        chunks_per_cell: List[int],
-    ) -> List[int]:
-        if len(replay_logs) != self.config.n_layer:
-            raise ValueError(
-                f"len(replay_logs) = {len(replay_logs)} != {self.config.n_layer} = config.n_layer"
-            )
-        log_layer0 = replay_logs[0]
-        num_chunks = len(get_chunks_from_log(log_layer0))
-        if sum(chunks_per_cell) != num_chunks:
-            raise ValueError(
-                f"chunks_per_cell = {chunks_per_cell}: Entries must sum to {num_chunks}"
-            )
-        self.replay_logs = replay_logs.copy()
-        chunk_lens = list(idx.shape[-1] for idx in get_chunks_from_log(log_layer0))
-        return chunk_lens
-
     def _initialize_internal(
         self,
-        replay_logs_or_chunk_lens: Union[List[KVCacheReplayLog_old], List[int]],
+        chunk_lens: List[int],
         chunks_per_cell: List[int],
         head_model_needs_logits: bool = True,
     ):
         if self._batch_size is None:
             raise IndexError("batch_size must be set")
-        use_new_code = not isinstance(
-            replay_logs_or_chunk_lens[0], KVCacheReplayLog_old
-        )
         CellComputation.check_args(
             self.config,
             self._hooks_for_cell_computation(),
-            None if use_new_code else replay_logs_or_chunk_lens,
             self._batch_size,
         )
         if len(chunks_per_cell) == 0:
@@ -424,13 +338,6 @@ class GradientAccumulator:
             )
         self.chunks_per_cell = chunks_per_cell.copy()
         self.do_checkpointing = len(chunks_per_cell) > 1
-        # Sets `self.seq_length`, `self.replay_logs` (copy)
-        if not use_new_code:
-            chunk_lens = self._check_and_copy_replay_logs(
-                replay_logs_or_chunk_lens, chunks_per_cell
-            )
-        else:
-            chunk_lens = replay_logs_or_chunk_lens
         self.seq_length = sum(chunk_lens)
         # Ranges to split up `inputs`
         self.inputs_ranges = [
@@ -636,20 +543,14 @@ class GradientAccumulator:
         model_part: CellBlocks,
     ) -> List[KVCache]:
         """
-        This method works both for old and new KV cache implementations. The
-        new implementations use :class:`GenericKVCache`.
-
-        For new implementations, no extra KV cache policy objects are created,
-        but the existing ones are switched to "play" mode. They need to be switched
-        back to "record" after use here. For both old/new, new KV cache objects
-        are created, using the buffers in `self._buffers_per_length`.
+        Note: The buffers for the inference replay caches are already allocated.
+        In fact, the same buffers are reused across several replay caches.
 
         """
         assert self.do_checkpointing
         cache_buffers, checkpoints = self._get_checkpoints_and_buffers(model_part)
         # For easy reference outside of inference replay caches
         self._kv_cache_checkpoints = checkpoints
-        buffer_params = KVCacheBuffersParams.from_params(self._cache_params)
         infer_replay_caches = []
         for (block_idx, kv_cache), buffers, checkpoint in zip(
             model_part.get_kv_caches(),
@@ -658,23 +559,13 @@ class GradientAccumulator:
         ):
             # Use the same MHA object. Ensures that properties like position
             # encoding are transferred
-            if isinstance(kv_cache, TestShadowKVCache):
-                secondary_buffer = DefaultKVCacheBuffers(
-                    params=buffer_params,
-                    cache_length=buffers.cache_length,
-                )
-            else:
-                secondary_buffer = None
             ir_cache = create_inference_replay_cache_from_cache(
                 kv_cache=kv_cache,
                 buffers=buffers,
                 block_idx=block_idx,
-                secondary_buffers=secondary_buffer,
-                replay_log=None if self.replay_logs is None else self.replay_logs[block_idx],
-                cache_kwargs=self.cache_kwargs,
             )
             # Set hook to write checkpoints
-            get_cache_or_driver(ir_cache).set_checkpoint_hook(
+            ir_cache.driver.set_checkpoint_hook(
                 checkpoint_hook=partial(checkpoint_hook, checkpoints=checkpoint),
             )
             infer_replay_caches.append(ir_cache)
@@ -860,13 +751,6 @@ class GradientAccumulator:
             cell = CellComputation(
                 model_part=model_part,
                 autograd_hooks=self._hooks_for_cell_computation(),
-                replay_logs=(
-                    None
-                    if self.replay_logs is None
-                    else self.replay_logs[
-                        first_layer_idx : (first_layer_idx + num_layers)
-                    ]
-                ),
                 batch_size=self._batch_size,
                 debug_tensors=self._debug_tensors,
                 **self._train_cache_kwargs,
@@ -1181,13 +1065,11 @@ class GradientAccumulator:
                     checkpoints.set_debug_layer_idx(layer_idx)
 
             # Run forward in order to compute checkpoints
-            if self.replay_logs is not None:
-                log0 = self.replay_logs[0]
-            else:
-                log0 = kv_caches_copy[0][1].policy.get_replay_log()
+            log0 = kv_caches_copy[0][1].policy.get_replay_log()
+            token_idxs = [c.token_idx for c in log0.entries]
             with torch.no_grad():
                 cell_computation(
-                    token_idxs=get_chunks_from_log(log0),
+                    token_idxs=token_idxs,
                     model_part=model_part,
                     get_inputs_slice=get_inputs_slice,
                     input_pos=0,
@@ -1261,15 +1143,12 @@ class GradientAccumulator:
         # End of gradient accumulation on a batch: Clear internals
         self._clear_internal()
 
-    # Note: If new KV cache code (`GenericKVCache`) is used, `replay_logs`
-    # need not be passed. The argument is ignored, the logs are taken from
-    # the caches.
     def run_head_model(
         self,
         gpt_model: GPT,
         head_model: HeadModel,
         scale_factor: float,
-        replay_logs_or_chunk_lens: Union[List[KVCacheReplayLog_old], List[int]],
+        chunk_lens: List[int],
         chunks_per_cell: List[int],
         get_inputs_slice: GetInputSlice,
         write_head_gradients_slice: WriteOutputsSlice,
@@ -1294,9 +1173,7 @@ class GradientAccumulator:
                 :class:`keys_values.optimize.GPTShardOfBlocks`)
             head_model: Head model and loss function
             scale_factor: Scale factor the loss function is multiplied with
-            replay_logs_or_chunk_lens: KV cache replay logs recorded during the
-                initial forward pass (for old code); list of chunk lengths
-                (for new code). TODO: `chunk_lens` when old code removed!
+            chunk_lens: List of chunk lengths
             chunks_per_cell: List of number of chunks for each cell. Needed in
                 calls of :meth:`run`, stored as internal here.
             get_inputs_slice: Function `f(start, end)` which returns a slice
@@ -1314,15 +1191,12 @@ class GradientAccumulator:
             Loss function value. We use mean reduction over the sequence.
 
         """
-        assert (
-            self.replay_logs is None
-        ), "Call 'run_input_embeddings' to end processing a batch"
         assert targets.ndim == 2
         num_output_tokens = targets.shape[1]
         # Initialize members which are needed for processing this batch
         self._batch_size = targets.shape[0]
         self._initialize_internal(
-            replay_logs_or_chunk_lens,
+            chunk_lens,
             chunks_per_cell,
             head_model_needs_logits=head_model.needs_logits(),
         )

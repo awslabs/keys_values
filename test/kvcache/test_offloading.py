@@ -22,7 +22,7 @@ from keys_values.config import Config
 from keys_values.attention.flex_attention import FlexAttentionArgs
 from keys_values.head_model import CrossEntropyOnLogits
 from keys_values.head_model_factory import HeadModelFactory
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.kvcache.test_utils import cache_names_and_devices
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT

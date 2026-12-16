@@ -159,7 +159,7 @@ def run_config(
     eos_id,
 ):
     """Reset weights, (re)assign caches, run warmup + measured steps for one mode."""
-    from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
+    from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 
     gpt_model.load_state_dict(snapshot, strict=True)
     deallocate_kv_cache_buffers_of_model(gpt_model)

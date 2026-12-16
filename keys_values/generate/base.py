@@ -22,7 +22,7 @@ import torch._inductor.config
 from litgpt.generate.base import sample
 
 from keys_values.constants import DEFAULT_IGNORE_INDEX
-from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
+from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 

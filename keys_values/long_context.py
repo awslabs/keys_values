@@ -23,7 +23,7 @@ from keys_values.attention.base import do_softcapping
 from keys_values.tools.intermediates import DebugIntermediates
 from keys_values.head_model import HeadModel
 from keys_values.kvcache.base import DefaultKVCache
-from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
+from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.kvcache.offloading import KVCacheOffloader
 from keys_values.gpu_memory import RecordGPUMemory
 from keys_values.kvcache.stack_layers import DefaultCellBlocks

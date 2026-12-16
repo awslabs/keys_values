@@ -55,8 +55,8 @@ from keys_values.data.load_helmet_dev_eval import load_helmet_dev_eval
 from keys_values.evaluation.metrics import rouge_n_f1, sub_exact_match
 from keys_values.kvcache.factory import (
     KVCacheFactory,
-    deallocate_kv_cache_buffers_of_model,
 )
+from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 from keys_values.rl.grpo.rollout import generate_completions

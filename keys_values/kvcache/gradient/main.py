@@ -32,9 +32,7 @@ from keys_values.cpu_memory import (
 from keys_values.gpu_memory import RecordGPUMemory
 from keys_values.head_model import HeadModel
 from keys_values.kvcache.consts import SUPPORTED_QUANTIZERS
-from keys_values.kvcache.factory import (
-    deallocate_kv_cache_buffers_of_model,
-)
+from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.kvcache.gradient.accumulate import (
     GradientAccumulator,
     stream_decorator,
@@ -55,7 +53,6 @@ from keys_values.kvcache.gradient.cleanup import (
 )
 from keys_values.kvcache.offloading import KVCacheOffloader
 from keys_values.kvcache.stack_layers import DefaultCellBlocks
-from keys_values.kvcache.test_shadow import TestShadowKVCache, use_new_kvcache_code
 from keys_values.long_context import (
     LongContextInferenceModel,
     GPTAndHeadModel,
@@ -459,7 +456,6 @@ class LongContextGradientModel(LongContextInferenceModel):
         self.accumulator = None
         self._input_ids = None
         self._targets = None
-        self._replay_logs = None  # Only for old code
         self._record_gpu_memory_snapshots = None
         self._record_gpu_memory_kind = None
         self._profile_records = [] if profile_steps else None
@@ -492,7 +488,6 @@ class LongContextGradientModel(LongContextInferenceModel):
             )
         self._debug_profile_forward = debug_profile_forward
         self._debug_profile_backward = debug_profile_backward
-        self._use_new_code = use_new_kvcache_code(gpt_model.get_kv_caches()[0])
 
     @property
     def status(self) -> str:
@@ -628,7 +623,6 @@ class LongContextGradientModel(LongContextInferenceModel):
         self.layer_checkpoints = None
         self._input_ids = None
         self._targets = None
-        self._replay_logs = None
         self._record_gpu_memory_snapshots = None
         self._record_gpu_memory_kind = None
         self._current_scale_factor = None
@@ -1016,9 +1010,7 @@ class LongContextGradientModel(LongContextInferenceModel):
             self.gpt_model = gpt_model
             # Ensure that all KV caches record replay logs
             for kv_cache in self.gpt_model.get_kv_caches():
-                if not use_new_kvcache_code(kv_cache):
-                    kv_cache.switch_replay_logging(True)
-                elif kv_cache.policy.replay_log_status != "record":
+                if kv_cache.policy.replay_log_status != "record":
                     raise IndexError("All KV caches must be recording replay logs")
             # Run inference forward pass. Layer inputs are checkpointed.
             # Mean reduction over batch dimension.
@@ -1032,48 +1024,19 @@ class LongContextGradientModel(LongContextInferenceModel):
             # Restore
             self.gpt_model = gpt_model_old
 
-        # Replay logs from KV caches are required in
-        # :meth:`_backward_accumulate_gradients` (in old code only).
-        if self._use_new_code:
-            if self.offload_device is not None:
-                # Replay logs were recorded in gpt_model (the GPU clone). Copy them
-                # back to the CPU original (gpt_model_old) before
-                # the clone is deleted, so the backward pass can access them via
-                # clone_for_replay().
-                for orig_cache, gpu_cache in zip(
-                    gpt_model_old.get_kv_caches(), gpt_model.get_kv_caches()
-                ):
-                    if orig_cache is not None and gpu_cache is not None:
-                        orig_cache.policy._set_replay_log(
-                            gpu_cache.policy.get_replay_log()
-                        )
-            self._replay_logs = None
-        else:
-            self._replay_logs = []
-            for kv_cache in gpt_model.get_kv_caches():
-                self._replay_logs.append(kv_cache.get_replay_log())
-                kv_cache.switch_replay_logging(False)
-            # For shadow caches with CPU offloading, the forward pass ran on a
-            # GPU clone (gpt_model), so the new cache's replay log was recorded
-            # there. Copy it back to the CPU original so clone_for_replay() works.
-            if self.offload_device is not None:
-                for orig_cache, gpu_cache in zip(
-                    gpt_model_old.get_kv_caches(), gpt_model.get_kv_caches()
-                ):
-                    if (
-                        orig_cache is not None
-                        and gpu_cache is not None
-                        and isinstance(orig_cache, TestShadowKVCache)
-                    ):
-                        # Assign directly, not via _set_replay_log, because
-                        # _set_replay_log replays all entries as a side effect
-                        # and updates token_pos, which would break the shadow
-                        # state comparison (old cache stays stale).
-                        # clone_for_replay() replays from scratch on its own
-                        # fresh clone, so just the log itself is needed here.
-                        orig_cache.new_cache.policy._replay_log = (
-                            gpu_cache.new_cache.policy.get_replay_log()
-                        )
+        # Copy replay logs from `gpu_cache` to `orig_cache`
+        if self.offload_device is not None:
+            # Replay logs were recorded in gpt_model (the GPU clone). Copy them
+            # back to the CPU original (gpt_model_old) before
+            # the clone is deleted, so the backward pass can access them via
+            # clone_for_replay().
+            for orig_cache, gpu_cache in zip(
+                gpt_model_old.get_kv_caches(), gpt_model.get_kv_caches()
+            ):
+                if orig_cache is not None and gpu_cache is not None:
+                    orig_cache.policy._set_replay_log(
+                        gpu_cache.policy.get_replay_log()
+                    )
 
         deallocate_kv_cache_buffers_of_model(gpt_model)
         if self.offload_device is not None:
@@ -1116,10 +1079,6 @@ class LongContextGradientModel(LongContextInferenceModel):
             self._timer_start = time.perf_counter()
         else:
             prof_record = None
-        if not self._use_new_code and self._replay_logs is None:
-            raise IndexError(
-                "No KV cache replay logs: Must call `forward` before `backward`"
-            )
         if self.device_to_host_stream is not None:
             # The forward pass writes layer input checkpoints to CPU on
             # `device_to_host_stream`. The backward computation below reads
@@ -1296,15 +1255,11 @@ class LongContextGradientModel(LongContextInferenceModel):
             )
         else:
             shard_on_device = self.gpt_model
-        if not self._use_new_code:
-            replay_logs_or_chunk_lens = self._replay_logs
-        else:
-            replay_logs_or_chunk_lens = self.chunk_sizes
         self.accumulator.run_head_model(
             gpt_model=shard_on_device,
             head_model=self.head_model,
             scale_factor=self._current_scale_factor,
-            replay_logs_or_chunk_lens=replay_logs_or_chunk_lens,
+            chunk_lens=self.chunk_sizes,
             chunks_per_cell=self.chunks_per_cell,
             get_inputs_slice=partial(get_inputs_slice, layer_idx=self.config.n_layer),
             write_head_gradients_slice=write_head_gradients_slice,

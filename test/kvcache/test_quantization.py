@@ -25,7 +25,7 @@ from litgpt.utils import _RunIf
 from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.buffers import KVCacheBuffersParams
 from keys_values.kvcache.basics import KVCacheWithBuffers
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
 from keys_values.kvcache.quantize.pytorch import TorchBasicQuantizer
 from keys_values.kvcache.quantize.bitsandbytes import (
@@ -43,7 +43,6 @@ from keys_values.kvcache.test_utils import (
     random_index,
     device_for_cache_name,
 )
-from keys_values.kvcache.test_shadow import use_new_kvcache_code
 from keys_values.model import GPT
 from keys_values.utils import randint_torch
 

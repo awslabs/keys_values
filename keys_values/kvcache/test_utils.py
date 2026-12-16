@@ -47,6 +47,8 @@ ENV_VAR_KVCACHE_CODE_VARIANT = "KEYSVALS_KVCACHE_CODE_VARIANT"
 
 KVCACHE_SUPPORTED_CODE_VARIANT = ("old", "new", "shadow")
 
+DEFAULT_KVCACHE_CODE_VARIANT = "new"
+
 
 def _get_code_variant(
     code_variant: Optional[str],
@@ -59,7 +61,7 @@ def _get_code_variant(
             f"Environment variable {ENV_VAR_KVCACHE_CODE_VARIANT}: Value "
             f"'{code_variant}' not supported, must be in {KVCACHE_SUPPORTED_CODE_VARIANT}"
         )
-    return "old" if code_variant is None else code_variant
+    return DEFAULT_KVCACHE_CODE_VARIANT if code_variant is None else code_variant
 
 
 def create_kv_cache(

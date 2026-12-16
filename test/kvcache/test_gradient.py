@@ -27,7 +27,6 @@ from keys_values.kvcache.gradient.accumulate import GradientAccumulator
 from keys_values.kvcache.gradient.autograd_hooks import CellComputationAutogradHooks
 from keys_values.kvcache.gradient.cell import GetInputSlice, WriteOutputsSlice
 from keys_values.kvcache.stack_layers import DefaultCellBlocks
-from keys_values.kvcache.test_shadow import use_new_kvcache_code
 from keys_values.kvcache.test_utils import (
     create_kv_cache,
     copy_gradients,
@@ -227,7 +226,6 @@ def test_gradient_row_of_cells(
         device=device,
     )
     kv_caches = []
-    use_new_kvc_code = None
     for block_idx, cache_length in enumerate(cache_lengths):
         kv_cache = create_kv_cache(
             name=cache_name + "-" + qname,
@@ -236,9 +234,6 @@ def test_gradient_row_of_cells(
             **mha_kwargs,
             **cache_kwargs,
         )
-        use_new_kvc_code = use_new_kvcache_code(kv_cache)
-        if not use_new_kvc_code:
-            kv_cache.switch_replay_logging(True)
         kv_caches.append(kv_cache)
     gpt_model.assign_kv_caches(kv_caches)
 
@@ -259,16 +254,9 @@ def test_gradient_row_of_cells(
     # Checks on replay logs
     replay_logs = get_replay_logs(gpt_model)
     assert len(replay_logs) == n_layer
-    if not use_new_kvc_code:
-        for replay_log in replay_logs:
-            assert len(replay_log) == seq_len
-            assert len(replay_log.token_chunks) == num_chunks
-        for kv_cache in kv_caches:
-            kv_cache.switch_replay_logging(False)
-    else:
-        for replay_log in replay_logs:
-            assert len(replay_log) == seq_len
-            assert replay_log.num_chunks == num_chunks
+    for replay_log in replay_logs:
+        assert len(replay_log) == seq_len
+        assert replay_log.num_chunks == num_chunks
     # Check on layer inputs
     assert set(layer_inputs.keys()) == {0, n_layer}
     shape = (batch_size, seq_len, config.n_embd)
@@ -306,11 +294,8 @@ def test_gradient_row_of_cells(
         ),
     )
     accumulator._batch_size = batch_size
-    if not use_new_kvc_code:
-        replay_logs_or_chunk_lens = replay_logs
-    else:
-        replay_logs_or_chunk_lens = replay_logs[0].chunk_lens()
-    accumulator._initialize_internal(replay_logs_or_chunk_lens, chunks_per_cell)
+    chunk_lens = replay_logs[0].chunk_lens()
+    accumulator._initialize_internal(chunk_lens, chunks_per_cell)
     if do_gradient_testing:
         # Replace KV cache checkpoint objects by such which do not quantize
         # the checkpoints. This allows for simple gradient testing
@@ -362,7 +347,7 @@ def test_gradient_row_of_cells(
     )
     accumulator_comp._batch_size = batch_size
     accumulator_comp._initialize_internal(
-        replay_logs_or_chunk_lens,
+        chunk_lens,
         chunks_per_cell=[num_chunks],
     )
     gpt_model.zero_grad()

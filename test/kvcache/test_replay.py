@@ -19,23 +19,14 @@ import pytest
 
 from keys_values.config import Config
 
-from keys_values.kvcache.attn_weights import AttnWeightsKVCache
 from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.consts import split_name
-from keys_values.kvcache.gradient.inference_replay import (
-    inference_replay_cache_factory,
-    InferenceAttnWeightsReplayCache,
-)
-from keys_values.kvcache.gradient.train_attn_weights_replay import (
-    TrainingAttnWeightsReplayCache,
-)
+from keys_values.kvcache.gradient.inference_replay import InferenceAttnWeightsReplayCache
 from keys_values.kvcache.gradient.train_replay_new import TrainingReplayKVCacheDriver
 from keys_values.kvcache.new import GenericKVCache
-from keys_values.kvcache.test_shadow import use_new_kvcache_code, get_primary_cache
 from keys_values.kvcache.test_utils import (
     create_kv_cache,
     cache_names_and_devices,
-    get_replay_logs,
 )
 from keys_values.kvcache.test_utils_advanced import cache_kwargs_for_smart_lastrec
 from keys_values.model import GPT
@@ -137,9 +128,6 @@ def test_inference_replay(cache_name, device, cache_kwargs):
         block_idx=0,
         **cache_kwargs,
     )
-    use_new_kvc_code = use_new_kvcache_code(kv_cache)
-    if not use_new_kvc_code:
-        kv_cache.switch_replay_logging(True)
     token_idxs = torch.randint(
         low=0,
         high=vocab_size,
@@ -159,36 +147,19 @@ def test_inference_replay(cache_name, device, cache_kwargs):
         else:
             # Create inference replay cache. We use the buffer of `kv_cache`
             # here.
-            if use_new_kvc_code:
-                replay_policy = kv_cache.policy.clone_for_replay(0)
-                # Force same MHA code path as original pass. During replay,
-                # requires_attn_weights() returns False (positions are replayed,
-                # not recomputed). This causes a different SDPA kernel, leading
-                # to small bfloat16 differences. Mirroring ForTestInferenceAttnWeightsReplayCache
-                # for the old code, we force True when the original policy needs
-                # attn weights. pass_attn_weights is a no-op during "play" mode.
-                if kv_cache.policy.requires_attn_weights():
-                    replay_policy.requires_attn_weights = lambda: True
-                ir_cache = GenericKVCache(
-                    policy=replay_policy,
-                    driver=kv_cache.driver.clone(),
-                )
-            else:
-                replay_log = get_replay_logs(model)[0]
-                kv_cache.kv_buffers.current_length = None  # Not really needed
-                kwargs = dict(
-                    config=config,
-                    buffers=kv_cache.kv_buffers,
-                    block_idx=0,
-                    replay_log=replay_log,
-                )
-                if isinstance(get_primary_cache(kv_cache), AttnWeightsKVCache):
-                    ir_cache = ForTestInferenceAttnWeightsReplayCache(**kwargs)
-                else:
-                    ir_cache = inference_replay_cache_factory(
-                        kv_cache=kv_cache,
-                        **kwargs,
-                    )
+            replay_policy = kv_cache.policy.clone_for_replay(0)
+            # Force same MHA code path as original pass. During replay,
+            # requires_attn_weights() returns False (positions are replayed,
+            # not recomputed). This causes a different SDPA kernel, leading
+            # to small bfloat16 differences. Mirroring ForTestInferenceAttnWeightsReplayCache
+            # for the old code, we force True when the original policy needs
+            # attn weights. pass_attn_weights is a no-op during "play" mode.
+            if kv_cache.policy.requires_attn_weights():
+                replay_policy.requires_attn_weights = lambda: True
+            ir_cache = GenericKVCache(
+                policy=replay_policy,
+                driver=kv_cache.driver.clone(),
+            )
             model.transformer.h[0].attn.kv_cache = ir_cache
             print("* Replay inference pass")
 
@@ -295,9 +266,6 @@ def test_training_replay(cache_name, device, cache_kwargs, tol_kwargs):
         block_idx=0,
         **cache_kwargs,
     )
-    use_new_kvc_code = use_new_kvcache_code(kv_cache)
-    if not use_new_kvc_code:
-        kv_cache.switch_replay_logging(True)
     token_idxs = torch.randint(
         low=0,
         high=vocab_size,
@@ -317,33 +285,20 @@ def test_training_replay(cache_name, device, cache_kwargs, tol_kwargs):
         else:
             # Create training replay cache. We use the buffer of `kv_cache`
             # here.
-            if use_new_kvc_code:
-                tr_cache = GenericKVCache(
-                    policy=kv_cache.policy.clone_for_replay(0),
-                    driver=TrainingReplayKVCacheDriver(
-                        config=config,
-                        batch_size=batch_size,
-                        cache_length=cache_length,
-                        start_input_pos=0,
-                        layer_idx=0,
-                        first_chunk_idx=0,
-                        num_chunks=len(tokens_per_chunk),
-                        node_annotations=None,
-                        mha=kv_cache.driver.mha,
-                    ),
-                )
-            else:
-                replay_log = get_replay_logs(model)[0]
-                tr_cache = TrainingAttnWeightsReplayCache(
+            tr_cache = GenericKVCache(
+                policy=kv_cache.policy.clone_for_replay(0),
+                driver=TrainingReplayKVCacheDriver(
                     config=config,
                     batch_size=batch_size,
                     cache_length=cache_length,
-                    replay_log=replay_log,
                     start_input_pos=0,
                     layer_idx=0,
+                    first_chunk_idx=0,
                     num_chunks=len(tokens_per_chunk),
                     node_annotations=None,
-                )
+                    mha=kv_cache.driver.mha,
+                ),
+            )
             model.transformer.h[0].attn.kv_cache = tr_cache
             print("* Replay inference pass")
 

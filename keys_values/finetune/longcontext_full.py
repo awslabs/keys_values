@@ -116,10 +116,10 @@ from keys_values.head_model import (
 )
 from keys_values.head_model_factory import HeadModelFactory, SUPPORTED_HEAD_MODELS
 from keys_values.kvcache.consts import split_name
-from keys_values.kvcache.factory import (
-    KVCacheFactory,
+from keys_values.kvcache.new.factory import (
     deallocate_kv_cache_buffers_of_model,
     cleanup_cache_kwargs,
+    KVCacheFactory,
 )
 from keys_values.kvcache.gradient.main import (
     LongContextGradientModel,

@@ -22,7 +22,7 @@ from keys_values.config import Config
 
 from keys_values.array_limit import TemporaryArrayLimit
 from keys_values.kvcache.base import KVCacheParams
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.kvcache.test_utils import random_args_cache_forward
 from keys_values.utils import append_results_to_csv, randint_torch
 
