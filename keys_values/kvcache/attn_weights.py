@@ -956,7 +956,7 @@ class AttnWeightsKVCache(KVCacheWithBuffers):
             and the slot positions
 
         """
-        if self._replay_log is None:
+        if self._replay_log is None or isinstance(self._replay_log, list):
             return None
         else:
             return self._replay_log.finalize(self.input_pos)

@@ -212,6 +212,13 @@ class TestShadowKVCache(KVCache):
                 prefix,
                 return_from_old=self.return_from_old,
             )
+        # Compare replay logs (if any)
+        log_old = None
+        if hasattr(self.old_cache, "get_replay_log"):
+            log_old = self.old_cache.get_replay_log()
+        if log_old is not None:
+            log_new = self.new_cache.get_replay_log()
+            compare_replay_logs(log_old, log_new, prefix)
 
     def _compare_kwargs(self, name: str) -> Dict[str, Any]:
         return dict(
@@ -446,7 +453,7 @@ class TestShadowKVCache(KVCache):
         compare_replay_logs(
             log_old=log_old,
             log_new=log_new,
-            prefix="obj." + name,
+            prefix=f"obj.{name}",
         )
         self._compare_state(f"After '{name}'")
         return log_old if self.return_from_old else log_new
@@ -687,11 +694,50 @@ def compare_replay_logs(
 ):
     len_old = len(log_old)
     len_new = len(log_new)
-    assert len_old == len_new, prefix + f"len(log_old) = {len_old}, len(log_new) = {len_new}"
+    if prefix:
+        _prefix = prefix + ": "
+    else:
+        _prefix = ""
+    assert len_old == len_new, _prefix + f"len(log_old) = {len_old}, len(log_new) = {len_new}"
     num_old = len(log_old.token_chunks)
     num_new = log_new.num_chunks
-    assert num_old == num_new, prefix + f"num_chunks(log_old) = {num_old}, num_chunks(log_new) = {num_new}"
+    assert num_old == num_new, p_refix + f"num_chunks(log_old) = {num_old}, num_chunks(log_new) = {num_new}"
     for i, (c_old, c_new) in enumerate(zip(log_old.token_chunks, [e.token_idx for e in log_new.entries])):
-        assert (c_old == c_new).all().item(), prefix + f"chunk {i}: log_old = {c_old}, log_new = {c_new}"
-    # TODO:
+        assert (c_old == c_new).all().item(), _prefix + f"chunk {i}: log_old = {c_old}, log_new = {c_new}"
     # Compare log_old.extract_index with log_new positions entries
+    _compare_slot_positions(log_old, log_new, _prefix)
+
+
+def _compare_slot_positions(
+    log_old: KVCacheReplayLog_old,
+    log_new: KVCacheReplayLog_new,
+    prefix: str = "",
+):
+    input_pos = log_old.cache_length
+    chunk_idx = log_new.chunk_idx(input_pos)
+    if chunk_idx is None or chunk_idx >= log_new.num_chunks:
+        # No chunks in new log after cache length: Nothing to compare
+        return
+    while chunk_idx < log_new.num_chunks:
+        num = log_new[chunk_idx].token_idx.shape[-1]
+        positions = log_new[chunk_idx].positions
+        assert positions is not None, prefix + f"chunk_idx={chunk_idx}, input_pos={input_pos}: log_new[chunk_idx].positions is None"
+        if isinstance(positions, list):
+            positions = torch.cat([x[0] for x in positions], dim=-1)
+        if positions.shape[-1] > num:
+            print(prefix + f"chunk_idx={chunk_idx}: Special positions case: Skipping")
+        else:
+            index_old = log_old.extract_index(
+                input_pos=input_pos,
+                num=num,
+                dtype=positions.dtype,
+                device=positions.device,
+            )
+            num_diff = (positions != index_old).sum().item()
+            assert num_diff == 0, (
+                f"{prefix}chunk_idx={chunk_idx}: positions differ in {num_diff}"
+                f" of {positions.numel()} entries:\npositions_new:\n"
+                f"{positions}\npositions_old:\n{index_old}"
+            )
+        input_pos += num
+        chunk_idx += 1
