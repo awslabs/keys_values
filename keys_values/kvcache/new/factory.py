@@ -595,6 +595,16 @@ def create_multiple_quantized_buffers(
     )
 
 
+def has_allocated_kv_cache_buffers(cache: KVCache) -> bool:
+    if isinstance(cache, GenericKVCache):
+        driver = cache.driver
+        if isinstance(driver, KVCacheWithBuffers):
+            return driver.buffers_are_allocated
+    elif isinstance(cache, KVCacheWithBuffers):
+        return cache.buffers_are_allocated
+    return False
+
+
 def deallocate_kv_cache_buffers(caches: List[KVCache]):
     """
     Deallocates buffers of KV caches in `caches`. Use this to free up GPU memory

@@ -22,7 +22,7 @@ from keys_values.attention import (
 )
 from keys_values.attention.use_eager_kernel import transform_mha_kwargs
 from keys_values.config import Config
-from keys_values.kvcache.base import KVCacheParams
+from keys_values.kvcache.base import KVCacheParams, KVCache, DefaultKVCache
 from keys_values.kvcache.buffers import (
     KVCacheBuffers,
     DefaultKVCacheBuffers,
@@ -31,6 +31,7 @@ from keys_values.kvcache.buffers import (
 from keys_values.kvcache.new.basics import (
     KVCacheDriver,
     PositionsNewEntriesType,
+    GenericKVCache,
 )
 from keys_values.utils import index_to_3d
 
@@ -493,3 +494,14 @@ class KVCacheDriverWithBuffers(DefaultKVCacheDriver):
             cache_length=params.cache_length,
             **kwargs,
         )
+
+
+def extract_mha(kv_cache: KVCache) -> Optional[MultiHeadSelfAttention]:
+    result = None
+    if isinstance(kv_cache, GenericKVCache):
+        driver = kv_cache.driver
+        if isinstance(driver, DefaultKVCacheDriver):
+            result = driver.mha
+    elif isinstance(kv_cache, DefaultKVCache):
+        result = kv_cache.mha
+    return result

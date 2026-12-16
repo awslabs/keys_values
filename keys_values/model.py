@@ -37,7 +37,7 @@ from keys_values.attention.base import (
 )
 from keys_values.attention.use_eager_kernel import transform_mha_kwargs
 from keys_values.kvcache.base import KVCacheParams, KVCache
-from keys_values.kvcache.basics import KVCacheWithBuffers
+from keys_values.kvcache.new.factory import has_allocated_kv_cache_buffers
 from keys_values.utils import copy_parameters
 
 # See `GPT.set_start_of_layer_hook`. A start of layer hook is called just before
@@ -459,8 +459,7 @@ class GPT(nn.Module):
                 kv_cache = block.attn.kv_cache
                 if (
                     kv_cache is not None
-                    and isinstance(kv_cache, KVCacheWithBuffers)
-                    and kv_cache.buffers_are_allocated
+                    and has_allocated_kv_cache_buffers(kv_cache)
                 ):
                     raise ValueError(
                         f"KV cache of layer {l_ix} has buffers allocated. Deallocate buffers with `deallocate_kv_cache_buffers_of_model`"

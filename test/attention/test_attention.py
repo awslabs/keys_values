@@ -45,9 +45,10 @@ from keys_values.attention.flex_attention import FlexAttentionArgs
 from keys_values.config import Config
 from keys_values.head_model import CrossEntropyOnLogits
 from keys_values.head_model_factory import HeadModelFactory
-from keys_values.kvcache.base import KVCache, KVCacheParams, DefaultKVCache
+from keys_values.kvcache.base import KVCache, KVCacheParams
 from keys_values.kvcache.gradient.cell import CellComputation
 from keys_values.kvcache.gradient.main import LongContextGradientModel
+from keys_values.kvcache.new.driver import extract_mha
 from keys_values.kvcache.stack_layers import DefaultCellBlocks
 from keys_values.kvcache.test_utils import (
     product_with_devices,
@@ -798,11 +799,13 @@ def test_attention_in_blocks(
 
 
 def _compare_mhas(
-    caches1: List[DefaultKVCache], caches2: List[DefaultKVCache], prefix: str
+    caches1: List[KVCache], caches2: List[KVCache], prefix: str
 ):
     for block_idx, (cache1, cache2) in enumerate(zip(caches1, caches2)):
-        mha1 = cache1.mha
-        mha2 = cache2.mha
+        mha1 = extract_mha(cache1)
+        mha2 = extract_mha(cache2)
+        assert mha1 is not None
+        assert mha2 is not None
         assert mha1 is mha2, prefix + f"block_idx={block_idx}"
 
 
