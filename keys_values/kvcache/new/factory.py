@@ -21,7 +21,10 @@ from keys_values.constants import DEFAULT_PAD_ID
 from keys_values.kvcache.attn_weights import AttnWeightsKVCache
 from keys_values.kvcache.base import KVCache, KVCacheParams
 from keys_values.kvcache.basics import KVCacheWithBuffers
-from keys_values.kvcache.buffers import KVCacheBuffersParams
+from keys_values.kvcache.buffers import (
+    KVCacheBuffersParams,
+    DefaultKVCacheBuffers,
+)
 from keys_values.kvcache.consts import split_name, SUPPORTED_QUANTIZERS
 from keys_values.kvcache.new import (
     GenericKVCache,
@@ -48,7 +51,7 @@ from keys_values.kvcache.quant_buffers import (
 )
 from keys_values.model import GPT
 
-_SUPPORTED_POLICIES = {
+SUPPORTED_POLICIES = {
     "dense": DenseKVCachePolicy,
     "lastrec": LastRecentlyInsertedKVCachePolicy,
     "smart-lastrec": SmartInitialLastRecentlyInsertedKVCachePolicy,
@@ -62,7 +65,7 @@ _SUPPORTED_POLICIES = {
 SUPPORTED_CACHE_NAMES = [
     f"{name}-{quant}"
     for quant in SUPPORTED_QUANTIZERS.keys()
-    for name in _SUPPORTED_POLICIES.keys()
+    for name in SUPPORTED_POLICIES.keys()
     if quant != "default" or "qh2o" not in name
 ]
 
@@ -125,6 +128,34 @@ def _extract_policy_kwargs(
     return result
 
 
+def _extract_driver_kwargs(cache_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    names_and_defaults: List[Tuple[str, Any, bool]] = [
+        ("mha", None, False),
+        ("pos_encoding", None, False),
+        ("sdpa_kernels", None, False),
+        ("use_eager_sdpa_always", False, False),
+        ("tmp_array_limit_gb", None, False),
+        ("use_eager_kernel", None, False),
+        ("use_eager_sdpa_always", False, False),
+        ("filter_sdpa_kernels", True, False),
+        ("flexatt_args", None, False),
+        ("sort_if_3d", True, False),
+        ("use_flashinfer", True, False),
+        ("use_flexattn_for_prefill", False, False),
+    ]
+    result = dict()
+    for name, defval, mandatory in names_and_defaults:
+        if name in cache_kwargs:
+            result[name] = cache_kwargs[name]
+        elif mandatory:
+            raise ValueError(
+                f"Driver parameter '{name}' is mandatory, but not in cache_kwargs"
+            )
+        else:
+            result[name] = defval
+    return result
+
+
 class KVCacheFactory:
     """
     Replacement for :class:`keys_values.kvcache.KVCacheFactory`: we create KV
@@ -181,7 +212,7 @@ class KVCacheFactory:
             )
         cache_kwargs["max_batch_size"] = max_batch_size
         if not cname.startswith("qh2o"):
-            policy = _SUPPORTED_POLICIES[cname](
+            policy = SUPPORTED_POLICIES[cname](
                 config=config,
                 cache_length=cache_length,
                 **_extract_policy_kwargs(cname, cache_kwargs),
@@ -191,7 +222,7 @@ class KVCacheFactory:
                 raise ValueError(
                     f"name = {name} invalid. Policy {cname} needs quantized buffer"
                 )
-            policy = _SUPPORTED_POLICIES[cname](
+            policy = SUPPORTED_POLICIES[cname](
                 config=config,
                 kv_buffers=buffers,
                 **_extract_policy_kwargs(cname, cache_kwargs),
@@ -201,6 +232,7 @@ class KVCacheFactory:
             config=config,
             buffers=buffers,
             block_idx=block_idx,
+            **_extract_driver_kwargs(cache_kwargs),
         )
         return GenericKVCache(policy=policy, driver=driver)
 
@@ -270,10 +302,11 @@ class KVCacheFactory:
                 dtype,
                 cache_kwargs,
             )
+        cache_kwargs["max_batch_size"] = max_batch_size
         kv_caches = []
         policy_kwargs = _extract_policy_kwargs(cname, cache_kwargs)
         for i, (buffers, c_len) in enumerate(zip(buffers_list, cache_length)):
-            policy = _SUPPORTED_POLICIES[cname](
+            policy = SUPPORTED_POLICIES[cname](
                 config=config,
                 cache_length=c_len,
                 **policy_kwargs,
@@ -282,6 +315,7 @@ class KVCacheFactory:
                 config=config,
                 buffers=buffers,
                 block_idx=i + start,
+                **_extract_driver_kwargs(cache_kwargs),
             )
             kv_caches.append(GenericKVCache(policy=policy, driver=driver))
 
@@ -327,7 +361,7 @@ class KVCacheFactory:
             raise ValueError(
                 f"name = {name}: Offloading does not support default buffers, must be quantized"
             )
-        if cname not in _SUPPORTED_POLICIES:
+        if cname not in SUPPORTED_POLICIES:
             raise ValueError(f"name = {name}: Policy is not supported")
 
         max_num_ranges = cache_kwargs.get("max_num_ranges")
@@ -353,7 +387,7 @@ class KVCacheFactory:
         policy_kwargs = _extract_policy_kwargs(cname, cache_kwargs)
         kv_caches = [
             GenericKVCache(
-                policy=_SUPPORTED_POLICIES[cname](
+                policy=SUPPORTED_POLICIES[cname](
                     config=config,
                     cache_length=cache_length,
                     **policy_kwargs,
@@ -362,6 +396,7 @@ class KVCacheFactory:
                     config=config,
                     buffers=buffers,
                     block_idx=i,
+                    **_extract_driver_kwargs(cache_kwargs),
                 ),
             )
             for i, buffers in enumerate(offloader.cache_buffers)
@@ -400,6 +435,65 @@ class KVCacheFactory:
             for k, v in dct_sz.items():
                 bits_by_part[f"dequant_" + k] = v
         return num_bits_total, bits_by_part
+
+    @staticmethod
+    def size_estimate_apriori(
+        name: str,
+        config: Config,
+        max_batch_size: int,
+        cache_length: int,
+        dtype: torch.dtype,
+        cache_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, Dict[str, int]]:
+        if dtype is None:
+            raise ValueError("dtype must be specified")
+        params = KVCacheParams(
+            max_batch_size=max_batch_size,
+            n_query_groups=config.n_query_groups,
+            cache_length=cache_length,
+            head_size=config.head_size,
+            n_head=config.n_head,
+            dtype=dtype,
+        )
+        n_layers = config.n_layer
+        if cache_kwargs is None:
+            cache_kwargs = dict()
+
+        cname, qname = split_name(name)
+        policy_type = SUPPORTED_POLICIES.get(cname)
+        if policy_type is not None:
+            kwargs = dict()
+            quantized_buffer = False
+            if qname == "default":
+                kwargs["buffer_type"] = DefaultKVCacheBuffers
+            else:
+                kwargs["buffer_type"] = QuantizedKVCacheBuffers
+                quantized_buffer = True
+                quant_kwargs, quantizer_type, cache_kwargs = get_quant_kwargs(
+                    params,
+                    qname,
+                    cache_kwargs,
+                )
+                kwargs["quantizer_type"] = quantizer_type
+                # Extra arguments going to the cache buffer
+                kwargs.update(quant_kwargs)
+            total_sz, dct_sz = policy_type.size_estimate_apriori(params, **kwargs)
+            _total_sz, _dct_sz = KVCacheDriverWithBuffers.size_estimate_apriori(params, **kwargs)
+            total_sz += _total_sz
+            dct_sz.update(_dct_sz)
+            num_bits_total = total_sz * n_layers
+            # Note: Only one entry for all layers, they are all the same
+            bits_by_part = {"layer_" + k: v * n_layers for k, v in dct_sz.items()}
+            if quantized_buffer:
+                total_sz, dct_sz = DequantizedKVCacheBuffers.size_estimate_apriori(
+                    params=KVCacheBuffersParams.from_params(params),
+                    cache_length=cache_length,
+                )
+                num_bits_total += total_sz
+                bits_by_part.update({"dequant_" + k: v for k, v in dct_sz.items()})
+            return num_bits_total, bits_by_part
+        else:
+            raise ValueError(f"name = {name} not supported")
 
     @staticmethod
     def needs_attn_weights(name: str) -> bool:

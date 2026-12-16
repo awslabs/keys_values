@@ -22,7 +22,9 @@ from keys_values.attention import MultiHeadSelfAttention
 from keys_values.attention.base import do_softcapping
 from keys_values.tools.intermediates import DebugIntermediates
 from keys_values.head_model import HeadModel
-from keys_values.kvcache.base import DefaultKVCache
+from keys_values.kvcache.base import DefaultKVCache, KVCache
+from keys_values.kvcache.new.basics import GenericKVCache
+from keys_values.kvcache.new.driver import DefaultKVCacheDriver
 from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.kvcache.offloading import KVCacheOffloader
 from keys_values.gpu_memory import RecordGPUMemory
@@ -363,6 +365,17 @@ def oom_exception_action(
         raise ex
 
 
+def _extract_mha(kv_cache: KVCache) -> Optional[MultiHeadSelfAttention]:
+    result = None
+    if isinstance(kv_cache, GenericKVCache):
+        driver = kv_cache.driver
+        if isinstance(driver, DefaultKVCacheDriver):
+            result = driver.mha
+    elif isinstance(kv_cache, DefaultKVCache):
+        result = kv_cache.mha
+    return result
+
+
 class GPTAndHeadModel(torch.nn.Module):
     def __init__(
         self,
@@ -588,8 +601,8 @@ class LongContextInferenceModel(GPTAndHeadModel):
                 raise ValueError(
                     prefix + "No KV cache assigned. Use 'model.assign_kv_caches'"
                 )
-            if tmp_array_limit_gb is not None and isinstance(kv_cache, DefaultKVCache):
-                mha = kv_cache.mha
+            mha = _extract_mha(kv_cache)
+            if tmp_array_limit_gb is not None and mha is not None:
                 if mha.tmp_array_limit_gb is None:
                     mha.set_tmp_array_limit_gb(tmp_array_limit_gb)
                 elif not (mha.tmp_array_limit_gb is tmp_array_limit_gb):

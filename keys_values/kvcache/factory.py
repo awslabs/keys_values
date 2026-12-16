@@ -400,11 +400,10 @@ class KVCacheFactory:
             cache_kwargs = dict()
 
         cache_type = SUPPORTED_CACHES.get(name)
-        cname, _ = split_name(name)
+        cname, qname = split_name(name)
         if cache_type is not None:
             kwargs = dict()
             quantized_buffer = False
-            cname, qname = split_name(name)
             if qname == "default":
                 kwargs["buffer_type"] = DefaultKVCacheBuffers
             else:
