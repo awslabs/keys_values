@@ -26,6 +26,7 @@ from keys_values.config import Config
 import keys_values.generate.base as generate
 from keys_values.model import GPT
 from keys_values.generate.base import batched_sample
+from keys_values.generate.test_utils import _gpt, _inference_model, _prompt
 
 skip_in_ci_on_macos = pytest.mark.skipif(
     sys.platform == "darwin" and os.getenv("GITHUB_ACTIONS") == "true",
@@ -150,3 +151,34 @@ def test_generate_different_results_with_different_top_p():
     )
 
     assert not torch.equal(output1, output2)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_generate_fn_deallocates_cache_buffers(stop):
+    """
+    Buffers must be freed also if generation ends with a stop sequence.
+
+    """
+    vocab_size = 32
+    gpt_model = _gpt(7, vocab_size)
+    prompt = _prompt(1, 6, vocab_size)
+
+    def run(stop_tokens):
+        inference_model = _inference_model(gpt_model, 20)
+        return list(
+            generate.generate_fn(
+                inference_model,
+                prompt,
+                16,
+                top_k=1,
+                stop_tokens=stop_tokens,
+                include_prompt=False,
+                include_eos=True,
+            )
+        )
+
+    tokens = run(())
+    if stop:
+        assert len(run(([int(tokens[2])],))) < len(tokens)
+    for cache in gpt_model.get_kv_caches():
+        assert not cache.kv_buffers.buffers_are_allocated
