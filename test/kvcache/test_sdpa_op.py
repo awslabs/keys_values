@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from itertools import product
-from typing import Optional
 import math
 
 import torch
@@ -21,20 +20,13 @@ import pytest
 
 from keys_values.config import Config
 
-from keys_values.attention import MultiHeadSelfAttention
 from keys_values.attention.attention_utils import (
     build_mask_slice,
     sample_token_positions,
     ENTRIES_PER_GB,
     SDPA_KERNELS_BEST_ORDERING,
 )
-from keys_values.kvcache.attn_weights import (
-    update_token_positions,
-    AttnWeightsKVCache,
-)
-from keys_values.kvcache.base import KVCacheParams
-from keys_values.kvcache.buffers import KVCacheBuffers
-from keys_values.kvcache.gradient.accumulate import copy_requires_grad
+from keys_values.attention.base import MultiHeadSelfAttention
 from keys_values.attention.sdpa_op import (
     SDPAFunction,
     sdpa_backward,
@@ -43,9 +35,11 @@ from keys_values.attention.sdpa_op import (
     cat_on_buffers,
     scatter_on_buffers,
 )
-from keys_values.kvcache.h2o import H2OKVCache
-from keys_values.kvcache.qh2o import QuantizedH2OKVCache
-from keys_values.kvcache.test_before_after import TestLogInputsKVCacheMixin
+from keys_values.kvcache.attn_weights import update_token_positions
+from keys_values.kvcache.base import KVCacheParams
+from keys_values.kvcache.gradient.accumulate import copy_requires_grad
+from keys_values.kvcache.new import GenericKVCache
+from keys_values.kvcache.test_before_after import TestLogInputsKVCache
 from keys_values.kvcache.test_utils import (
     product_with_devices,
     available_backends,
@@ -283,102 +277,6 @@ def test_sdpa_backward(
             )
 
 
-class H2OLogInputsKVCache(H2OKVCache, TestLogInputsKVCacheMixin):
-    def __init__(
-        self,
-        config: Config,
-        buffers: KVCacheBuffers,
-        block_idx: int,
-        grace_period: int = 0,
-        replay_log_blocksize: Optional[int] = None,
-        detach_attn_weights: bool = False,
-        normalize_scores: bool = False,
-        **base_kwargs,
-    ):
-        super().__init__(
-            config=config,
-            buffers=buffers,
-            block_idx=block_idx,
-            grace_period=grace_period,
-            replay_log_blocksize=replay_log_blocksize,
-            detach_attn_weights=detach_attn_weights,
-            normalize_scores=normalize_scores,
-            **base_kwargs,
-        )
-
-    def _get_self(self) -> AttnWeightsKVCache:
-        return self
-
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        token_idx: torch.Tensor,
-    ) -> torch.Tensor:
-        _kwargs = dict(
-            query=query,
-            key=key,
-            value=value,
-            token_idx=token_idx,
-        )
-        forward_kwargs = self.call_before_forward(
-            **_kwargs,
-            input_pos=self.input_pos,
-        )
-        attn_outputs = super().forward(**forward_kwargs)
-        self.call_after_forward(attn_outputs)
-        return attn_outputs
-
-
-class QuantizedH2OLogInputsKVCache(QuantizedH2OKVCache, TestLogInputsKVCacheMixin):
-    def __init__(
-        self,
-        config: Config,
-        buffers: KVCacheBuffers,
-        block_idx: int,
-        grace_period: int = 0,
-        replay_log_blocksize: Optional[int] = None,
-        detach_attn_weights: bool = False,
-        normalize_scores: bool = False,
-        **base_kwargs,
-    ):
-        super().__init__(
-            config=config,
-            buffers=buffers,
-            block_idx=block_idx,
-            grace_period=grace_period,
-            replay_log_blocksize=replay_log_blocksize,
-            detach_attn_weights=detach_attn_weights,
-            normalize_scores=normalize_scores,
-            **base_kwargs,
-        )
-
-    def _get_self(self) -> AttnWeightsKVCache:
-        return self
-
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        token_idx: torch.Tensor,
-    ) -> torch.Tensor:
-        _kwargs = dict(
-            query=query,
-            key=key,
-            value=value,
-            token_idx=token_idx,
-        )
-        forward_kwargs = self.call_before_forward(
-            **_kwargs,
-            input_pos=self.input_pos,
-        )
-        attn_outputs = super().forward(**forward_kwargs)
-        self.call_after_forward(attn_outputs)
-        return attn_outputs
-
-
 def args_gradient_new_and_old_spda():
     return [
         a + b + (c,)
@@ -459,28 +357,17 @@ def test_gradient_new_and_old_spda(
         size=(batch_size, config.block_size),
         device=device,
     )
-    # HIER: Create special cache!
     _kv_cache = create_kv_cache(
         name=cache_name + "-" + qname,
         params=params,
         block_idx=0,
         **cache_kwargs,
     )
-    if cache_name == "h2o":
-        kv_cache = H2OLogInputsKVCache(
-            config=config,
-            buffers=_kv_cache.kv_buffers,
-            block_idx=0,
-            **cache_kwargs,
-        )
-    else:
-        kv_cache = QuantizedH2OLogInputsKVCache(
-            config=config,
-            buffers=_kv_cache.kv_buffers,
-            block_idx=0,
-            **cache_kwargs,
-        )
-    kv_cache.switch_replay_logging(True)
+    assert isinstance(_kv_cache, GenericKVCache), "Test does not work with old KV cache code"
+    kv_cache = TestLogInputsKVCache(
+        policy=_kv_cache.policy,
+        driver=_kv_cache.driver,
+    )
     # Collect inputs to forward calls
     list_inputs = []
     kv_cache.start_logging(list_inputs)
@@ -507,7 +394,7 @@ def test_gradient_new_and_old_spda(
     assert len(replay_log) == n_layer
     replay_log = replay_log[0]
     assert len(replay_log) == sum(tokens_per_chunk)
-    assert len(replay_log.token_chunks) == num_chunks
+    assert replay_log.num_chunks == num_chunks
 
     # Loop over chunks. For each chunk, we compute gradients w.r.t.
     # inputs in two different ways. They need to be the same.
@@ -517,10 +404,10 @@ def test_gradient_new_and_old_spda(
     index_kwargs = {"dtype": torch.int64, "device": device}
     head_kwargs = {"dtype": dtype, "device": device}
     for entry in list_inputs:
-        other = replay_log.token_chunks[token_chunk_pos]
+        other = replay_log[token_chunk_pos].token_idx
         if not entry.token_idx.to(device=other.device).equal(other):
             raise ValueError(
-                f"token_idx:\n{entry.token_idx}\nreplay_log.token_chunks[{token_chunk_pos}]:\n{other}\nShould be the same!"
+                f"token_idx:\n{entry.token_idx}\nreplay_log[{token_chunk_pos}].token_idx:\n{other}\nShould be the same!"
             )
         num = other.shape[-1]
         is_prefill = entry.input_pos == 0
@@ -579,6 +466,7 @@ def test_gradient_new_and_old_spda(
             )
         else:
             # Scatter case
+            # TODO!!
             index = replay_log.extract_index(next_token_pos, num, **index_kwargs)
             token_positions = entry.cache_token_pos.clone()
             # Note: `token_positions` is updated here. This is also used in

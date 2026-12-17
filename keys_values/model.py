@@ -28,6 +28,7 @@ import torch.nn as nn
 from torch.linalg import vector_norm
 
 from keys_values.config import Config
+from keys_values.kvcache.new import GenericKVCache
 from litgpt.scripts.convert_hf_checkpoint import qkv_reassemble
 
 from keys_values.attention.base import (
@@ -37,7 +38,7 @@ from keys_values.attention.base import (
 )
 from keys_values.attention.use_eager_kernel import transform_mha_kwargs
 from keys_values.kvcache.base import KVCacheParams, KVCache
-from keys_values.kvcache.new.factory import has_allocated_kv_cache_buffers
+from keys_values.kvcache.buffers import DefaultKVCacheBuffers, KVCacheBuffersParams
 from keys_values.utils import copy_parameters
 
 # See `GPT.set_start_of_layer_hook`. A start of layer hook is called just before
@@ -113,6 +114,7 @@ class GPT(nn.Module):
                 training. It can also be smaller.
 
         """
+        from keys_values.kvcache.new.policy import DenseKVCachePolicy
         from keys_values.kvcache.basics import DenseKVCache
 
         if value <= 0:
@@ -124,7 +126,7 @@ class GPT(nn.Module):
         for l_ix, kv_cache in enumerate(self.get_kv_caches()):
             if kv_cache is not None:
                 kv_cache.set_seq_length(value)
-                if isinstance(kv_cache, DenseKVCache) and kv_cache.cache_length < value:
+                if ((isinstance(kv_cache, GenericKVCache) and isinstance(kv_cache.policy, DenseKVCachePolicy)) or isinstance(kv_cache, DenseKVCache)) and kv_cache.cache_length < value:
                     print(
                         f"KV cache for layer {l_ix} too small: Call 'set_kv_caches(batch_size={kv_cache.max_batch_size}, max_seq_length={value}) before inference"
                     )
@@ -452,6 +454,8 @@ class GPT(nn.Module):
             Copy of this object on device `device` (or the default device).
 
         """
+        from keys_values.kvcache.new.factory import has_allocated_kv_cache_buffers
+
         kv_caches = []
         try:
             # Remove KV caches before copy is created
@@ -823,16 +827,29 @@ class CausalSelfAttention(nn.Module):
         dtype: Optional[torch.dtype] = None,
         max_sequence_length: Optional[int] = None,
     ):
-        from keys_values.kvcache.basics import DenseKVCache
+        from keys_values.kvcache.new.basics import GenericKVCache
+        from keys_values.kvcache.new.policy import DenseKVCachePolicy
+        from keys_values.kvcache.new.driver import KVCacheDriverWithBuffers
 
         if max_sequence_length is None:
             max_sequence_length = self.config.block_size
-        self.kv_cache = DenseKVCache.from_config(
-            config=self.config,
-            max_batch_size=batch_size,
+        buffers = DefaultKVCacheBuffers(
+            params=KVCacheBuffersParams.from_config(
+                config=self.config,
+                max_batch_size=batch_size,
+                dtype=dtype,
+            ),
             cache_length=max_sequence_length,
-            block_idx=self.block_idx,
-            dtype=dtype,
+        )
+        self.kv_cache = GenericKVCache(
+            policy=DenseKVCachePolicy(
+                config=self.config, cache_length=max_sequence_length,
+            ),
+            driver=KVCacheDriverWithBuffers(
+                config=self.config,
+                buffers=buffers,
+                block_idx=self.block_idx,
+            ),
         )
 
     def _load_from_state_dict(

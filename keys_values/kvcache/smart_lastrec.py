@@ -130,6 +130,7 @@ def positions_outside_protected_range(
     remainder = num
     while remainder > 0:
         diff = protected_start - current
+        part = None
         if diff > 0:
             # Left of `protected_start`
             diff = min(diff, remainder)
@@ -145,7 +146,8 @@ def positions_outside_protected_range(
             remainder -= diff
             # Only used again if `remainder > 0`
             current = 0 if protected_start > 0 else protected_end
-        parts.append(part)
+        if part is not None:
+            parts.append(part)
     return torch.cat(parts, dim=0)
 
 
@@ -612,6 +614,7 @@ class SmartInitialLastRecentlyInsertedKVCache(KVCacheWithBuffers):
                     match = re.search(self.end_initial_regex, decoded)
                 else:
                     match = None
+                    decoded = None
                 if match is not None:
                     raw_length = (
                         match.end(0) if self.include_end_string else match.start(0)

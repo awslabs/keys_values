@@ -34,7 +34,10 @@ from keys_values.data.load_ruler_dev_eval import (
 from keys_values.data.ruler import Ruler
 from keys_values.head_model import CrossEntropyOnLogits
 from keys_values.kvcache.base import KVCacheParams
-from keys_values.kvcache.smart_lastrec import SmartInitialLastRecentlyInsertedKVCache
+from keys_values.kvcache.buffers import KVCacheBuffersParams, DefaultKVCacheBuffers
+from keys_values.kvcache.new.basics import GenericKVCache
+from keys_values.kvcache.new.driver import KVCacheDriverWithBuffers
+from keys_values.kvcache.new.smart_lastrec import SmartInitialLastRecentlyInsertedKVCachePolicy
 from keys_values.kvcache.test_utils import random_keys_values, random_tensor
 from keys_values.kvcache.test_utils_advanced import (
     load_tokenizer,
@@ -150,18 +153,32 @@ def test_smart_lastrec_update_protected_ranges(
         dtype=dtype,
     )
     # Overwrite `max_initial_fraction`, because we use short cache lengths
-    cache = SmartInitialLastRecentlyInsertedKVCache.from_config(
-        config,
-        max_batch_size=batch_size,
+    buffers = DefaultKVCacheBuffers(
+        params=KVCacheBuffersParams.from_config(
+            config=config,
+            max_batch_size=batch_size,
+            device=device,
+            dtype=dtype,
+        ),
         cache_length=cache_length,
-        block_idx=0,
+    )
+    policy = SmartInitialLastRecentlyInsertedKVCachePolicy(
+        config=config,
+        cache_length=cache_length,
         tokenizer=tokenizer,
         end_initial_regex=smart_lastrec_info.end_initial_regex,
         max_initial_fraction=smart_lastrec_info.max_initial_fraction,
+        max_batch_size=batch_size,
         include_end_string=smart_lastrec_info.include_end_string,
         range_is_prefix=False,
-        device=device,
-        dtype=dtype,
+    )
+    cache = GenericKVCache(
+        policy=policy,
+        driver=KVCacheDriverWithBuffers(
+            config=config,
+            buffers=buffers,
+            block_idx=0,
+        ),
     )
 
     if data_name == "longbench_v2":
@@ -209,7 +226,7 @@ def test_smart_lastrec_update_protected_ranges(
         )
         if max_length > cache_length:
             input_ids = input_ids[:, :cache_length]
-        # Prefill call to determine `cache.protected_*`
+        # Prefill call to determine `policy.protected_*`
         cache.reset()
         num = input_ids.shape[1]
         key, value = random_keys_values(
@@ -237,21 +254,21 @@ def test_smart_lastrec_update_protected_ranges(
             for el, nlp, rn in zip(expected_init_length, num_left_pad, random_left)
         ]
         print(
-            f"cache.protected_start = {cache.protected_start}\ncache.protected_end = {cache.protected_end}"
+            f"policy.protected_start = {policy.protected_start}\npolicy.protected_end = {policy.protected_end}"
         )
         for i, (tokens, pstart, pend) in enumerate(
-            zip(input_ids, cache.protected_start, cache.protected_end)
+            zip(input_ids, policy.protected_start, policy.protected_end)
         ):
             print(
                 f"\n[{i}]: {tokenizer.decode(tokens[pstart:pend], skip_special_tokens=True)}"
             )
-        assert _expected_start == cache.protected_start, (
+        assert _expected_start == policy.protected_start, (
             _expected_start,
-            cache.protected_start,
+            policy.protected_start,
         )
-        assert _expected_end == cache.protected_end, (
+        assert _expected_end == policy.protected_end, (
             _expected_end,
-            cache.protected_end,
+            policy.protected_end,
         )
 
 
@@ -418,18 +435,32 @@ def test_smart_lastrec_update_ranges_several_chunks(
         dtype=dtype,
     )
     # Overwrite `max_initial_fraction`, because we use short cache lengths
-    cache = SmartInitialLastRecentlyInsertedKVCache.from_config(
-        config,
-        max_batch_size=batch_size,
+    buffers = DefaultKVCacheBuffers(
+        params=KVCacheBuffersParams.from_config(
+            config=config,
+            max_batch_size=batch_size,
+            device=device,
+            dtype=dtype,
+        ),
         cache_length=cache_length,
-        block_idx=0,
+    )
+    policy = SmartInitialLastRecentlyInsertedKVCachePolicy(
+        config=config,
+        cache_length=cache_length,
         tokenizer=tokenizer,
         end_initial_regex=smart_lastrec_info.end_initial_regex,
         max_initial_fraction=smart_lastrec_info.max_initial_fraction,
+        max_batch_size=batch_size,
         include_end_string=smart_lastrec_info.include_end_string,
         range_is_prefix=False,
-        device=device,
-        dtype=dtype,
+    )
+    cache = GenericKVCache(
+        policy=policy,
+        driver=KVCacheDriverWithBuffers(
+            config=config,
+            buffers=buffers,
+            block_idx=0,
+        ),
     )
 
     # Prefill, then two chunks
@@ -458,13 +489,13 @@ def test_smart_lastrec_update_ranges_several_chunks(
         input_pos += num
     # Compare
     print(
-        f"cache.protected_start: {cache.protected_start}\ncache.protected_end:   {cache.protected_end}"
+        f"policy.protected_start: {policy.protected_start}\npolicy.protected_end:   {policy.protected_end}"
     )
     for i, (tokens, p_start, p_end, token_pos) in enumerate(
         zip(
             input_ids,
-            cache.protected_start,
-            cache.protected_end,
+            policy.protected_start,
+            policy.protected_end,
             cache.token_positions()[:, 0, :],
         )
     ):
@@ -474,14 +505,14 @@ def test_smart_lastrec_update_ranges_several_chunks(
             print(
                 f"\n[{i}]: {tokenizer.decode(tokens[t_start:t_end], skip_special_tokens=True)}"
             )
-    assert expected_start == cache.protected_start, (
+    assert expected_start == policy.protected_start, (
         expected_start,
-        cache.protected_start,
+        policy.protected_start,
     )
-    assert expected_end == cache.protected_end, (expected_end, cache.protected_end)
+    assert expected_end == policy.protected_end, (expected_end, policy.protected_end)
     for p_start, p_end, token_pos, exp_tp in zip(
-        cache.protected_start,
-        cache.protected_end,
+        policy.protected_start,
+        policy.protected_end,
         cache.token_positions()[:, 0, :],
         expected_token_pos,
     ):

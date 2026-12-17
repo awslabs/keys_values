@@ -18,12 +18,10 @@ import torch
 
 from keys_values.config import Config
 from keys_values.constants import DEFAULT_PAD_ID
-from keys_values.kvcache.attn_weights import AttnWeightsKVCache
 from keys_values.kvcache.base import KVCache, KVCacheParams
-from keys_values.kvcache.basics import KVCacheWithBuffers
 from keys_values.kvcache.buffers import (
     KVCacheBuffersParams,
-    DefaultKVCacheBuffers,
+    DefaultKVCacheBuffers, KVCacheBuffers,
 )
 from keys_values.kvcache.consts import split_name, SUPPORTED_QUANTIZERS
 from keys_values.kvcache.new import (
@@ -595,14 +593,22 @@ def create_multiple_quantized_buffers(
     )
 
 
-def has_allocated_kv_cache_buffers(cache: KVCache) -> bool:
+def extract_buffers(cache: KVCache) -> Optional[KVCacheBuffers]:
+    from keys_values.kvcache.basics import KVCacheWithBuffers
+
+    result = None
     if isinstance(cache, GenericKVCache):
         driver = cache.driver
-        if isinstance(driver, KVCacheWithBuffers):
-            return driver.buffers_are_allocated
+        if isinstance(driver, KVCacheDriverWithBuffers):
+            result = driver.kv_buffers
     elif isinstance(cache, KVCacheWithBuffers):
-        return cache.buffers_are_allocated
-    return False
+        result = cache.kv_buffers
+    return result
+
+
+def has_allocated_kv_cache_buffers(cache: KVCache) -> bool:
+    buffers = extract_buffers(cache)
+    return False if buffers is None else buffers.buffers_are_allocated
 
 
 def deallocate_kv_cache_buffers(caches: List[KVCache]):
@@ -616,10 +622,8 @@ def deallocate_kv_cache_buffers(caches: List[KVCache]):
     for cache in caches:
         if cache is None:
             continue
-        if isinstance(cache, GenericKVCache):
-            cache.driver.deallocate_buffers()
-        elif isinstance(cache, KVCacheWithBuffers):
-            buffers = cache.kv_buffers
+        buffers = extract_buffers(cache)
+        if buffers is not None:
             buffers.deallocate()
             # Deallocate associated :class:`DequantizedKVCacheBuffers` buffers
             # as well. They may be shared by several entries in `caches`, but
@@ -648,6 +652,8 @@ def get_grace_period(cache: KVCache) -> int:
     of certain KV caches.
 
     """
+    from keys_values.kvcache.attn_weights import AttnWeightsKVCache
+
     if isinstance(cache, GenericKVCache):
         return getattr(cache.policy, "grace_period", 0)
     elif isinstance(cache, AttnWeightsKVCache):
