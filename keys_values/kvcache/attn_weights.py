@@ -203,120 +203,6 @@ class AttnWeightsReplayLog(DefaultKVCacheReplayLog):
         return torch.cat(parts, dim=-1)
 
 
-@dataclass(frozen=True)
-class UpdateTokenPositionsGracePeriod:
-    positions: torch.Tensor
-    num1: int
-    prefix: int
-
-
-def update_token_positions(
-    token_positions: torch.Tensor,
-    input_pos: int,
-    num: int,
-    batch_size: int,
-    index: Optional[torch.Tensor],
-    grace_period: int = 0,
-    next_grace_pos: Optional[int] = None,
-) -> Optional[UpdateTokenPositionsGracePeriod]:
-    """
-    `token_positions` of shape `(bs, n_query_groups, cache_length)`
-    contains token positions for each slot. If `batch_size < bs`,
-    only the leading rows are used. It is updated here with new token positions
-    `input_pos` to `input_pos + num - 1`.
-
-    If `input_pos < cache_length`, must have `input_pos + num <=
-    cache_length`. In this case, slot positions are just token positions.
-    Otherwise, `index` must be given, with semantics as in
-    :class:`AttnWeightsKVCache`. Afterwards, `input_pos` should be
-    increased by `num`.
-
-    """
-    assert token_positions.ndim == 3
-    tp_is_1d = is_index_1d(token_positions)
-    bs, n_query_groups, cache_length = token_positions.shape
-    assert 1 <= batch_size <= bs
-    assert num >= 1 and input_pos >= 0
-    assert cache_length >= 1
-    cache_full = input_pos >= cache_length
-    assert cache_full or input_pos + num <= cache_length
-    assert grace_period >= 0
-    device = token_positions.device
-    dtype = token_positions.dtype
-    arange_kwargs = dict(dtype=dtype, device=device)
-    result = None
-    if not cache_full:
-        start = input_pos
-        end = input_pos + num
-        new_tps = torch.arange(start, end, **arange_kwargs)
-        if tp_is_1d:
-            # Note: We keep `token_positions` 1D even if `batch_size < bs`
-            token_positions[0, 0, start:end] = new_tps
-        else:
-            token_positions[:batch_size, :, start:end] = new_tps.view(1, 1, -1)
-    else:
-        assert index is not None
-        index = index.to(device)
-        shape = (batch_size, n_query_groups, num)
-        assert index.shape == shape, (index.shape, shape)
-        index_is_1d = is_index_1d(index)
-        if tp_is_1d and not index_is_1d:
-            raise ValueError(
-                "token_positions is essentially 1D, but index is not. Resize token_positions to 3D before calling this function."
-            )
-        if grace_period > 0:
-            assert next_grace_pos is not None
-            # Grace period, and the cache buffer is already full:
-            # We need to copy
-            num2 = min(num, grace_period)
-            num1 = num - num2  # num1 == 0 <-> num <= grace_period
-            prefix = cache_length - grace_period
-            # `positions` of length `num2`, possibly wrap-around
-            positions = positions_wrap_around(
-                num=num2,
-                current=next_grace_pos,
-                start=prefix,
-                end=cache_length,
-                batch_size=batch_size,
-                n_query_groups=n_query_groups,
-                device=device,
-                return_tensor=True,
-                dtype=dtype,
-            )
-            # Update token_pos
-            new_pos = torch.arange(
-                input_pos + num1,
-                input_pos + num,
-                **arange_kwargs,
-            )
-            pos_flat = positions[0, 0, :]
-            if tp_is_1d:
-                # Note: We keep `token_positions` 1D even if `batch_size < bs`
-                token_positions[0, 0, pos_flat] = new_pos
-            else:
-                token_positions[:batch_size, :, pos_flat] = new_pos.view(1, 1, -1)
-            start_token_pos = input_pos - grace_period
-            result = UpdateTokenPositionsGracePeriod(
-                positions=positions,
-                num1=num1,
-                prefix=prefix,
-            )
-        else:
-            start_token_pos = input_pos
-
-        new_tps = torch.arange(start_token_pos, start_token_pos + num, **arange_kwargs)
-        if tp_is_1d and index_is_1d:
-            # Note: We keep `token_positions` 1D even if `batch_size < bs`
-            token_positions[0, 0, index[0, 0, :]] = new_tps
-        else:
-            token_positions[:batch_size, ...].scatter_(
-                -1,
-                index,
-                index_to_3d(new_tps, batch_size, n_query_groups),
-            )
-    return result
-
-
 DEFAULT_REPLAY_LOG_BLOCKSIZE = 1024
 
 DEFAULT_KEEP_INITIAL_FRACTION = 0.05
@@ -395,7 +281,6 @@ class AttnWeightsKVCache(KVCacheWithBuffers):
     If this is set, it must be a list. Then, `index` used in
     :meth:`_forward_internal` are appended there. In this case, we sort the
     index in :meth:`_update` if `max_chunk_size` is given.
-
     """
 
     def __init__(

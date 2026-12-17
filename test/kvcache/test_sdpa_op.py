@@ -35,7 +35,7 @@ from keys_values.attention.sdpa_op import (
     cat_on_buffers,
     scatter_on_buffers,
 )
-from keys_values.kvcache.attn_weights import update_token_positions
+from keys_values.kvcache.new.attn_weights import update_token_positions
 from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.gradient.accumulate import copy_requires_grad
 from keys_values.kvcache.new import GenericKVCache
@@ -466,8 +466,13 @@ def test_gradient_new_and_old_spda(
             )
         else:
             # Scatter case
-            # TODO!!
-            index = replay_log.extract_index(next_token_pos, num, **index_kwargs)
+            index = replay_log[token_chunk_pos].positions
+            assert index is not None
+            if index.shape[-1] > num:
+                positions = index[0, 0, num:]
+                index = index[..., :num]
+            else:
+                positions = None
             token_positions = entry.cache_token_pos.clone()
             # Note: `token_positions` is updated here. This is also used in
             # way 2 below
@@ -481,9 +486,10 @@ def test_gradient_new_and_old_spda(
                 next_grace_pos=next_grace_pos,
             )
             if update_result is not None:
-                positions = update_result.positions[0, 0, :]
+                assert positions is not None
+                assert (positions == update_result.positions[0, 0, :]).all().item()
             else:
-                positions = None
+                assert positions is None
             attn_outputs1, cache_keys_after1, cache_values_after1 = (
                 KVCacheScatterUpdateAndSDPAFunction.apply(
                     query1,

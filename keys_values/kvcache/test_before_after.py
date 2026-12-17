@@ -62,9 +62,9 @@ class ForwardInput:
         if input_pos > 0:
             k_and_v = kv_buffers.get_keys_values()
             kwargs = dict(
-                cache_keys=k_and_v.keys(),
-                cache_values=k_and_v.values(),
-                cache_token_pos=extract_token_pos(cache),
+                cache_keys=k_and_v.keys().clone(),
+                cache_values=k_and_v.values().clone(),
+                cache_token_pos=extract_token_pos(cache).clone(),
             )
         else:
             kwargs = dict(

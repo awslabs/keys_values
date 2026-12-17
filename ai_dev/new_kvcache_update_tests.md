@@ -1609,3 +1609,81 @@ What is wrong?
 **What was wrong:** My previous fix used `_set_replay_log()`, which does two things: stores the replay log *and* replays all entries through the policy via `_setup_for_replay`. That replay updated `token_pos` (and other state) on `gpt_model_old`'s new cache, but left the old cache untouched — breaking the shadow state comparison.
 
 **Why direct assignment works:** `clone_for_replay(0)` only needs `_replay_log` to be non-empty and `_replay_log_status == "record"`. It immediately calls `self.clone(copy_replay_log=False)` to get a fresh copy, then runs `_setup_for_replay` on *that* fresh clone. So the original policy's state never needs to be advanced — just the log reference.
+
+
+## Follow-up:
+
+Please have a look at `test/kvcache/test_sdpa_op.py`. Some cases are failing. Can
+you fix this?
+
+* These tests used to work with old KV cache code
+* I refactored many things, see `keys_values/kvcache/new`, and also
+  refactored `keys_values/kvache/test_before_after.py`, but must have missed
+  something
+* You can run tests using the venv at `~/virtenvs/keysvals`
+
+I get this when running `pytest test/kvcache/test_sdpa_op.py`:
+```
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[h2o-cache_kwargs0-512-tokens_per_chunk0-chunks_per_cell0-device0] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[h2o-cache_kwargs1-504-tokens_per_chunk1-chunks_per_cell1-device1] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[h2o-cache_kwargs2-512-tokens_per_chunk2-chunks_per_cell2-device2] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[h2o-cache_kwargs3-512-tokens_per_chunk3-chunks_per_cell3-device3] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[qh2o-cache_kwargs4-512-tokens_per_chunk4-chunks_per_cell4-device4] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[qh2o-cache_kwargs5-504-tokens_per_chunk5-chunks_per_cell5-device5] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[qh2o-cache_kwargs6-512-tokens_per_chunk6-chunks_per_cell6-device6] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[qh2o-cache_kwargs7-512-tokens_per_chunk7-chunks_per_cell7-device7] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[h2o-cache_kwargs8-512-tokens_per_chunk8-chunks_per_cell8-device8] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[h2o-cache_kwargs9-504-tokens_per_chunk9-chunks_per_cell9-device9] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[h2o-cache_kwargs10-512-tokens_per_chunk10-chunks_per_cell10-device10] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[h2o-cache_kwargs11-512-tokens_per_chunk11-chunks_per_cell11-device11] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[qh2o-cache_kwargs12-512-tokens_per_chunk12-chunks_per_cell12-device12] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[qh2o-cache_kwargs13-504-tokens_per_chunk13-chunks_per_cell13-device13] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[qh2o-cache_kwargs14-512-tokens_per_chunk14-chunks_per_cell14-device14] - AssertionError: Tensor-likes are not close!
+FAILED test/kvcache/test_sdpa_op.py::test_gradient_new_and_old_spda[qh2o-cache_kwargs15-512-tokens_per_chunk15-chunks_per_cell15-device15] - AssertionError: Tensor-likes are not close!
+```
+
+Output for one failed case:
+```
+            if not is_prefill:
+                grads2["key_buffer"] = key_buffer2.grad
+                grads2["value_buffer"] = value_buffer2.grad
+            gradients["pytorch"] = grads2
+            # Compare gradients
+            for name in gradients["sdpa_op"].keys():
+                print(f"Compare grad[{name}]")
+>               torch.testing.assert_close(
+                    gradients["sdpa_op"][name],
+                    gradients["pytorch"][name],
+                )
+E               AssertionError: Tensor-likes are not close!
+E
+E               Mismatched elements: 20404 / 20480 (99.6%)
+E               Greatest absolute difference: 0.013985390774905682 at index (3, 3, 7, 52) (up to 1e-05 allowed)
+E               Greatest relative difference: 2806.83447265625 at index (1, 7, 2, 23) (up to 1.3e-06 allowed)
+
+test/kvcache/test_sdpa_op.py:577: AssertionError
+--------------------------------------------------------------------- Captured stdout call ----------------------------------------------------------------------
+cache_name=qh2o, cache_kwargs={'grace_period': 12, 'replay_log_blocksize': 64}
+cache_length=512
+tokens_per_chunk=[384, 128, 8, 16, 4, 24, 4, 4, 16, 8]
+chunks_per_cell=[2, 3, 2, 3]
+
+Forward inference pass, recording KV cache calls
+input_pos=0, num=384, is_prefill=True, is_cat=True
+Compare grad[query]
+Compare grad[key]
+Compare grad[value]
+input_pos=384, num=128, is_prefill=False, is_cat=True
+Compare grad[query]
+Compare grad[key]
+Compare grad[value]
+Compare grad[key_buffer]
+Compare grad[value_buffer]
+input_pos=512, num=8, is_prefill=False, is_cat=False
+Compare grad[query]
+```
+
+
+## Answer:
+
+All 37 tests pass. The root cause was in `ForwardInput.from_inputs` in `test_before_after.py` — the cache buffers and `token_pos` were captured without cloning, so by gradient computation time they had been mutated to their final post-inference state. The fix clones all three tensors (`cache_keys`, `cache_values`, `cache_token_pos`) at capture time, matching the original code at `e3c8572`.

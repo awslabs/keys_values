@@ -31,10 +31,7 @@ from keys_values.attention.sdpa_op import (
     cat_on_buffers,
 )
 from keys_values.attention.sdpa_wrapper import ReorderAnnotationCallback
-from keys_values.kvcache.attn_weights import (
-    update_token_positions,
-    UpdateTokenPositionsGracePeriod,
-)
+from keys_values.kvcache.new.attn_weights import UpdateTokenPositionsGracePeriod, update_token_positions
 from keys_values.kvcache.base import DefaultKVCache, KVCacheReplayLog
 from keys_values.kvcache.gradient.autograd_hooks import Annotations
 from keys_values.kvcache.gradient.annotation import (
