@@ -71,7 +71,7 @@ from typing import Iterator, List, Optional, Tuple
 import torch
 from torch.profiler import record_function
 
-from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
+from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.kvcache.tentative import TentativeKVCacheUpdates
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT

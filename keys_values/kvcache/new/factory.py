@@ -37,11 +37,8 @@ from keys_values.kvcache.new import (
     QuantizedVLengthH2OKVCachePolicy,
     H2OOriginalKVCachePolicy,
 )
+from keys_values.kvcache.new.qh2o import DEFAULT_COMBINATION_CONSTANT, DEFAULT_SCRATCH_BLOCKSIZE
 from keys_values.kvcache.offloading import KVCacheOffloader
-from keys_values.kvcache.qh2o import (
-    DEFAULT_COMBINATION_CONSTANT,
-    DEFAULT_SCRATCH_BLOCKSIZE,
-)
 from keys_values.kvcache.quant_buffers import (
     get_quant_kwargs,
     create_quantized_kv_buffers,

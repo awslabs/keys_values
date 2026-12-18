@@ -16,14 +16,13 @@ from typing import Tuple, Dict, Any, List, Optional
 import torch
 
 from keys_values.config import Config
-from keys_values.kvcache.h2o import VLengthInstantScoreMixin
-from keys_values.kvcache.qh2o import (
-    DEFAULT_COMBINATION_CONSTANT,
-    DEFAULT_SCRATCH_BLOCKSIZE,
-)
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
 from keys_values.kvcache.new.basics import KVCachePolicy
-from keys_values.kvcache.new.h2o import H2OKVCachePolicy
+from keys_values.kvcache.new.h2o import H2OKVCachePolicy, VLengthInstantScoreMixin
+
+DEFAULT_COMBINATION_CONSTANT = 0.5
+
+DEFAULT_SCRATCH_BLOCKSIZE = 1024
 
 
 class QuantizedH2OKVCachePolicy(H2OKVCachePolicy):

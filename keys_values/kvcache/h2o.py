@@ -14,7 +14,6 @@
 from typing import Optional, Tuple, Dict, List, Any, Union
 
 import torch
-from torch.linalg import vector_norm
 
 from keys_values.config import Config
 
@@ -28,6 +27,10 @@ from keys_values.kvcache.basics import (
     KVCacheWithBuffersState,
 )
 from keys_values.kvcache.buffers import KVCacheBuffers
+from keys_values.kvcache.new.h2o import (
+    VLengthInstantScoreMixin,
+    REMOVE_ARG_NAMES,
+)
 from keys_values.utils import bits_for_torch_dtype, bitsize_of
 
 
@@ -361,81 +364,6 @@ class H2OKVCache(AttnWeightsKVCache):
             self.scores.copy_(cache_state.scores)
 
 
-class VLengthInstantScoreMixin:
-    """
-    Same as H2O in :class:`H2OKVCache`, but the instantaneous score is
-    modified to take the length of V vectors into account.
-
-    """
-
-    def get_v_norm(self) -> torch.Tensor:
-        """
-        Returns:
-            Norms of V along final dimension, shape
-            `(batch_size, n_query_heads, current_length)`, dtype`torch.float32`.
-
-        """
-        raise NotImplementedError()
-
-    @classmethod
-    def get_name_v_norm(cls) -> str:
-        raise NotImplementedError()
-
-    @property
-    def batch_size(self) -> int:
-        raise NotImplementedError()
-
-    @property
-    def next_positions(self) -> torch.Tensor:
-        raise NotImplementedError()
-
-    def _instantaneous_score(
-        self,
-        attn_weights: torch.Tensor,
-        query_length: int,
-    ) -> torch.Tensor:
-        """
-        The score is the attention weight times the v vector norm, normalized
-        to sum to 1 over the cache length dimension, then multiplied by
-        `query_length`.
-
-        NOTE: If we obtained the attention weights NOT summed over the query
-        axis, we could first normalize to sum to 1 over the cache length
-        dimension, then sum over the query axis, which may be a better score.
-        But we do not obtain the full attention weights (would be a huge
-        tensor).
-
-        """
-        scores = self.get_v_norm() * attn_weights
-        return (scores / scores.sum(dim=-1, keepdim=True)) * query_length
-
-    def _initial_scores_in_forward(
-        self,
-        key: torch.Tensor,
-        value: torch.Tensor,
-    ) -> Dict[str, torch.Tensor]:
-        return {
-            self.get_name_v_norm(): vector_norm(
-                value[: self.batch_size],
-                dim=-1,
-                dtype=torch.float32,
-            )
-        }
-
-    def _initial_scores_in_prefill(
-        self,
-        key: torch.Tensor,
-        value: torch.Tensor,
-    ):
-        v_norm_buffer = self.get_v_norm()
-        vector_norm(
-            value[: self.batch_size],
-            dim=-1,
-            dtype=torch.float32,
-            out=v_norm_buffer,
-        )
-
-
 class VLengthH2OKVCacheState(H2OKVCacheState):
     def __init__(
         self,
@@ -659,15 +587,6 @@ class VLengthH2OKVCache(H2OKVCache, VLengthInstantScoreMixin):
                     f"type(cache_state) = {type(cache_state)}, must be VLengthH2OKVCacheState"
                 )
             self.v_norm.copy_(cache_state.v_norm)
-
-
-REMOVE_ARG_NAMES = (
-    "grace_period",
-    "replay_log_blocksize",
-    "detach_attn_weights",
-    "keep_initial_fraction",
-    "max_chunk_size",
-)
 
 
 class H2OOriginalKVCacheState(AttnWeightsKVCacheState):
