@@ -235,6 +235,16 @@ def build_parser() -> argparse.ArgumentParser:
         "the batch size, so 1 or 2 divides the gradient-phase peak by G or "
         "G/2. Exact: gradients and loss equal the single-pass ones.",
     )
+    p.add_argument(
+        "--rollout-is-cap",
+        type=float,
+        default=None,
+        help="Truncated importance sampling against the rollout policy: "
+        "weight each token's loss by min(pi_train / pi_rollout, CAP). With an "
+        "evicting cache the rollout (eviction per token) and the gradient "
+        "pass (eviction per chunk) see different caches. Default: off. The "
+        "mismatch (rollout_logp_abs_gap, rollout_kl) is logged either way.",
+    )
     p.add_argument("--backward-tmp-gb", type=float, default=0.0)
     p.add_argument(
         "--dense-baseline",
@@ -574,6 +584,7 @@ def main() -> None:
                     backward_tmp_gb=args.backward_tmp_gb,
                     dense_baseline=args.dense_baseline,
                     grad_micro_batch=args.grad_micro_batch,
+                    rollout_is_cap=args.rollout_is_cap,
                     train_cache_kwargs=train_cache_kwargs,
                     inference=rollout_inference,
                 )
@@ -617,6 +628,11 @@ def main() -> None:
         )
         if "grad_peak_device_mib" in entry:
             msg += f" | dev peak {entry['grad_peak_device_mib'] / 1024:.1f}G"
+        if "rollout_logp_abs_gap" in entry:
+            msg += (
+                f" | rollout gap {entry['rollout_logp_abs_gap']:.4f}"
+                f" kl {entry['rollout_kl']:.4f}"
+            )
         if "grad_sdpa_mode" in entry:
             # SDPA mode of the gradient cells (flexattention / qpadded-pytorch)
             msg += f" | grad {entry['grad_sdpa_mode']}"

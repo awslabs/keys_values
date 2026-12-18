@@ -32,7 +32,22 @@ is::
     clipped_t     = clip(ratio_t, 1 - eps_low, 1 + eps_high) * A
     loss_t        = -min(unclipped_t, clipped_t)
 
-where ``A`` is the per-sequence (group-relative) advantage. The head model
+where ``A`` is the per-sequence (group-relative) advantage.
+
+Rollout/trainer mismatch. ``old_logp`` defaults to the detached log-prob of
+the gradient pass itself, so the ratio is 1. With an evicting KV cache that
+is not the sampling policy: the rollout evicts after every decoded token,
+the gradient pass after every ``chunk_size`` chunk, so the two see different
+caches. Given the log-probs recorded during sampling (``rollout_logps`` in
+:meth:`GRPOLossHeadModel.set_batch`), the head measures this gap and, with
+``rollout_is_cap``, corrects it by truncated importance sampling
+(TIS; Yao et al., 2025, "Your Efficient RL Framework Secretly Brings You
+Off-Policy RL Training")::
+
+    w_t     = min(exp(policy_logp_t - rollout_logp_t), C)   (detached)
+    loss_t  = w_t * (-min(unclipped_t, clipped_t))
+
+The head model
 accumulates the summed loss over completion tokens; normalization is handled
 by :meth:`num_target_entries` (group-mean token count, the default) or inside
 :meth:`forward` (``per_sequence_norm=True``: each sequence divided by its own
@@ -41,7 +56,7 @@ token count, so a long rollout does not outweigh a short one).
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Dict, Optional
 
 import torch
 import torch.nn.functional as F
@@ -80,6 +95,13 @@ class GRPOLossHeadModel(HeadModel):
         :meth:`num_target_entries` returns ones so the downstream
         normalization is a no-op. Every sequence then contributes equal
         gradient mass regardless of its length (TRL ``loss_type="grpo"``).
+    rollout_is_cap : float | None
+        ``None`` (default): no correction, the loss is unchanged. A value
+        ``C >= 1``: multiply every per-token loss by the detached truncated
+        importance weight ``min(pi_train / pi_rollout, C)`` of the sampled
+        token, where ``pi_rollout`` comes from the ``rollout_logps`` given to
+        :meth:`set_batch` (no weight without them). The mismatch statistics
+        (:meth:`rollout_stats`) are collected in both cases.
     """
 
     NAME = "grpo_loss"
@@ -91,8 +113,12 @@ class GRPOLossHeadModel(HeadModel):
         epsilon_high: float = 0.2,
         temperature: float = 1.0,
         per_sequence_norm: bool = False,
+        rollout_is_cap: Optional[float] = None,
     ):
         super().__init__()
+        if rollout_is_cap is not None and not rollout_is_cap >= 1.0:
+            raise ValueError(f"rollout_is_cap={rollout_is_cap}, must be >= 1")
+        self.rollout_is_cap = rollout_is_cap
         self._vocab_size = config.padded_vocab_size
         self.epsilon_low = epsilon_low
         self.epsilon_high = epsilon_high
@@ -107,6 +133,10 @@ class GRPOLossHeadModel(HeadModel):
         self._old_logps: Optional[torch.Tensor] = None
         self._advantages: Optional[torch.Tensor] = None
         self._mask: Optional[torch.Tensor] = None
+        self._rollout_logps: Optional[torch.Tensor] = None
+        # Sums over masked completion tokens: count, |log w|, w - 1 - log w,
+        # number of tokens with w > rollout_is_cap. See `rollout_stats`.
+        self._rollout_sums: Optional[torch.Tensor] = None
         self._offset = 0
 
     def set_batch(
@@ -114,6 +144,7 @@ class GRPOLossHeadModel(HeadModel):
         advantages: torch.Tensor,
         old_logps: Optional[torch.Tensor] = None,
         mask: Optional[torch.Tensor] = None,
+        rollout_logps: Optional[torch.Tensor] = None,
     ):
         """Provide per-sequence advantages and (optionally) old log-probs.
 
@@ -135,10 +166,76 @@ class GRPOLossHeadModel(HeadModel):
             stop. Masked positions contribute neither to the loss nor to the
             per-sequence token count used for normalization. If ``None``, every
             position counts.
+        rollout_logps : torch.Tensor | None
+            Shape ``(batch_size, completion_length)``. Log-probs of the
+            sampled tokens recorded during the rollout (same temperature, full
+            softmax). Used only for the rollout/trainer mismatch: statistics
+            and, with ``rollout_is_cap``, the importance weight. Unlike
+            ``old_logps`` they do not enter the PPO ratio.
         """
         self._advantages = advantages
         self._old_logps = old_logps
         self._mask = mask
+        self._rollout_logps = rollout_logps
+
+    def reset_rollout_stats(self):
+        """Clear the statistics accumulated by :meth:`forward`."""
+        self._rollout_sums = None
+
+    def rollout_stats(self) -> Dict[str, float]:
+        """Rollout/trainer mismatch over the completion tokens seen by
+        :meth:`forward` since the last :meth:`reset_rollout_stats`, with
+        ``log w = policy_logp - rollout_logp`` per sampled token:
+
+        * ``rollout_logp_abs_gap``: mean ``|log w|``.
+        * ``rollout_kl``: mean ``w - 1 - log w``, an unbiased estimate of
+          ``KL(pi_rollout || pi_train)`` (tokens are sampled from the rollout).
+        * ``rollout_is_capped_frac``: fraction of tokens with
+          ``w > rollout_is_cap`` (only if the cap is set).
+
+        Empty if no ``rollout_logps`` were given."""
+        if self._rollout_sums is None:
+            return {}
+        count, abs_gap, kl, capped = self._rollout_sums.tolist()
+        count = max(count, 1.0)
+        out = {"rollout_logp_abs_gap": abs_gap / count, "rollout_kl": kl / count}
+        if self.rollout_is_cap is not None:
+            out["rollout_is_capped_frac"] = capped / count
+        return out
+
+    def _rollout_weight(
+        self,
+        policy_logp: torch.Tensor,
+        start: int,
+        num: int,
+        mask: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """Accumulates the mismatch statistics of this chunk, returns the
+        truncated importance weight (``None`` if there is no correction)."""
+        if self._rollout_logps is None:
+            return None
+        rollout_logp = self._rollout_logps[:, start : start + num].to(
+            device=policy_logp.device, dtype=torch.float32
+        )
+        with torch.no_grad():
+            log_w = policy_logp.detach() - rollout_logp
+            w = torch.exp(log_w)
+            m = torch.ones_like(w) if mask is None else mask.to(torch.float32)
+            capped = (
+                torch.zeros((), device=w.device)
+                if self.rollout_is_cap is None
+                else ((w > self.rollout_is_cap).float() * m).sum()
+            )
+            sums = torch.stack(
+                [m.sum(), (log_w.abs() * m).sum(), ((w - 1 - log_w) * m).sum(), capped]
+            )
+        if self._rollout_sums is None:
+            self._rollout_sums = sums
+        else:
+            self._rollout_sums = self._rollout_sums + sums.to(self._rollout_sums.device)
+        if self.rollout_is_cap is None:
+            return None
+        return w.clamp(max=self.rollout_is_cap)
 
     def needs_logits(self) -> bool:
         return True
@@ -180,6 +277,12 @@ class GRPOLossHeadModel(HeadModel):
         ).squeeze(-1)
 
         start = self._offset
+        mask = (
+            None
+            if self._mask is None
+            else self._mask[:, start : start + num].to(policy_logp.device)
+        )
+        rollout_w = self._rollout_weight(policy_logp, start, num, mask)
         if self._old_logps is None:
             # Single-epoch GRPO: old policy == current policy, so the ratio is
             # exactly 1. Using the detached current log-prob keeps this exact
@@ -197,8 +300,9 @@ class GRPOLossHeadModel(HeadModel):
             * advantages
         )
         per_token_loss = -torch.min(unclipped, clipped)
-        if self._mask is not None:
-            mask = self._mask[:, start : start + num].to(per_token_loss.device)
+        if rollout_w is not None:
+            per_token_loss = per_token_loss * rollout_w
+        if mask is not None:
             per_token_loss = per_token_loss * mask
             if self.per_sequence_norm:
                 # Divide by this sequence's own valid token count (full
@@ -242,4 +346,5 @@ class GRPOLossHeadModel(HeadModel):
             epsilon_high=self.epsilon_high,
             temperature=self.temperature,
             per_sequence_norm=self.per_sequence_norm,
+            rollout_is_cap=self.rollout_is_cap,
         )

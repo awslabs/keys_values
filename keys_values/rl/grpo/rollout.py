@@ -55,7 +55,10 @@ def sampled_token_logprobs(
     Returns:
         Log-probs, shape ``(batch_size,)``.
     """
-    logits = logits_stack[:, -1, :]  # (batch_size, vocab_size)
+    # fp32 like the loss head (bf16 loses precision in the log-sum-exp over a
+    # large vocabulary), so the two log-probs differ only where the model's
+    # logits do: that difference is the rollout/trainer mismatch.
+    logits = logits_stack[:, -1, :].float()  # (batch_size, vocab_size)
     temps = torch.tensor(
         [max(float(sa.get("temperature", 1.0)), 1e-5) for sa in sample_args_list],
         device=logits.device,
