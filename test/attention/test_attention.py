@@ -794,9 +794,7 @@ def test_attention_in_blocks(
             )
 
 
-def _compare_mhas(
-    caches1: List[KVCache], caches2: List[KVCache], prefix: str
-):
+def _compare_mhas(caches1: List[KVCache], caches2: List[KVCache], prefix: str):
     for block_idx, (cache1, cache2) in enumerate(zip(caches1, caches2)):
         mha1 = extract_mha(cache1)
         mha2 = extract_mha(cache2)

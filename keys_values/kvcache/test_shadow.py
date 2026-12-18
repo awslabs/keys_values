@@ -117,7 +117,11 @@ def _run_and_compare(
     do_compare: bool = True,
 ) -> Any:
     old_result, new_result = _run_both(
-        old_cache, new_cache, name, args, kwargs,
+        old_cache,
+        new_cache,
+        name,
+        args,
+        kwargs,
     )
     if do_compare:
         old_no_tuple = not isinstance(old_result, tuple)
@@ -698,12 +702,20 @@ def compare_replay_logs(
         _prefix = prefix + ": "
     else:
         _prefix = ""
-    assert len_old == len_new, _prefix + f"len(log_old) = {len_old}, len(log_new) = {len_new}"
+    assert len_old == len_new, (
+        _prefix + f"len(log_old) = {len_old}, len(log_new) = {len_new}"
+    )
     num_old = len(log_old.token_chunks)
     num_new = log_new.num_chunks
-    assert num_old == num_new, _prefix + f"num_chunks(log_old) = {num_old}, num_chunks(log_new) = {num_new}"
-    for i, (c_old, c_new) in enumerate(zip(log_old.token_chunks, [e.token_idx for e in log_new.entries])):
-        assert (c_old == c_new).all().item(), _prefix + f"chunk {i}: log_old = {c_old}, log_new = {c_new}"
+    assert num_old == num_new, (
+        _prefix + f"num_chunks(log_old) = {num_old}, num_chunks(log_new) = {num_new}"
+    )
+    for i, (c_old, c_new) in enumerate(
+        zip(log_old.token_chunks, [e.token_idx for e in log_new.entries])
+    ):
+        assert (c_old == c_new).all().item(), (
+            _prefix + f"chunk {i}: log_old = {c_old}, log_new = {c_new}"
+        )
     # Compare log_old.extract_index with log_new positions entries
     _compare_slot_positions(log_old, log_new, _prefix)
 
@@ -721,7 +733,10 @@ def _compare_slot_positions(
     while chunk_idx < log_new.num_chunks:
         num = log_new[chunk_idx].token_idx.shape[-1]
         positions = log_new[chunk_idx].positions
-        assert positions is not None, prefix + f"chunk_idx={chunk_idx}, input_pos={input_pos}: log_new[chunk_idx].positions is None"
+        assert positions is not None, (
+            prefix
+            + f"chunk_idx={chunk_idx}, input_pos={input_pos}: log_new[chunk_idx].positions is None"
+        )
         if isinstance(positions, list):
             positions = torch.cat([x[0] for x in positions], dim=-1)
         # Special case: `positions.shape[-1] > num`

@@ -25,7 +25,8 @@ from keys_values.kvcache.utils import PositionsType, positions_wrap_around
 from keys_values.utils import (
     index_to_3d,
     bits_for_torch_dtype,
-    bitsize_of, is_index_1d,
+    bitsize_of,
+    is_index_1d,
 )
 
 DEFAULT_KEEP_INITIAL_FRACTION = 0.05

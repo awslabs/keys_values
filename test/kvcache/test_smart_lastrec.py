@@ -37,7 +37,9 @@ from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.buffers import KVCacheBuffersParams, DefaultKVCacheBuffers
 from keys_values.kvcache.new.basics import GenericKVCache
 from keys_values.kvcache.new.driver import KVCacheDriverWithBuffers
-from keys_values.kvcache.new.smart_lastrec import SmartInitialLastRecentlyInsertedKVCachePolicy
+from keys_values.kvcache.new.smart_lastrec import (
+    SmartInitialLastRecentlyInsertedKVCachePolicy,
+)
 from keys_values.kvcache.test_utils import random_keys_values, random_tensor
 from keys_values.kvcache.test_utils_advanced import (
     load_tokenizer,

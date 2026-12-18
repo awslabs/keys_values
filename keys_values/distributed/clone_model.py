@@ -62,9 +62,7 @@ def clone_model_shard_via_flat_vectors(
             ret2 = (None, None)
     start, end = ret2
     kv_caches = model.get_kv_caches()
-    if any(
-        c is not None and has_allocated_kv_cache_buffers(c) for c in kv_caches
-    ):
+    if any(c is not None and has_allocated_kv_cache_buffers(c) for c in kv_caches):
         raise ValueError(
             "KV caches must have buffers deallocated. Use `deallocate_kv_cache_buffers_of_model`"
         )

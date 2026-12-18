@@ -28,7 +28,9 @@ from keys_values.kvcache.new.factory import extract_buffers
 def extract_token_pos(cache: GenericKVCache) -> torch.Tensor:
     policy = cache.policy
     if not isinstance(policy, AttnWeightsKVCachePolicy):
-        raise NotImplementedError("Only for caches with AttnWeightsKVCachePolicy policy")
+        raise NotImplementedError(
+            "Only for caches with AttnWeightsKVCachePolicy policy"
+        )
     return policy.token_pos
 
 
@@ -200,7 +202,9 @@ class TestLogInputsKVCacheMixin:
 
     def call_after_forward(self, attn_outputs: torch.Tensor):
         if hasattr(self, "_inputs"):
-            k_and_v = extract_buffers(self._get_self()).get_keys_values()  # just for shape
+            k_and_v = extract_buffers(
+                self._get_self()
+            ).get_keys_values()  # just for shape
             entry = replace(
                 self._entry,
                 attn_outputs_shape=tuple(attn_outputs.shape),
@@ -338,7 +342,9 @@ class TestBeforeAfterKVCacheMixin:
             token_idx=token_idx,
         )
         if self._debug_mode is not None:
-            next_positions = self._get_self().policy.next_positions(num=token_idx.shape[-1])
+            next_positions = self._get_self().policy.next_positions(
+                num=token_idx.shape[-1]
+            )
             if self._debug_mode == "store":
                 # Collect inputs for record to be written
                 self._current_record = {
@@ -442,7 +448,9 @@ class TestBeforeAfterKVCache(GenericKVCache, TestBeforeAfterKVCacheMixin):
     ):
         # Taken from https://stackoverflow.com/questions/394770/override-a-method-at-instance-level
         methType = type(policy.pass_attn_weights)
-        policy.pass_attn_weights = methType(_new_pass_attn_weights, policy, AttnWeightsKVCachePolicy)
+        policy.pass_attn_weights = methType(
+            _new_pass_attn_weights, policy, AttnWeightsKVCachePolicy
+        )
         super().__init__(policy, driver)
 
     def _get_self(self) -> GenericKVCache:

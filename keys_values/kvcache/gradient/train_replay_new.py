@@ -15,7 +15,6 @@ from dataclasses import replace
 from typing import Optional, Tuple, Dict, Any
 
 import torch
-from pandas.core.dtypes.inference import is_re
 
 from keys_values.attention.base import (
     MultiHeadSelfAttention,

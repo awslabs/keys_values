@@ -363,7 +363,9 @@ def test_gradient_new_and_old_spda(
         block_idx=0,
         **cache_kwargs,
     )
-    assert isinstance(_kv_cache, GenericKVCache), "Test does not work with old KV cache code"
+    assert isinstance(
+        _kv_cache, GenericKVCache
+    ), "Test does not work with old KV cache code"
     kv_cache = TestLogInputsKVCache(
         policy=_kv_cache.policy,
         driver=_kv_cache.driver,

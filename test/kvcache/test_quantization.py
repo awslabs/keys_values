@@ -688,7 +688,8 @@ def compare_buffers(
 
 
 def check_same_events(
-    cache1: KVCache, caches2: List[KVCache],
+    cache1: KVCache,
+    caches2: List[KVCache],
 ):
     events_all = [str(x) for x in extract_buffers(cache1).dequant_buffers.debug_events]
     _events_all = set(events_all)

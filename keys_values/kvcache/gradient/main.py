@@ -1062,9 +1062,7 @@ class LongContextGradientModel(LongContextInferenceModel):
                 gpt_model_old.get_kv_caches(), gpt_model.get_kv_caches()
             ):
                 if orig_cache is not None and gpu_cache is not None:
-                    orig_cache.policy._set_replay_log(
-                        gpu_cache.policy.get_replay_log()
-                    )
+                    orig_cache.policy._set_replay_log(gpu_cache.policy.get_replay_log())
 
         deallocate_kv_cache_buffers_of_model(gpt_model)
         if self.offload_device is not None:

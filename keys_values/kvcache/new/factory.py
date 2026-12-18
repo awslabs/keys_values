@@ -21,7 +21,8 @@ from keys_values.constants import DEFAULT_PAD_ID
 from keys_values.kvcache.base import KVCache, KVCacheParams
 from keys_values.kvcache.buffers import (
     KVCacheBuffersParams,
-    DefaultKVCacheBuffers, KVCacheBuffers,
+    DefaultKVCacheBuffers,
+    KVCacheBuffers,
 )
 from keys_values.kvcache.consts import split_name, SUPPORTED_QUANTIZERS
 from keys_values.kvcache.new import (
@@ -476,7 +477,9 @@ class KVCacheFactory:
                 # Extra arguments going to the cache buffer
                 kwargs.update(quant_kwargs)
             total_sz, dct_sz = policy_type.size_estimate_apriori(params, **kwargs)
-            _total_sz, _dct_sz = KVCacheDriverWithBuffers.size_estimate_apriori(params, **kwargs)
+            _total_sz, _dct_sz = KVCacheDriverWithBuffers.size_estimate_apriori(
+                params, **kwargs
+            )
             total_sz += _total_sz
             dct_sz.update(_dct_sz)
             num_bits_total = total_sz * n_layers

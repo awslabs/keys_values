@@ -130,7 +130,17 @@ class GPT(nn.Module):
         for l_ix, kv_cache in enumerate(self.get_kv_caches()):
             if kv_cache is not None:
                 kv_cache.set_seq_length(value)
-                if not torch.compiler.is_compiling() and ((isinstance(kv_cache, GenericKVCache) and isinstance(kv_cache.policy, DenseKVCachePolicy)) or isinstance(kv_cache, DenseKVCache)) and kv_cache.cache_length < value:
+                if (
+                    not torch.compiler.is_compiling()
+                    and (
+                        (
+                            isinstance(kv_cache, GenericKVCache)
+                            and isinstance(kv_cache.policy, DenseKVCachePolicy)
+                        )
+                        or isinstance(kv_cache, DenseKVCache)
+                    )
+                    and kv_cache.cache_length < value
+                ):
                     print(
                         f"KV cache for layer {l_ix} too small: Call 'set_kv_caches(batch_size={kv_cache.max_batch_size}, max_seq_length={value}) before inference"
                     )
@@ -467,10 +477,7 @@ class GPT(nn.Module):
             # Remove KV caches before copy is created
             for l_ix, block in enumerate(self._get_layer_blocks()):
                 kv_cache = block.attn.kv_cache
-                if (
-                    kv_cache is not None
-                    and has_allocated_kv_cache_buffers(kv_cache)
-                ):
+                if kv_cache is not None and has_allocated_kv_cache_buffers(kv_cache):
                     raise ValueError(
                         f"KV cache of layer {l_ix} has buffers allocated. Deallocate buffers with `deallocate_kv_cache_buffers_of_model`"
                     )
@@ -849,7 +856,8 @@ class CausalSelfAttention(nn.Module):
         )
         self.kv_cache = GenericKVCache(
             policy=DenseKVCachePolicy(
-                config=self.config, cache_length=max_sequence_length,
+                config=self.config,
+                cache_length=max_sequence_length,
             ),
             driver=KVCacheDriverWithBuffers(
                 config=self.config,

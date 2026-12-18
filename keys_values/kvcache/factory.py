@@ -100,6 +100,7 @@ class KVCacheFactory:
       publication. Not recommended, only for comparisons
 
     """
+
     @staticmethod
     def create_single(
         name: str,

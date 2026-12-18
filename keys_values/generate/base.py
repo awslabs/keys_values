@@ -284,7 +284,9 @@ def _batched_generate_impl(
     return_logprobs: bool = False,
     input_pos: Optional[int] = None,
     generate_timer: Optional[SimpleTimer] = None,
-) -> Union[Iterator[torch.Tensor], Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
+) -> Union[
+    Iterator[torch.Tensor], Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+]:
     """
     Generates tokens for a batch of prompts. The prompts are given in one of
     two ways:
