@@ -47,6 +47,7 @@ from keys_values.kvcache.quant_buffers import (
     create_quantized_kv_buffers,
     QuantizedKVCacheBuffers,
     DequantizedKVCacheBuffers,
+    create_testing_kv_buffers,
 )
 from keys_values.model import GPT
 
@@ -157,8 +158,34 @@ def _extract_driver_kwargs(cache_kwargs: Dict[str, Any]) -> Dict[str, Any]:
 
 class KVCacheFactory:
     """
-    Replacement for :class:`keys_values.kvcache.KVCacheFactory`: we create KV
-    cache objects from `keys_values.kvcache.new`.
+    Factory for KV caches for a GPT model. Creates a list of :class:`KVCache`
+    objects, one for each layer of the model.
+
+    Supported caches have names in :const:`SUPPORTED_CACHES`. The postfix
+    determines the type of buffers:
+
+    - "default": Normal storage, no quantization
+    - "torch-quantized4": Default PyTorch 4-bit quantization
+    - "torch-quantized8": Default PyTorch 8-bit quantization
+    - "bnb-quantized4": Bitsandbytes 4-bit quantization (does not work for
+      every hardware)
+    - "bnb-quantized8": Bitsandbytes 8-bit quantization (does not work for
+      every hardware)
+
+    The prefix determines the type of cache:
+
+    - "dense": :class:`DenseKVCache`, store all KV tensors up to max size
+    - "lastrec": :class:`LastRecentlyInsertedKVCache`, store the last recently
+      inserted `cache_length` KV tensors
+    - "h2o": :class:`H2OKVCache`, use (improved) H2O criterion for eviction
+      decisions
+    - "h2o-vlen": Variant of H2O, which takes length of V vectors into account
+    - "qh2o": :class:`QuantizedH2OKVCache`, use (improved) q-H2O (or Q-Hitter)
+      criterion for eviction decisions. Only with quantized buffers
+    - "qh2o-vlen": Variant of q-H2O, which takes length of V vectors into
+      account. Only with quantized buffers
+    - "h2o-orig": :class:`H2OOriginalKVCache`. Corresponds to the original H2O
+      publication. Not recommended, only for comparisons
     """
 
     @staticmethod
@@ -172,6 +199,24 @@ class KVCacheFactory:
         dtype: Optional[torch.dtype] = None,
         cache_kwargs: Optional[Dict[str, Any]] = None,
     ) -> KVCache:
+        """
+        Args:
+            name: Determines cache and buffers type, must be in
+                :const:`SUPPORTED_CACHES`
+            config: Model configuration
+            max_batch_size: Maximum batch size for caches
+            cache_length: Number of slots in caches
+            block_idx: Index of block (or layer) in model
+            device: Device for cache objects. If not given, this is determined
+                with first usage
+            dtype: Data type for cache buffers (de-quantized). Must be given
+                for quantized buffers
+            cache_kwargs: Additional keyword arguments for cache creation
+
+        Returns:
+            KV cache object
+
+        """
         params = KVCacheParams(
             max_batch_size=max_batch_size,
             n_query_groups=config.n_query_groups,
@@ -246,7 +291,35 @@ class KVCacheFactory:
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
         cache_kwargs: Optional[Dict[str, Any]] = None,
+        for_testing: bool = False,
     ) -> List[KVCache]:
+        """
+        By default, caches are created for all layers of the model. A subrange
+        `range(start, end)` can be chosen, for example if not all layers should
+        use the same `name`.
+
+        Args:
+            gpt_model: GPT model for which KV caches are to be created
+            name: Determines cache and buffers type, must be in
+                :const:`SUPPORTED_CACHES`
+            max_batch_size: Maximum batch size for caches
+            cache_length: Number of slots in caches. Can be different for
+                different caches
+            start: Caches are created for layers in `range(start, end)`
+            end: Caches are created for layers in `range(start, end)`
+            device: Device for cache objects. If not given, this is determined
+                with first usage
+            dtype: Data type for cache buffers (de-quantized). If not given,
+                this is determined with first usage
+            cache_kwargs: Additional keyword arguments for cache creation
+            for_testing: If `True` and quantized buffers are used, we create
+                :class:`TestingKVCacheBuffers` instead. This is only used
+                for unit testing
+
+        Returns:
+            KV cache objects
+
+        """
         config = gpt_model.config
         if end is None:
             end = config.n_layer
@@ -300,6 +373,7 @@ class KVCacheFactory:
                 device,
                 dtype,
                 cache_kwargs,
+                for_testing=for_testing,
             )
         cache_kwargs["max_batch_size"] = max_batch_size
         kv_caches = []
@@ -329,6 +403,7 @@ class KVCacheFactory:
         dtype: torch.dtype,
         device: Optional[torch.device] = None,
         cache_kwargs: Optional[Dict[str, Any]] = None,
+        verbose: bool = False,
     ) -> Tuple[List[KVCache], KVCacheOffloader]:
         """
         Same as :meth:`create`, but with CPU offloading of KV cache buffers.
@@ -382,6 +457,7 @@ class KVCacheFactory:
             cache_kwargs=cache_kwargs,
             dequant_kwargs=dequant_kwargs,
             allocate_buffers=allocate_buffers,
+            verbose=verbose,
         )
         policy_kwargs = _extract_policy_kwargs(cname, cache_kwargs)
         kv_caches = [
@@ -564,6 +640,7 @@ def create_multiple_quantized_buffers(
     device: Optional[torch.device],
     dtype: Optional[torch.dtype],
     cache_kwargs: Dict[str, Any],
+    for_testing: bool,
 ) -> Tuple[List[QuantizedKVCacheBuffers], Dict[str, Any]]:
     if dtype is None:
         raise ValueError(f"dtype must be given for quantized cache buffers ({qname})")
@@ -581,8 +658,8 @@ def create_multiple_quantized_buffers(
     else:
         allocate_buffers = False
     dequant_kwargs = dict(max_num_ranges=max_num_ranges)
-    return (
-        create_quantized_kv_buffers(
+    if not for_testing:
+        quant_buffers = create_quantized_kv_buffers(
             qname=qname,
             cache_lengths=cache_length,
             cache_params=cache_params,
@@ -591,9 +668,17 @@ def create_multiple_quantized_buffers(
             allocate_buffers=allocate_buffers,
             device=device,
             first_block_idx=start,
-        ),
-        cache_kwargs,
-    )
+        )
+    else:
+        quant_buffers = create_testing_kv_buffers(
+            cache_lengths=cache_length,
+            cache_params=cache_params,
+            dequant_kwargs=dequant_kwargs,
+            allocate_buffers=allocate_buffers,
+            device=device,
+            first_block_idx=start,
+        )
+    return quant_buffers, cache_kwargs
 
 
 def extract_buffers(cache: KVCache) -> Optional[KVCacheBuffers]:

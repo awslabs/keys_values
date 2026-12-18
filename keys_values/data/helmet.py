@@ -41,7 +41,7 @@ from keys_values.data.module import (
     SequenceLengthFilteredDataTrainState,
 )
 from keys_values.data.sft_dataset import SFTDataset, get_sft_collate_fn
-from keys_values.kvcache.smart_lastrec import (
+from keys_values.kvcache.new.smart_lastrec import (
     SmartInitialInformation,
     end_initial_regex_from_string,
 )

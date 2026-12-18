@@ -16,7 +16,7 @@ import torch
 
 class NextPositionsMixin:
     """
-    Mixin for KV cache implementations for which the next `num` overwrite
+    Mixin for KV cache policies for which the next `num` overwrite
     positions in the KV cache buffers only depend on the size of the chunk
     with which :meth:`forward` is called.
 

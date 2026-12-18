@@ -44,10 +44,7 @@ from keys_values.attention.base import (
 )
 from keys_values.attention.flex_attention import FlexAttentionArgs, choose_q_lens
 from keys_values.kvcache.base import DefaultKVCache
-from keys_values.kvcache.gradient.train_attn_weights_replay import (
-    gradient_mha,
-    select_sdpa_mode,
-)
+from keys_values.kvcache.gradient.train_replay_new import gradient_mha, select_sdpa_mode
 from keys_values.model import GPT
 
 # Names of the SDPA modes a gradient cell can select (`select_sdpa_mode`)

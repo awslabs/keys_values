@@ -1,3 +1,5 @@
+from keys_values.kvcache.new import smart_lastrec
+
 # Refactoring Tests for New KV Cache Code
 
 ## Initial question
@@ -1317,7 +1319,7 @@ Now I have a clear picture. Here's why the old code doesn't fail but the new one
 def next_positions(self, num: int) -> torch.Tensor:
     kwargs = {"dtype": torch.int64, "device": self.device}
     ...
-    return self.replay_log.extract_index(self.input_pos, num, **kwargs)
+    return smart_lastrec.extract_index(self.input_pos, num, **kwargs)
 ```
 
 It creates `index` **on demand** using `device=self.device`. When the cache is moved to CPU for offloading, `self.device` is CPU, so `index` is also CPU. No mismatch.

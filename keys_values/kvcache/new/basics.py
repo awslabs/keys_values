@@ -17,8 +17,11 @@ from typing import Union, List, Tuple, Optional, Dict, Literal
 import torch
 
 from keys_values.attention import KeysAndValues
+from keys_values.attention.attention_utils import InputPosType, is_prefill
 from keys_values.config import Config
 from keys_values.kvcache.base import KVCache, KVCacheParams
+from keys_values.kvcache.next_positions import NextPositionsMixin
+from keys_values.rope_utils import ContextWidthType
 
 PositionsNewEntriesType = Union[torch.Tensor, List[Tuple[torch.Tensor, int, int]]]
 
@@ -140,7 +143,7 @@ class KVCachePolicy(torch.nn.Module):
         key: torch.Tensor,
         value: torch.Tensor,
         token_idx: torch.Tensor,
-        input_pos: int,
+        input_pos: InputPosType,
     ) -> PositionsNewEntriesType:
         """
         Given new information `key`, `value`, `query`, `token_idx`, returns
@@ -215,7 +218,7 @@ class KVCachePolicy(torch.nn.Module):
         """
         pass
 
-    def set_seq_length(self, seq_length: int) -> None:
+    def set_seq_length(self, seq_length: ContextWidthType) -> None:
         pass
 
     def set_or_check_device(self, new_device: torch.device):
@@ -444,8 +447,13 @@ class KVCacheDriver(torch.nn.Module):
         raise NotImplementedError
 
     @property
-    def input_pos(self) -> int:
+    def input_pos(self) -> InputPosType:
         """
+        In general, the return type is `int`. But if the cache is to be used
+        in a compiled graph where `input_pos` is a `torch.Tensor` input, the
+        return type is `Tuple[torch.Tensor, bool]` (see comments for
+        `InputPosType`).
+
         Returns:
             Number of tokens processed so far. :meth:`reset` resets this to 0
 
@@ -533,7 +541,7 @@ class KVCacheDriver(torch.nn.Module):
         """
         raise NotImplementedError
 
-    def set_seq_length(self, seq_length: int) -> None:
+    def set_seq_length(self, seq_length: ContextWidthType) -> None:
         raise NotImplementedError
 
     def get_keys_values(self) -> Optional[KeysAndValues]:
@@ -617,7 +625,7 @@ class KVCacheDriver(torch.nn.Module):
                 )
 
 
-class GenericKVCache(KVCache):
+class GenericKVCache(KVCache, NextPositionsMixin):
     """
     Generic implementation for most of the :class:`KVCache` variants supported.
     The implementation is configured by a :class:`KVCachePolicy` object and a
@@ -663,7 +671,7 @@ class GenericKVCache(KVCache):
         return self.driver.device
 
     @property
-    def input_pos(self) -> int:
+    def input_pos(self) -> InputPosType:
         return self.driver.input_pos
 
     @property
@@ -678,7 +686,7 @@ class GenericKVCache(KVCache):
         token_idx: torch.Tensor,
     ) -> torch.Tensor:
         self._forward_check_args(query, key, value, token_idx)
-        for_prefill = self.input_pos == 0
+        for_prefill = is_prefill(self.input_pos)
 
         if for_prefill:
             # Prefill: `input_pos == 0`
@@ -742,7 +750,7 @@ class GenericKVCache(KVCache):
         # `self.policy.prefill` is called
         self.driver.reset()
 
-    def set_seq_length(self, seq_length: int) -> None:
+    def set_seq_length(self, seq_length: ContextWidthType) -> None:
         self.policy.set_seq_length(seq_length)
         self.driver.set_seq_length(seq_length)
 
@@ -756,6 +764,12 @@ class GenericKVCache(KVCache):
             self.policy.clone(copy_replay_log),
             self.driver.clone(),
         )
+
+    def next_positions_ext(self, num: int) -> torch.Tensor:
+        if isinstance(self.policy, NextPositionsMixin):
+            return self.policy.next_positions_ext(num)
+        else:
+            raise NotImplementedError("Policy does not implement NextPositionsMixin")
 
     def _forward_check_args(
         self,
@@ -773,7 +787,7 @@ class GenericKVCache(KVCache):
         if on the wrong device.
 
         """
-        for_prefill = self.input_pos == 0
+        for_prefill = is_prefill(self.input_pos)
         if query.ndim != 4:
             raise ValueError("query, key, value must be 4D tensors")
         batch_size, _, num, _ = query.shape

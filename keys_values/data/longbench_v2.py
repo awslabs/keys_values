@@ -49,7 +49,7 @@ from keys_values.head_model import (
     SequenceClassificationOnLogits,
     SequenceClassification,
 )
-from keys_values.kvcache.smart_lastrec import (
+from keys_values.kvcache.new.smart_lastrec import (
     SmartInitialInformation,
     end_initial_regex_from_string,
 )

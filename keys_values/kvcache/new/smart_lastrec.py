@@ -11,7 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import re
+from dataclasses import dataclass
 from typing import Tuple, Dict, Any, List, Union, Optional
 
 from tokenizers import Tokenizer as HFTokenizer
@@ -25,18 +27,209 @@ from keys_values.kvcache.new.basics import (
     KVCachePolicy,
 )
 from keys_values.kvcache.new.policy import DefaultKVCachePolicy
-from keys_values.kvcache.smart_lastrec import (
-    update_next_position,
-    extract_index,
-)
+from keys_values.kvcache.next_positions import NextPositionsMixin
+from keys_values.kvcache.utils import positions_wrap_around
 from keys_values.utils import (
     bits_for_torch_dtype,
     bitsize_of,
     encode,
+    index_to_3d,
 )
 
 
-class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
+@dataclass(frozen=True)
+class SmartInitialInformation:
+    """
+    Collects parameters of :class:`SmartInitialLastRecentlyInsertedKVCache`.
+    The idea is that datasets can define default values for them, see for
+    example
+    :meth:`keys_values.data.longbench_v2.LongBenchV2.smart_lastrec_info`.
+
+    Args:
+        end_initial_regex: Regular expression for end of initial part sequence
+        max_initial_fraction: Fraction of cache length initial parts can
+            occupy at most
+        include_end_string: Include end of init sequence in initial part?
+    """
+
+    end_initial_regex: Union[str, re.Pattern]
+    max_initial_fraction: float
+    include_end_string: bool = True
+
+    def __post_init__(self):
+        if self.max_initial_fraction == 0:
+            raise ValueError(
+                "Use LastRecentlyInsertedKVCache for cache without initial parts"
+            )
+        if not (0 < self.max_initial_fraction < 1):
+            raise ValueError(
+                f"max_initial_fraction = {self.max_initial_fraction}, must be in (0, 1)"
+            )
+
+
+def end_initial_regex_from_string(
+    s: str,
+    tokenizer: HFTokenizer,
+    do_escape: bool = True,
+) -> str:
+    result = tokenizer.decode(
+        encode(tokenizer, s),
+        skip_special_tokens=True,
+    )
+    if do_escape:
+        result = re.escape(result)
+    return result
+
+
+def update_next_position(
+    cache_length: int,
+    positions: torch.Tensor,
+    protected_start: List[Optional[int]],
+    protected_end: List[Optional[int]],
+    next_position: List[int],
+):
+    assert positions.ndim == 2  # Sanity check
+    for bpos, (pos_for_b, pstart, pend) in enumerate(
+        zip(positions, protected_start, protected_end)
+    ):
+        np = pos_for_b[-1].item() + 1
+        if pstart is None:
+            np = np % cache_length
+        else:
+            wrap_around = pstart > pend
+            if not wrap_around:
+                if np == cache_length:
+                    # If `pstart == 0`, must have `pend < cache_length`
+                    np = 0 if pstart > 0 else pend
+                elif np == pstart:
+                    # If `pend == cache_length`, must have `pstart > 0`
+                    np = pend % cache_length
+            elif np == pstart:
+                np = pend
+        next_position[bpos] = np
+
+
+def positions_outside_protected_range(
+    num: int,
+    current: int,
+    end: int,
+    protected_start: int,
+    protected_end: int,
+    **index_kwargs,
+) -> torch.Tensor:
+    wrap_around = protected_start > protected_end
+    if not wrap_around:
+        assert 0 <= protected_start < protected_end <= end
+        assert 0 <= current < protected_start or protected_end <= current < end
+        assert protected_end - protected_start < end
+    else:
+        assert 0 < protected_end < protected_start < end
+        assert protected_end <= current < protected_start
+    parts = []
+    remainder = num
+    while remainder > 0:
+        diff = protected_start - current
+        part = None
+        if diff > 0:
+            # Left of `protected_start`
+            diff = min(diff, remainder)
+            part = torch.arange(current, current + diff, **index_kwargs)
+            remainder -= diff
+            # Only used again if `remainder > 0`
+            current = protected_end % end
+        elif not wrap_around:
+            # Right of `protected_end` (only different from the other case
+            # if not wrap around)
+            diff = min(end - current, remainder)
+            part = torch.arange(current, current + diff, **index_kwargs)
+            remainder -= diff
+            # Only used again if `remainder > 0`
+            current = 0 if protected_start > 0 else protected_end
+        if part is not None:
+            parts.append(part)
+    return torch.cat(parts, dim=0)
+
+
+def extract_index(
+    num: int,
+    cache_length: int,
+    protected_start: List[Optional[int]],
+    protected_end: List[Optional[int]],
+    next_position: List[int],
+    n_query_groups: int,
+    **index_kwargs,
+) -> List[Tuple[torch.Tensor, int, int]]:
+    # Maximum number of slots which can be written in a single
+    # step, without writing to some slot twice
+    max_one_step = cache_length - max(
+        b - a if a is not None else 0 for a, b in zip(protected_start, protected_end)
+    )
+    if num <= max_one_step:
+        offs_and_nums = ((0, num),)
+    else:
+        # Only happens if `num` is very large
+        assert (
+            num <= 2 * max_one_step
+        ), f"Internal error: num = {num}, max_one_step = {max_one_step}"
+        offs_and_nums = (
+            (0, max_one_step),
+            (max_one_step, num - max_one_step),
+        )
+        next_position = copy.copy(next_position)
+    result = []
+    for off, _num in offs_and_nums:
+        # Determine `positions` for forward
+        # If there is no range yet for a batch position, cache positions
+        # are token positions module `cache_length`
+        position_parts = [
+            (
+                index_to_3d(
+                    positions_outside_protected_range(
+                        num=_num,
+                        current=np,
+                        end=cache_length,
+                        protected_start=pstart,
+                        protected_end=pend,
+                        **index_kwargs,
+                    ),
+                    1,
+                    n_query_groups,
+                )
+                if pstart is not None
+                else positions_wrap_around(
+                    num=_num,
+                    current=np,
+                    start=0,
+                    end=cache_length,
+                    batch_size=1,
+                    n_query_groups=n_query_groups,
+                    return_tensor=True,
+                    **index_kwargs,
+                )
+            )
+            for np, pstart, pend in zip(
+                next_position,
+                protected_start,
+                protected_end,
+            )
+        ]
+        positions = torch.cat(position_parts, dim=0)
+        result.append((positions, off, _num))
+        if len(offs_and_nums) > 1:
+            update_next_position(
+                cache_length=cache_length,
+                positions=positions[:, 0, :],
+                protected_start=protected_start,
+                protected_end=protected_end,
+                next_position=next_position,
+            )
+    return result
+
+
+class SmartInitialLastRecentlyInsertedKVCachePolicy(
+    DefaultKVCachePolicy,
+    NextPositionsMixin,
+):
     """
     Advanced variant of :class:`LastRecentlyInsertedKVCachePolicy`. For each
     batch dimension, there is a protected range of cache positions, KV
@@ -244,6 +437,7 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
                     match = re.search(self.end_initial_regex, decoded)
                 else:
                     match = None
+                    decoded = None
                 if match is not None:
                     raw_length = (
                         match.end(0) if self.include_end_string else match.start(0)
@@ -366,3 +560,30 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
             * bits_for_torch_dtype(torch.int)
         )
         return tk_p, {"token_pos": tk_p}
+
+    def next_positions_ext(self, num: int) -> torch.Tensor:
+        """
+        This method works only if all protected ranges have been set, in that
+        `self.protected_start` is a list with all entries `!= None`.
+        If this is not the case, then the real `next_positions` may not only
+        depend on `num`, but also on the token indexes.
+
+        """
+        if self.protected_start is None or any(
+            ps is None for ps in self.protected_start
+        ):
+            raise IndexError(
+                "Cannot call 'next_positions_ext' if not all protected ranges "
+                "have been set."
+            )
+        index_kwargs = dict(device=self.device, dtype=torch.int)
+        indexes = extract_index(
+            num=num,
+            cache_length=self.cache_length,
+            protected_start=self.protected_start,
+            protected_end=self.protected_end,
+            next_position=self.next_position,
+            n_query_groups=self.n_query_groups,
+            **index_kwargs,
+        )
+        return torch.cat([index for index, _, _ in indexes], dim=-1)

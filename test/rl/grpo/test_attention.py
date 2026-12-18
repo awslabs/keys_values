@@ -36,7 +36,7 @@ from keys_values.attention.flex_attention import (
 from keys_values.config import Config
 from keys_values.finetune import longcontext_full
 from keys_values.finetune.args import KVCacheArgs, SDPAArgs, RoPEArgs
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.kvcache.gradient.train_attn_weights_replay import (
     gradient_mha,
     select_sdpa_mode,

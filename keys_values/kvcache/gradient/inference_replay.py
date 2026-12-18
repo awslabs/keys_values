@@ -35,6 +35,7 @@ from keys_values.kvcache.basics import (
     KVCacheWithBuffers,
 )
 from keys_values.kvcache.buffers import KVCacheBuffers
+from keys_values.kvcache.new import smart_lastrec
 from keys_values.kvcache.utils import PositionsType
 from keys_values.kvcache.smart_lastrec import (
     SmartInitialLastRecentlyInsertedKVCache,
@@ -102,7 +103,7 @@ class InferenceReplayCacheMixin:
                 .expand(self.batch_size, self.n_query_groups, -1)
             )
         else:
-            return self.replay_log.extract_index(self.input_pos, num, **kwargs)
+            return smart_lastrec.extract_index(self.input_pos, num, **kwargs)
 
     def _validate_token_idx(self, token_idx: torch.Tensor):
         if self.replay_log is None:

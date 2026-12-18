@@ -25,7 +25,7 @@ import torch
 
 from keys_values.config import Config
 from keys_values.finetune.args import KVCacheArgs, SDPAArgs
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.model import GPT
 from keys_values.rl.grpo.rope import (
     NativeRoPEPositionEncoding,

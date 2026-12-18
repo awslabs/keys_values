@@ -26,7 +26,7 @@ from keys_values.data.load_ruler_dev_eval import (
     MAX_LENGTH_TO_NUM_TOKENS,
     SUPPORTED_DATASET_KEYS,
 )
-from keys_values.kvcache.smart_lastrec import (
+from keys_values.kvcache.new.smart_lastrec import (
     SmartInitialInformation,
     end_initial_regex_from_string,
 )

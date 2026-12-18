@@ -32,7 +32,7 @@ from keys_values.generate.speculative_decoding import (
 )
 from keys_values.generate.test_utils import _gpt, _inference_model, _prompt
 from keys_values.kvcache.buffers import DefaultKVCacheBuffers
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
 from keys_values.kvcache.test_utils import product_with_devices
 from keys_values.long_context import LongContextInferenceModel

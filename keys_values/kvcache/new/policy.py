@@ -15,6 +15,7 @@ from typing import Optional, Tuple, Dict, Any, List
 
 import torch
 
+from keys_values.attention.attention_utils import InputPosType, is_prefill
 from keys_values.config import Config
 from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.new.basics import (
@@ -24,6 +25,7 @@ from keys_values.kvcache.new.basics import (
     KVCacheReplayLogStatus,
     PositionsNewEntriesType,
 )
+from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.kvcache.utils import positions_wrap_around
 from keys_values.utils import (
     index_to_3d,
@@ -215,7 +217,7 @@ class DefaultKVCachePolicy(KVCachePolicy):
         value: torch.Tensor,
         token_idx: torch.Tensor,
     ):
-        if self._replay_log_status == "play" and self._input_pos != 0:
+        if self._replay_log_status == "play" and not is_prefill(self._input_pos):
             raise IndexError("Cannot call 'prefill' to reset for a replaying policy")
         self._validate_token_idx(token_idx)
         self._batch_size = token_idx.shape[0]
@@ -250,9 +252,9 @@ class DefaultKVCachePolicy(KVCachePolicy):
         key: torch.Tensor,
         value: torch.Tensor,
         token_idx: torch.Tensor,
-        input_pos: int,
+        input_pos: InputPosType,
     ) -> PositionsNewEntriesType:
-        if input_pos != self._input_pos:
+        if not isinstance(input_pos, tuple) and input_pos != self._input_pos:
             raise ValueError(
                 f"input_pos = {input_pos}, self._input_pos = {self._input_pos}: Must be the same"
             )
@@ -313,7 +315,7 @@ class DefaultKVCachePolicy(KVCachePolicy):
         raise NotImplementedError
 
 
-class DenseKVCachePolicy(DefaultKVCachePolicy):
+class DenseKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
     """
     Policy for dense attention. Key and value tensors for all past tokens are
     maintained. This cache can only process as many tokens as its cache
@@ -379,11 +381,19 @@ class DenseKVCachePolicy(DefaultKVCachePolicy):
             result._set_replay_log(self._replay_log)
         return result
 
+    def next_positions_ext(self, num: int) -> torch.Tensor:
+        device = torch.get_default_device() if self.device is None else self.device
+        return index_to_3d(
+            torch.arange(num, device=device) + self.input_pos,
+            self.batch_size,
+            self.n_query_groups,
+        )
+
 
 DEFAULT_INIT_GRACE_TOKENS = 16
 
 
-class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
+class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
     """
     KV cache policy which stores the last recently inserted `cache_length` key
     and value tensors. When the cache is full, those slots are overwritten
@@ -538,3 +548,16 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy):
     ) -> Tuple[int, Dict[str, int]]:
         tk_p = params.cache_length * bits_for_torch_dtype(torch.int)
         return tk_p, {"token_pos": tk_p}
+
+    def next_positions_ext(self, num: int) -> torch.Tensor:
+        start = self.init_grace_tokens
+        return positions_wrap_around(
+            num=num,
+            current=self.next_position,
+            start=start,
+            end=self.cache_length,
+            batch_size=self.batch_size,
+            n_query_groups=self.n_query_groups,
+            device=self.device,
+            return_tensor=True,
+        )

@@ -85,7 +85,7 @@ from keys_values.generate.speculative_decoding import (
     SpeculativeDecodingStats,
     speculative_generate_fn,
 )
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
 from keys_values.utils import fabric_precision_to_dtype, seed_everything

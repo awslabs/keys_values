@@ -40,7 +40,7 @@ from keys_values.rl.grpo.loop import (
     has_signal,
 )
 from keys_values.rl.grpo.rollout import generate_completions
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.model import GPT
 
 

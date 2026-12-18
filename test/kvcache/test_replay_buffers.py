@@ -27,7 +27,7 @@ from keys_values.generate.base import batched_generate_fn
 from keys_values.head_model import CrossEntropyOnLogits
 from keys_values.head_model_factory import HeadModelFactory
 from keys_values.kvcache.base import KVCacheParams
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.kvcache.replay_buffers import ModelForTokenGeneration
 from keys_values.kvcache.test_utils import available_backends, create_kv_cache
 from keys_values.long_context import LongContextInferenceModel

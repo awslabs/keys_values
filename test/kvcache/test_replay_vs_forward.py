@@ -57,7 +57,7 @@ import torch
 
 from keys_values.attention.flex_attention import FlexAttentionArgs
 from keys_values.config import Config
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.kvcache.replay_buffers import (
     ModelForTokenGeneration,
     ReplayKVCacheBuffers,

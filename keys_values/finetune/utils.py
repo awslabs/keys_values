@@ -37,7 +37,7 @@ from lightning.fabric.wrappers import _unwrap_objects
 from tokenizers import Tokenizer as HFTokenizer
 import torch
 
-from keys_values.kvcache.smart_lastrec import SmartInitialInformation
+from keys_values.kvcache.new.smart_lastrec import SmartInitialInformation
 from litgpt.data import DataModule
 from litgpt.tokenizer import Tokenizer
 from litgpt.utils import instantiate_torch_optimizer

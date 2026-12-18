@@ -21,7 +21,7 @@ import torch
 from keys_values.config import Config
 from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.buffers import DefaultKVCacheBuffers
-from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.kvcache.new.factory import KVCacheFactory
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
 from keys_values.kvcache.tentative import (
     TentativeKVCacheUpdates,

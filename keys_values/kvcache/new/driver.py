@@ -20,6 +20,7 @@ from keys_values.attention import (
     KeysAndValues,
     MultiHeadSelfAttention,
 )
+from keys_values.attention.attention_utils import InputPosType, is_prefill
 from keys_values.attention.use_eager_kernel import transform_mha_kwargs
 from keys_values.config import Config
 from keys_values.kvcache.base import KVCacheParams, KVCache, DefaultKVCache
@@ -33,6 +34,7 @@ from keys_values.kvcache.new.basics import (
     PositionsNewEntriesType,
     GenericKVCache,
 )
+from keys_values.rope_utils import ContextWidthType
 from keys_values.utils import index_to_3d
 
 
@@ -106,7 +108,7 @@ class DefaultKVCacheDriver(KVCacheDriver):
         return self._block_idx
 
     @property
-    def input_pos(self) -> int:
+    def input_pos(self) -> InputPosType:
         return self._input_pos
 
     def reset(self) -> None:
@@ -119,8 +121,8 @@ class DefaultKVCacheDriver(KVCacheDriver):
         value: torch.Tensor,
         token_idx: torch.Tensor,
     ) -> torch.Tensor:
-        if self.input_pos != 0:
-            raise IndexError(f"input_pos = {self.input_pos}. Must be 0 for prefill")
+        if not is_prefill(self.input_pos):
+            raise IndexError(f"input_pos must be 0 for prefill")
         return self._prefill_or_forward_mha(
             query=query,
             key=key,
@@ -138,10 +140,8 @@ class DefaultKVCacheDriver(KVCacheDriver):
         token_positions: torch.Tensor,
         return_attn_weights: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if self.input_pos <= 0:
-            raise IndexError(
-                f"input_pos = {self.input_pos}. Must be positive for forward"
-            )
+        if is_prefill(self.input_pos):
+            raise IndexError("input_pos must be positive for forward")
         self.check_positions_for_forward(positions, key.shape[2])
         return self._prefill_or_forward_mha(
             query=query,
@@ -163,8 +163,8 @@ class DefaultKVCacheDriver(KVCacheDriver):
         token_positions: Optional[torch.Tensor] = None,
         return_attn_weights: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        is_prefill = self.input_pos == 0
-        if is_prefill:
+        for_prefill = is_prefill(self.input_pos)
+        if for_prefill:
             self._prefill(key, value, token_idx)
             k_and_v = DefaultKeysAndValues(key, value)
         else:
@@ -182,7 +182,7 @@ class DefaultKVCacheDriver(KVCacheDriver):
             positions=positions,
             token_positions=token_positions,
             return_attn_weights=return_attn_weights,
-            is_prefill=is_prefill,
+            is_prefill=for_prefill,
         )
         attn_outputs, attn_weights = self.mha(
             query=query,
@@ -263,7 +263,7 @@ class DefaultKVCacheDriver(KVCacheDriver):
         """
         raise NotImplementedError
 
-    def set_seq_length(self, seq_length: int) -> None:
+    def set_seq_length(self, seq_length: ContextWidthType) -> None:
         self.mha.set_seq_length(seq_length)
 
     def _base_kwargs_for_clone(self) -> Dict[str, Any]:
