@@ -28,7 +28,7 @@ from keys_values.attention.attention_utils import build_mask_cache
 from keys_values.kvcache.base import KVCacheParams, KVCache
 from keys_values.kvcache.basics import KVCacheWithBuffers
 from keys_values.kvcache.factory import KVCacheFactory as KVCacheFactory_old
-from keys_values.kvcache.new.basics import GenericKVCache
+from keys_values.kvcache.new import GenericKVCache
 from keys_values.kvcache.new.factory import KVCacheFactory as KVCacheFactory_new
 from keys_values.kvcache.test_shadow import (
     ShadowKVCacheFactory,

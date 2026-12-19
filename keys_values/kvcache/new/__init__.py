@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from keys_values.kvcache.new.attn_weights import AttnWeightsKVCachePolicy
-from keys_values.kvcache.new.basics import GenericKVCache
 from keys_values.kvcache.new.driver import KVCacheDriverWithBuffers
+from keys_values.kvcache.new.generic_cache import GenericKVCache
 from keys_values.kvcache.new.h2o import (
     H2OKVCachePolicy,
     VLengthH2OKVCachePolicy,

@@ -35,7 +35,7 @@ from keys_values.data.ruler import Ruler
 from keys_values.head_model import CrossEntropyOnLogits
 from keys_values.kvcache.base import KVCacheParams
 from keys_values.kvcache.buffers import KVCacheBuffersParams, DefaultKVCacheBuffers
-from keys_values.kvcache.new.basics import GenericKVCache
+from keys_values.kvcache.new import GenericKVCache
 from keys_values.kvcache.new.driver import KVCacheDriverWithBuffers
 from keys_values.kvcache.new.smart_lastrec import (
     SmartInitialLastRecentlyInsertedKVCachePolicy,

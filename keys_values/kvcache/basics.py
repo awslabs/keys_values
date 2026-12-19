@@ -31,88 +31,11 @@ from keys_values.kvcache.buffers import (
     KVCacheBuffersParams,
 )
 from keys_values.kvcache.next_positions import NextPositionsMixin
+from keys_values.kvcache.replay_buffers import KVCacheWithBuffersState
 from keys_values.kvcache.utils import positions_wrap_around
 from keys_values.utils import index_to_3d, bits_for_torch_dtype, bitsize_of
 
 NOT_NEEDED_ARGS = ("max_batch_size", "cache_length", "dtype")
-
-
-class KVCacheWithBuffersState:
-    """
-    Represents state of a :class:`KVCacheWithBuffers` cache, except the
-    buffers.
-
-    Part of the state is not variable. This is used for validation, to
-    avoid that :meth:`KVCacheWithBuffers.switch_buffers` introduces mistakes.
-
-    The remaining fields are variable, overwriting state variables when calling
-    :meth:`KVCacheWithBuffers.switch_buffers`.
-    """
-
-    def __init__(
-        self,
-        n_head: int,
-        n_query_groups: int,
-        head_size: int,
-        max_batch_size: int,
-        cache_length: int,
-        block_idx: int,
-        dtype: Optional[torch.dtype],
-        device: Optional[torch.device],
-        input_pos: int,
-    ):
-        self.n_head = n_head
-        self.n_query_groups = n_query_groups
-        self.head_size = head_size
-        self.max_batch_size = max_batch_size
-        self.cache_length = cache_length
-        self.block_idx = block_idx
-        self.dtype = dtype
-        self.device = device
-        self.input_pos = input_pos
-
-    def _is_compatible(
-        self,
-        state_or_buffers: Union["KVCacheWithBuffersState", KVCacheBuffers],
-        extra_names: Optional[Tuple[str, ...]] = None,
-    ) -> Optional[str]:
-        """
-        Checks whether `self` and `state` are the same in all non-variable
-        fields.
-
-        Args:
-            state_or_buffers: State or buffers to compare with
-
-        Returns:
-            Name of field with different values, or `None` if all values are
-            the same.
-
-        """
-        names = (
-            "n_query_groups",
-            "head_size",
-            "max_batch_size",
-            "cache_length",
-            "dtype",
-        )
-        if not isinstance(state_or_buffers, KVCacheBuffers):
-            names += (
-                "n_head",
-                "block_idx",
-                "device",
-            )
-            if extra_names is not None:
-                names += extra_names
-        for name in names:
-            if getattr(self, name) != getattr(state_or_buffers, name):
-                return name
-        return None
-
-    def is_compatible(
-        self,
-        state_or_buffers: Union["KVCacheWithBuffersState", KVCacheBuffers],
-    ) -> Optional[str]:
-        return self._is_compatible(state_or_buffers)
 
 
 class KVCacheWithBuffers(DefaultKVCache):

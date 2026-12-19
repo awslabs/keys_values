@@ -32,7 +32,6 @@ from keys_values.kvcache.base import KVCache
 from keys_values.kvcache.basics import (
     DenseKVCache,
     KVCacheWithBuffers,
-    KVCacheWithBuffersState,
     LastRecentlyInsertedKVCache,
     LastRecentlyInsertedKVCacheState,
 )
@@ -43,7 +42,7 @@ from keys_values.kvcache.buffers import (
     PositionsType,
 )
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
-from keys_values.kvcache.replay_buffers import ReplayKVCacheBuffers
+from keys_values.kvcache.replay_buffers import ReplayKVCacheBuffers, KVCacheWithBuffersState
 
 
 @dataclass(frozen=True)

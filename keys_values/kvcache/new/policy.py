@@ -11,13 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Optional, Tuple, Dict, Any, List
+from typing import Optional, Tuple, Dict, Any, List, Union
 
 import torch
 
 from keys_values.attention.attention_utils import InputPosType, is_prefill
 from keys_values.config import Config
 from keys_values.kvcache.base import KVCacheParams
+from keys_values.kvcache.buffers import KVCacheBuffers
 from keys_values.kvcache.new.basics import (
     KVCachePolicy,
     KVCacheReplayLog,
@@ -26,6 +27,7 @@ from keys_values.kvcache.new.basics import (
     PositionsNewEntriesType,
 )
 from keys_values.kvcache.next_positions import NextPositionsMixin
+from keys_values.kvcache.replay_buffers import KVCacheWithBuffersState
 from keys_values.kvcache.utils import positions_wrap_around
 from keys_values.utils import (
     index_to_3d,
@@ -390,6 +392,42 @@ class DenseKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
         )
 
 
+class LastRecentlyInsertedKVCacheState(KVCacheWithBuffersState):
+    def __init__(
+        self,
+        n_head: int,
+        n_query_groups: int,
+        head_size: int,
+        max_batch_size: int,
+        cache_length: int,
+        block_idx: int,
+        dtype: Optional[torch.dtype],
+        device: Optional[torch.device],
+        input_pos: int,
+        init_grace_tokens: int,
+        next_position: int,
+    ):
+        super().__init__(
+            n_head,
+            n_query_groups,
+            head_size,
+            max_batch_size,
+            cache_length,
+            block_idx,
+            dtype,
+            device,
+            input_pos,
+        )
+        self.init_grace_tokens = init_grace_tokens
+        self.next_position = next_position
+
+    def is_compatible(
+        self,
+        state_or_buffers: Union["KVCacheWithBuffersState", KVCacheBuffers],
+    ) -> Optional[str]:
+        return self._is_compatible(state_or_buffers, ("init_grace_tokens",))
+
+
 DEFAULT_INIT_GRACE_TOKENS = 16
 
 
@@ -561,3 +599,34 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin
             device=self.device,
             return_tensor=True,
         )
+
+    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+        return LastRecentlyInsertedKVCacheState(
+            **driver_state.__dict__,
+            init_grace_tokens=self.init_grace_tokens,
+            next_position=self.next_position,
+        )
+
+    def set_state(self, state: KVCacheWithBuffersState):
+        assert isinstance(state, LastRecentlyInsertedKVCacheState)
+        self.next_position = state.next_position
+
+    def _create_token_pos(self):
+        kwargs = dict(dtype=self.token_pos.dtype, device=self.token_pos.device)
+        igt = self.init_grace_tokens
+        cl = self.cache_length
+        ip = self._input_pos
+        np = self.next_position
+        if ip <= cl:
+            self.token_pos[:ip] = torch.arange(ip, **kwargs)
+        else:
+            if igt > 0:
+                self.token_pos[:igt] = torch.arange(igt, **kwargs)
+            cl2 = cl - igt
+            entries = torch.arange(ip - cl2, ip, **kwargs)
+            sz = cl - np
+            self.token_pos[np:] = entries[:sz]
+            rsz = cl2 - sz
+            if rsz > 0:
+                self.token_pos[igt : (igt + rsz)] = entries[sz:]
+

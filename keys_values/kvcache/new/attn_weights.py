@@ -12,15 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
-from typing import Tuple, Dict, Any, List, Optional
+from typing import Tuple, Dict, Any, List, Optional, Union
 
 import torch
 
 from keys_values.config import Config
 from keys_values.kvcache.base import KVCacheParams
+from keys_values.kvcache.buffers import KVCacheBuffers
 from keys_values.kvcache.new.basics import PositionsNewEntriesType
 from keys_values.kvcache.new.policy import DefaultKVCachePolicy
 from keys_values.kvcache.next_positions import NextPositionsMixin
+from keys_values.kvcache.replay_buffers import KVCacheWithBuffersState
 from keys_values.kvcache.utils import PositionsType, positions_wrap_around
 from keys_values.utils import (
     index_to_3d,
@@ -149,6 +151,53 @@ def update_token_positions(
                     index_to_3d(new_tps, batch_size, n_query_groups),
                 )
     return result
+
+
+class AttnWeightsKVCacheState(KVCacheWithBuffersState):
+    def __init__(
+        self,
+        n_head: int,
+        n_query_groups: int,
+        head_size: int,
+        max_batch_size: int,
+        cache_length: int,
+        block_idx: int,
+        dtype: Optional[torch.dtype],
+        device: Optional[torch.device],
+        input_pos: int,
+        grace_period: int,
+        keep_initial_fraction: float,
+        next_grace_pos: Optional[int],
+        prefill_length: Optional[int],
+        token_pos: torch.Tensor,
+        next_positions: Optional[torch.Tensor],
+    ):
+        super().__init__(
+            n_head,
+            n_query_groups,
+            head_size,
+            max_batch_size,
+            cache_length,
+            block_idx,
+            dtype,
+            device,
+            input_pos,
+        )
+        self.grace_period = grace_period
+        self.keep_initial_fraction = keep_initial_fraction
+        self.next_grace_pos = next_grace_pos
+        self.prefill_length = prefill_length
+        self.token_pos = token_pos.clone()
+        self.next_positions = None if next_positions is None else next_positions.clone()
+
+    def is_compatible(
+        self,
+        state_or_buffers: Union["KVCacheWithBuffersState", KVCacheBuffers],
+    ) -> Optional[str]:
+        return self._is_compatible(
+            state_or_buffers,
+            ("grace_period", "keep_initial_fraction"),
+        )
 
 
 class AttnWeightsKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
@@ -736,3 +785,21 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
                 self.batch_size,
                 self.n_query_groups,
             )
+
+    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+        return AttnWeightsKVCacheState(
+            **driver_state.__dict__,
+            grace_period=self.grace_period,
+            keep_initial_fraction=self._keep_initial_fraction,
+            next_grace_pos=self.next_grace_pos,
+            prefill_length=self.prefill_length,
+            token_pos=self.token_pos,
+            next_positions=self._next_positions,
+        )
+
+    def set_state(self, state: KVCacheWithBuffersState):
+        assert isinstance(state, AttnWeightsKVCacheState)
+        self.next_grace_pos = state.next_grace_pos
+        self.prefill_length = state.prefill_length
+        self.token_pos.copy_(state.token_pos)
+        self._next_positions = state.next_positions

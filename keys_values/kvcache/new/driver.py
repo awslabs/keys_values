@@ -32,8 +32,9 @@ from keys_values.kvcache.buffers import (
 from keys_values.kvcache.new.basics import (
     KVCacheDriver,
     PositionsNewEntriesType,
-    GenericKVCache,
 )
+from keys_values.kvcache.new import GenericKVCache
+from keys_values.kvcache.replay_buffers import KVCacheWithBuffersState
 from keys_values.rope_utils import ContextWidthType
 from keys_values.utils import index_to_3d
 
@@ -493,6 +494,50 @@ class KVCacheDriverWithBuffers(DefaultKVCacheDriver):
             buff_params,
             cache_length=params.cache_length,
             **kwargs,
+        )
+
+    def switch_buffers(
+        self,
+        new_buffers: KVCacheBuffers,
+        cache_state: Optional[KVCacheWithBuffersState] = None,
+    ):
+        """
+        Switches cache buffers to `new_buffers`. If `cache_state` is given,
+        the state variables of the cache are also changed, otherwise they
+        remain the same. The new buffers `new_buffers` must be compatible with
+        `cache_state` or the current state.
+
+        The content of the current buffers is NOT copied to `new_buffers`. If
+        this is intended, it must be done before.
+
+        Args:
+            new_buffers: Buffers to be used from now on
+            cache_state: If given, the current cache state is overwritten by
+                this one
+
+        """
+        self_state = self.get_state()
+        name = self_state.is_compatible(new_buffers)
+        if name is not None:
+            raise ValueError(f"new_buffers not compatible: {name}")
+        if cache_state is not None:
+            name = self_state.is_compatible(cache_state)
+            if name is not None:
+                raise ValueError(f"cache_state not compatible: {name}")
+            self._input_pos = cache_state.input_pos
+        self.kv_buffers = new_buffers
+
+    def get_state(self) -> KVCacheWithBuffersState:
+        return KVCacheWithBuffersState(
+            n_head=self.n_head,
+            n_query_groups=self.n_query_groups,
+            head_size=self.head_size,
+            max_batch_size=self.max_batch_size,
+            cache_length=self.cache_length,
+            block_idx=self.block_idx,
+            dtype=self.dtype,
+            device=self.device,
+            input_pos=self._input_pos,
         )
 
 

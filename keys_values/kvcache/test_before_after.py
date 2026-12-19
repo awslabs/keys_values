@@ -17,10 +17,10 @@ from typing import Dict, Any, Optional, Tuple, List
 import torch
 
 from keys_values.kvcache.new.basics import (
-    GenericKVCache,
     KVCacheDriver,
     KVCachePolicy,
 )
+from keys_values.kvcache.new import GenericKVCache
 from keys_values.kvcache.new.attn_weights import AttnWeightsKVCachePolicy
 from keys_values.kvcache.new.factory import extract_buffers
 

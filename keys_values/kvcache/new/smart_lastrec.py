@@ -22,12 +22,14 @@ import torch
 from keys_values.config import Config
 from keys_values.constants import DEFAULT_PAD_ID
 from keys_values.kvcache.base import KVCacheParams
+from keys_values.kvcache.buffers import KVCacheBuffers
 from keys_values.kvcache.new.basics import (
     PositionsNewEntriesType,
     KVCachePolicy,
 )
 from keys_values.kvcache.new.policy import DefaultKVCachePolicy
 from keys_values.kvcache.next_positions import NextPositionsMixin
+from keys_values.kvcache.replay_buffers import KVCacheWithBuffersState
 from keys_values.kvcache.utils import positions_wrap_around
 from keys_values.utils import (
     bits_for_torch_dtype,

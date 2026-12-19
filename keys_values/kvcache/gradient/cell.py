@@ -28,7 +28,7 @@ from keys_values.kvcache.gradient.train_attn_weights_replay import (
     TrainingAttnWeightsReplayCache,
 )
 from keys_values.kvcache.gradient.train_replay_new import TrainingReplayKVCacheDriver
-from keys_values.kvcache.new.basics import GenericKVCache
+from keys_values.kvcache.new import GenericKVCache
 from keys_values.kvcache.new.driver import DefaultKVCacheDriver
 from keys_values.kvcache.stack_layers import CellBlocks
 

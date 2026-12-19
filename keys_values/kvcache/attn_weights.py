@@ -24,8 +24,8 @@ from keys_values.kvcache.base import (
 )
 from keys_values.kvcache.basics import (
     KVCacheWithBuffers,
-    KVCacheWithBuffersState,
 )
+from keys_values.kvcache.replay_buffers import KVCacheWithBuffersState
 from keys_values.kvcache.buffers import (
     DefaultKVCacheBuffers,
     KVCacheBuffers,

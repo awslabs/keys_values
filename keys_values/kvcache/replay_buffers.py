@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Dict
+from typing import List, Optional, Tuple, Dict, Union
 
 import torch
 
@@ -400,6 +400,88 @@ class ReplayKVCacheBuffers(KVCacheBuffers):
         ReplayKVCacheBuffers._raise_error("size_estimate_apriori")
 
 
+class KVCacheWithBuffersState:
+    """
+    Represents the state of a KV cache whose driver is of type
+    :class:`KVCacheDriverWithBuffers`.
+
+    Part of the state is not variable. This is used for validation, to avoid
+    that :meth:`KVCacheDriverWithBuffers.switch_buffers` introduces mistakes.
+    The remaining fields are variable, overwriting state variables when calling
+    `switch_buffers`.
+
+    Note: Subclasses depend on the KV cache policy, while the base class fields
+    describe the driver. :meth:`KVCachePolicy.get_state` receives a
+    :class:`KVCacheDriverWithBuffersState` object as argument, in order to
+    populate fields the policy does not have.
+    """
+
+    def __init__(
+        self,
+        n_head: int,
+        n_query_groups: int,
+        head_size: int,
+        max_batch_size: int,
+        cache_length: int,
+        block_idx: int,
+        dtype: Optional[torch.dtype],
+        device: Optional[torch.device],
+        input_pos: int,
+    ):
+        self.n_head = n_head
+        self.n_query_groups = n_query_groups
+        self.head_size = head_size
+        self.max_batch_size = max_batch_size
+        self.cache_length = cache_length
+        self.block_idx = block_idx
+        self.dtype = dtype
+        self.device = device
+        self.input_pos = input_pos
+
+    def _is_compatible(
+        self,
+        state_or_buffers: Union["KVCacheWithBuffersState", KVCacheBuffers],
+        extra_names: Optional[Tuple[str, ...]] = None,
+    ) -> Optional[str]:
+        """
+        Checks whether `self` and `state` are the same in all non-variable
+        fields.
+
+        Args:
+            state_or_buffers: State or buffers to compare with
+
+        Returns:
+            Name of field with different values, or `None` if all values are
+            the same.
+
+        """
+        names = (
+            "n_query_groups",
+            "head_size",
+            "max_batch_size",
+            "cache_length",
+            "dtype",
+        )
+        if not isinstance(state_or_buffers, KVCacheBuffers):
+            names += (
+                "n_head",
+                "block_idx",
+                "device",
+            )
+            if extra_names is not None:
+                names += extra_names
+        for name in names:
+            if getattr(self, name) != getattr(state_or_buffers, name):
+                return name
+        return None
+
+    def is_compatible(
+        self,
+        state_or_buffers: Union["KVCacheWithBuffersState", KVCacheBuffers],
+    ) -> Optional[str]:
+        return self._is_compatible(state_or_buffers)
+
+
 class ModelForTokenGeneration:
     """
     Wraps a model to be used for token generation at some point. The cache
@@ -495,3 +577,5 @@ class ModelForTokenGeneration:
                 )
             self._cache_states = None
         self.is_token_generating = token_generating
+
+

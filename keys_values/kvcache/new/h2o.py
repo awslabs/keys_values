@@ -11,16 +11,76 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Tuple, Dict, Any, List, Optional
+from typing import Tuple, Dict, Any, List, Optional, Union
 
 import torch
 from torch.linalg import vector_norm
 
 from keys_values.config import Config
 from keys_values.kvcache.base import KVCacheParams
-from keys_values.kvcache.new.attn_weights import AttnWeightsKVCachePolicy
+from keys_values.kvcache.buffers import KVCacheBuffers
+from keys_values.kvcache.new.attn_weights import (
+    AttnWeightsKVCachePolicy,
+    AttnWeightsKVCacheState,
+)
 from keys_values.kvcache.new.basics import KVCachePolicy
+from keys_values.kvcache.replay_buffers import KVCacheWithBuffersState
 from keys_values.utils import bits_for_torch_dtype, bitsize_of
+
+
+class H2OKVCacheState(AttnWeightsKVCacheState):
+    def __init__(
+        self,
+        n_head: int,
+        n_query_groups: int,
+        head_size: int,
+        max_batch_size: int,
+        cache_length: int,
+        block_idx: int,
+        dtype: Optional[torch.dtype],
+        device: Optional[torch.device],
+        input_pos: int,
+        grace_period: int,
+        keep_initial_fraction: float,
+        next_grace_pos: Optional[int],
+        prefill_length: Optional[int],
+        token_pos: torch.Tensor,
+        next_positions: Optional[torch.Tensor],
+        normalize_scores: bool,
+        scores: torch.Tensor,
+    ):
+        super().__init__(
+            n_head,
+            n_query_groups,
+            head_size,
+            max_batch_size,
+            cache_length,
+            block_idx,
+            dtype,
+            device,
+            input_pos,
+            grace_period,
+            keep_initial_fraction,
+            next_grace_pos,
+            prefill_length,
+            token_pos,
+            next_positions,
+        )
+        self.normalize_scores = normalize_scores
+        self.scores = scores.clone()
+
+    def is_compatible(
+        self,
+        state_or_buffers: Union["KVCacheWithBuffersState", KVCacheBuffers],
+    ) -> Optional[str]:
+        return self._is_compatible(
+            state_or_buffers,
+            (
+                "grace_period",
+                "keep_initial_fraction",
+                "normalize_scores",
+            ),
+        )
 
 
 class H2OKVCachePolicy(AttnWeightsKVCachePolicy):
@@ -204,6 +264,19 @@ class H2OKVCachePolicy(AttnWeightsKVCachePolicy):
             sz_sc += sz
         return sz_total + sz_sc, dict(dct_sz, scores=sz_sc)
 
+    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+        super_state = super().get_state(driver_state)
+        return H2OKVCacheState(
+            **super_state.__dict__,
+            normalize_scores=self.normalize_scores,
+            scores=self.scores,
+        )
+
+    def set_state(self, state: KVCacheWithBuffersState):
+        assert isinstance(state, H2OKVCacheState)
+        super().set_state(state)
+        self.scores.copy_(state.scores)
+
 
 class VLengthInstantScoreMixin:
     """
@@ -278,6 +351,50 @@ class VLengthInstantScoreMixin:
             dtype=torch.float32,
             out=v_norm_buffer,
         )
+
+
+class VLengthH2OKVCacheState(H2OKVCacheState):
+    def __init__(
+        self,
+        n_head: int,
+        n_query_groups: int,
+        head_size: int,
+        max_batch_size: int,
+        cache_length: int,
+        block_idx: int,
+        dtype: Optional[torch.dtype],
+        device: Optional[torch.device],
+        input_pos: int,
+        grace_period: int,
+        keep_initial_fraction: float,
+        next_grace_pos: Optional[int],
+        prefill_length: Optional[int],
+        token_pos: torch.Tensor,
+        next_positions: Optional[torch.Tensor],
+        normalize_scores: bool,
+        scores: torch.Tensor,
+        v_norm: torch.Tensor,
+    ):
+        super().__init__(
+            n_head,
+            n_query_groups,
+            head_size,
+            max_batch_size,
+            cache_length,
+            block_idx,
+            dtype,
+            device,
+            input_pos,
+            grace_period,
+            keep_initial_fraction,
+            next_grace_pos,
+            prefill_length,
+            token_pos,
+            next_positions,
+            normalize_scores,
+            scores,
+        )
+        self.v_norm = v_norm.clone()
 
 
 class VLengthH2OKVCachePolicy(H2OKVCachePolicy, VLengthInstantScoreMixin):
@@ -384,6 +501,58 @@ class VLengthH2OKVCachePolicy(H2OKVCachePolicy, VLengthInstantScoreMixin):
         if copy_replay_log and self._replay_log is not None:
             result._set_replay_log(self._replay_log)
         return result
+
+    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+        super_state = super().get_state(driver_state)
+        return VLengthH2OKVCacheState(
+            **super_state.__dict__,
+            v_norm=self.v_norm,
+        )
+
+    def set_state(self, state: KVCacheWithBuffersState):
+        assert isinstance(state, VLengthH2OKVCacheState)
+        super().set_state(state)
+        self.v_norm.copy_(state.v_norm)
+
+
+class H2OOriginalKVCacheState(AttnWeightsKVCacheState):
+    def __init__(
+        self,
+        n_head: int,
+        n_query_groups: int,
+        head_size: int,
+        max_batch_size: int,
+        cache_length: int,
+        block_idx: int,
+        dtype: Optional[torch.dtype],
+        device: Optional[torch.device],
+        input_pos: int,
+        grace_period: int,
+        keep_initial_fraction: float,
+        next_grace_pos: Optional[int],
+        prefill_length: Optional[int],
+        token_pos: torch.Tensor,
+        next_positions: Optional[torch.Tensor],
+        scores: torch.Tensor,
+    ):
+        super().__init__(
+            n_head,
+            n_query_groups,
+            head_size,
+            max_batch_size,
+            cache_length,
+            block_idx,
+            dtype,
+            device,
+            input_pos,
+            grace_period,
+            keep_initial_fraction,
+            next_grace_pos,
+            prefill_length,
+            token_pos,
+            next_positions,
+        )
+        self.scores = scores.clone()
 
 
 REMOVE_ARG_NAMES = (
@@ -493,3 +662,15 @@ class H2OOriginalKVCachePolicy(AttnWeightsKVCachePolicy):
         sz_sc = numel * bits_for_torch_dtype(torch.float32)
         sz_total, dct_sz = super().size_estimate_apriori(params, **kwargs)
         return sz_total + sz_sc, dict(dct_sz, scores=sz_sc)
+
+    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+        super_state = super().get_state(driver_state)
+        return H2OOriginalKVCacheState(
+            **super_state.__dict__,
+            scores=self.scores,
+        )
+
+    def set_state(self, state: KVCacheWithBuffersState):
+        assert isinstance(state, H2OOriginalKVCacheState)
+        super().set_state(state)
+        self.scores.copy_(state.scores)
