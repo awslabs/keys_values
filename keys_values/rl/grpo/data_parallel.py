@@ -95,6 +95,10 @@ def aggregate_step_metrics(per_rank: List[Dict[str, Any]]) -> Dict[str, Any]:
     for key in ("grad_peak_device_mib", "parked_peak_mib", "parked_peak_count"):
         if key in metrics[0]:
             out[key] = max(m[key] for m in metrics)
+    for key in ("rollout_logp_abs_gap", "rollout_kl", "rollout_is_capped_frac"):
+        # Rollout/trainer mismatch: mean over the update's prompts
+        if key in metrics[0]:
+            out[key] = sum(m[key] for m in metrics) / len(metrics)
     if "grad_sdpa_mode" in metrics[0]:
         # SDPA mode of the gradient cells (flexattention / qpadded-pytorch)
         out["grad_sdpa_mode"] = metrics[0]["grad_sdpa_mode"]

@@ -223,6 +223,7 @@ def _dense_baseline_backward(
     advantages_all = head._advantages
     old_logps_all = head._old_logps
     mask_all = head._mask
+    rollout_logps_all = head._rollout_logps
     try:
         # Free the (now detached) sparse cache buffers for the duration of
         # the dense pass. They are reallocated lazily on the next forward.
@@ -257,6 +258,9 @@ def _dense_baseline_backward(
                 advantages=advantages_all[b : b + 1],
                 old_logps=None if old_logps_all is None else old_logps_all[b : b + 1],
                 mask=None if mask_all is None else mask_all[b : b + 1],
+                rollout_logps=(
+                    None if rollout_logps_all is None else rollout_logps_all[b : b + 1]
+                ),
             )
             hidden = gpt_model(model_input_ids[b : b + 1], skip_lm_head=True)
             hidden = hidden[:, -num:, :]  # positions that predict completions
@@ -280,7 +284,10 @@ def _dense_baseline_backward(
         for block, fwd in zip(blocks, orig_forwards):
             block.forward = fwd
         head.set_batch(
-            advantages=advantages_all, old_logps=old_logps_all, mask=mask_all
+            advantages=advantages_all,
+            old_logps=old_logps_all,
+            mask=mask_all,
+            rollout_logps=rollout_logps_all,
         )
         gpt_model.assign_kv_caches(kv_caches)
     return loss
@@ -336,6 +343,7 @@ def _chunked_micro_batched_backward(
     advantages_all = head._advantages
     old_logps_all = head._old_logps
     mask_all = head._mask
+    rollout_logps_all = head._rollout_logps
 
     def _denom(targets: torch.Tensor) -> float:
         num_entries = head.num_target_entries(targets)
@@ -356,6 +364,9 @@ def _chunked_micro_batched_backward(
                 advantages=advantages_all[start:end],
                 old_logps=None if old_logps_all is None else old_logps_all[start:end],
                 mask=None if mask_all is None else mask_all[start:end],
+                rollout_logps=(
+                    None if rollout_logps_all is None else rollout_logps_all[start:end]
+                ),
             )
             denom_mb = _denom(completions[start:end])
             scale_factor = grad_scale * mb * denom_mb / (batch_size * denom_full)
@@ -372,7 +383,10 @@ def _chunked_micro_batched_backward(
             parked_count = max(parked_count, pc)
     finally:
         head.set_batch(
-            advantages=advantages_all, old_logps=old_logps_all, mask=mask_all
+            advantages=advantages_all,
+            old_logps=old_logps_all,
+            mask=mask_all,
+            rollout_logps=rollout_logps_all,
         )
     return loss, parked_bytes, parked_count
 
@@ -460,6 +474,7 @@ def grpo_step(
     epsilon_low: float = 0.2,
     epsilon_high: float = 0.2,
     rescore_old_logps: bool = False,
+    rollout_is_cap: float | None = None,
     profile: bool = False,
     zero_grad: bool = True,
     optimizer_step: bool = True,
@@ -479,12 +494,18 @@ def grpo_step(
     caches are used for generation, old-log-prob scoring, and the gradient
     pass.
 
-    Old log-probs are captured *during* generation by default (the rollout
-    forward pass already produces the exact sampling logits), so the separate
-    scoring forward pass is skipped. Set ``rescore_old_logps=True`` to instead
-    recompute them with :func:`compute_logprobs` -- useful for A/B comparison
-    or to force old==new-policy semantics on the first inner step with a dense
-    cache.
+    The sampling log-probs are captured *during* generation (the rollout
+    forward pass already produces the sampling logits). They do not enter the
+    PPO ratio: by default its old policy is the gradient pass's own detached
+    log-prob (ratio 1, no scoring pass). With an evicting cache the rollout
+    (eviction per decoded token) and the gradient pass (eviction per
+    ``chunk_size`` chunk) see different caches, so the trainer's policy is
+    not the sampling policy. The captured log-probs measure that gap
+    (``rollout_logp_abs_gap``, ``rollout_kl`` in the metrics) and, with
+    ``rollout_is_cap``, correct it by truncated importance sampling (see
+    :class:`GRPOLossHeadModel`). Set ``rescore_old_logps=True`` to
+    recompute old log-probs with :func:`compute_logprobs` (multi-epoch
+    updates, A/B comparison).
 
     Parameters
     ----------
@@ -521,8 +542,16 @@ def grpo_step(
         (default), an object is created from `fast_generate_chunk_size` and
         deleted before the gradient pass, which frees that replica.
     rescore_old_logps : bool
-        If ``True``, recompute old log-probs with a separate scoring pass
-        instead of using the values captured during generation.
+        If ``True``, recompute old log-probs with a separate scoring pass and
+        use them in the PPO ratio (default: the gradient pass's own detached
+        log-probs). Also logs ``logp_skew_decode_vs_forward``.
+    rollout_is_cap : float | None
+        Truncated importance sampling against the rollout policy: every
+        per-token loss is multiplied by the detached weight
+        ``min(pi_train / pi_rollout, rollout_is_cap)``, ``pi_rollout`` being
+        the log-probs captured during generation. ``None`` (default): no
+        correction, today's objective. Typical value: 2. Without eviction the
+        weights are 1 up to numerics, so the objective is unchanged.
     profile : bool
         If ``True``, include per-phase wall-clock timings (ms) in the returned
         metrics: ``gen_time_ms``, ``score_time_ms``, ``grad_time_ms``.
@@ -561,6 +590,9 @@ def grpo_step(
     dict
         Metrics: ``loss``, ``mean_reward``, ``mean_advantage``,
         ``advantage_std``, ``completion_len``, ``total_completions``,
+        ``rollout_logp_abs_gap``, ``rollout_kl`` (rollout/trainer mismatch,
+        see :meth:`GRPOLossHeadModel.rollout_stats`; plus
+        ``rollout_is_capped_frac`` with ``rollout_is_cap``),
         ``grad_sdpa_mode`` (SDPA mode of the gradient cells; not with
         ``dense_baseline``) (plus timing keys if ``profile=True``).
     """
@@ -621,10 +653,12 @@ def grpo_step(
     full_ids = torch.cat([expanded_prompts, completions], dim=1)
     model_input_ids = full_ids[:, :-1]
 
-    # 4. Old (sampling) log-probs. Default (single-epoch GRPO): none -- the
-    #    loss head reuses the gradient pass's own forward (policy_logp.detach()),
-    #    so the ratio is exactly 1 and no separate scoring pass runs. Set
-    #    rescore_old_logps=True for multi-epoch updates / comparison.
+    # 4. Old log-probs of the PPO ratio. Default (single-epoch GRPO): none --
+    #    the loss head reuses the gradient pass's own forward
+    #    (policy_logp.detach()), so the ratio is exactly 1 and no separate
+    #    scoring pass runs. Set rescore_old_logps=True for multi-epoch updates
+    #    / comparison. The rollout's own log-probs (`gen_logps`) go to the
+    #    head separately, for the mismatch statistics and `rollout_is_cap`.
     times["score_time_ms"] = 0.0
     old_logps = None
     if rescore_old_logps:
@@ -647,8 +681,11 @@ def grpo_step(
         epsilon_high=epsilon_high,
         temperature=temperature,
         per_sequence_norm=per_sequence_norm,
+        rollout_is_cap=rollout_is_cap,
     )
-    head.set_batch(advantages=advantages, old_logps=old_logps, mask=mask)
+    head.set_batch(
+        advantages=advantages, old_logps=old_logps, mask=mask, rollout_logps=gen_logps
+    )
     # The reordered / GQA-expanded K/V an "ext-*" annotation describes can be
     # saved twice in the autograd graph, under both FlexAttention and
     # query-padded SDPA in the cells. `may_match_twice` keeps the annotation
@@ -727,6 +764,7 @@ def grpo_step(
         "completion_len": completion_len,
         "total_completions": total,
         "mean_completion_tokens": float(mask.sum(dim=-1).mean().item()),
+        **head.rollout_stats(),
     }
     # Memory accounting for the gradient pass. `grad_peak_device_mib` is the
     # device peak during backward (comparable across the chunked and dense

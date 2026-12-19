@@ -737,3 +737,103 @@ def test_grpo_step_trains_lora_adapters():
     assert all(not torch.equal(b, a.detach()) for b, a in zip(before_lora, trainable))
     assert all(torch.equal(b, a.detach()) for b, a in zip(before_frozen, frozen))
     assert not torch.equal(before_comp, greedy_completion())
+
+
+def _mismatch_step(
+    cache_length,
+    prompt_len,
+    max_new_tokens=8,
+    chunk_size=8,
+    lr=0.0,
+    **kwargs,
+):
+    """One grpo_step on the tiny model with `lastrec` caches; returns
+    (metrics, grads). Fixed seeds: identical rollout across calls."""
+    torch.manual_seed(7)
+    num_prompts, group_size = 2, 2
+    gpt_model, config = _make_model_with_caches(num_prompts * group_size, cache_length)
+    prompt_ids = torch.randint(0, config.vocab_size, (num_prompts, prompt_len))
+
+    def reward_fn(prompts, completions):
+        return completions.float().mean(dim=1)
+
+    optimizer = torch.optim.SGD(gpt_model.parameters(), lr=lr)
+    torch.manual_seed(11)
+    metrics = grpo_step(
+        gpt_model=gpt_model,
+        prompt_ids=prompt_ids,
+        reward_fn=reward_fn,
+        optimizer=optimizer,
+        group_size=group_size,
+        max_new_tokens=max_new_tokens,
+        chunk_size=chunk_size,
+        temperature=1.0,
+        **kwargs,
+    )
+    grads = {
+        name: p.grad.detach().clone()
+        for name, p in gpt_model.named_parameters()
+        if p.grad is not None
+    }
+    return metrics, grads
+
+
+def test_rollout_trainer_mismatch_is_zero_without_eviction():
+    """Cache longer than prompt + completion: rollout and gradient pass see
+    the same context, so the trainer's log-probs equal the sampling ones."""
+    metrics, _ = _mismatch_step(cache_length=64, prompt_len=12)
+    assert metrics["rollout_logp_abs_gap"] < 1e-5
+    assert abs(metrics["rollout_kl"]) < 1e-6
+    assert "rollout_is_capped_frac" not in metrics
+
+
+def test_rollout_trainer_mismatch_with_eviction():
+    """The issue: with an evicting cache (24-token prompt, 16 slots) the
+    rollout evicts after every decoded token and the gradient pass after
+    every 8-token chunk, so they see different caches and the trainer's
+    log-probs differ from the sampling ones. The head's measurement agrees
+    with an independent rescoring pass (`rescore_old_logps=True`, whose
+    forward is chunked like the gradient pass)."""
+    metrics, _ = _mismatch_step(cache_length=16, prompt_len=24, rescore_old_logps=True)
+    gap = metrics["rollout_logp_abs_gap"]
+    assert gap > 1e-3
+    assert metrics["rollout_kl"] > 0
+    torch.testing.assert_close(
+        torch.tensor(gap),
+        torch.tensor(metrics["logp_skew_decode_vs_forward"]),
+        rtol=1e-4,
+        atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize("dense_baseline", [False, True])
+def test_rollout_is_cap_is_noop_without_eviction(dense_baseline):
+    """Without eviction the importance weights are 1 up to numerics, so the
+    corrected objective has the same gradients (chunked and dense arms)."""
+    _, g_off = _mismatch_step(
+        cache_length=64, prompt_len=12, dense_baseline=dense_baseline
+    )
+    m_on, g_on = _mismatch_step(
+        cache_length=64,
+        prompt_len=12,
+        dense_baseline=dense_baseline,
+        rollout_is_cap=2.0,
+    )
+    assert m_on["rollout_is_capped_frac"] == 0.0
+    assert g_off and set(g_off) == set(g_on)
+    for name in g_off:
+        torch.testing.assert_close(g_on[name], g_off[name], msg=name)
+
+
+def test_rollout_is_cap_changes_gradient_with_eviction():
+    """With eviction the weights differ from 1 and the gradient changes; the
+    micro-batched backward slices the rollout log-probs like the other
+    per-sequence state, so it reproduces the full-batch corrected gradient."""
+    kw = dict(cache_length=16, prompt_len=24)
+    _, g_off = _mismatch_step(**kw)
+    m_on, g_on = _mismatch_step(rollout_is_cap=2.0, **kw)
+    _, g_mb = _mismatch_step(rollout_is_cap=2.0, grad_micro_batch=1, **kw)
+    assert 0.0 <= m_on["rollout_is_capped_frac"] <= 1.0
+    assert any(not torch.allclose(g_on[n], g_off[n]) for n in g_off)
+    for name in g_on:
+        torch.testing.assert_close(g_mb[name], g_on[name], rtol=1e-4, atol=1e-6)
