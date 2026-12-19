@@ -228,6 +228,68 @@ def extract_index(
     return result
 
 
+def _none_or_copy(x: Optional[list]) -> Optional[list]:
+    return None if x is None else x.copy()
+
+
+class SmartInitialLastRecentlyInsertedKVCacheState(KVCacheWithBuffersState):
+    def __init__(
+        self,
+        n_head: int,
+        n_query_groups: int,
+        head_size: int,
+        max_batch_size: int,
+        cache_length: int,
+        block_idx: int,
+        dtype: Optional[torch.dtype],
+        device: Optional[torch.device],
+        input_pos: int,
+        max_initial_fraction: float,
+        include_end_string: bool,
+        pad_id: int,
+        range_is_prefix: bool,
+        token_pos: torch.Tensor,
+        next_position: Optional[List[int]],
+        protected_start: Optional[List[Optional[int]]],
+        protected_end: Optional[List[Optional[int]]],
+        current_length: int,
+    ):
+        super().__init__(
+            n_head,
+            n_query_groups,
+            head_size,
+            max_batch_size,
+            cache_length,
+            block_idx,
+            dtype,
+            device,
+            input_pos,
+        )
+        self.max_initial_fraction = max_initial_fraction
+        self.include_end_string = include_end_string
+        self.pad_id = pad_id
+        self.range_is_prefix = range_is_prefix
+        self.token_pos = token_pos.clone()
+        self.next_position = _none_or_copy(next_position)
+        self.protected_start = _none_or_copy(protected_start)
+        self.protected_end = _none_or_copy(protected_end)
+        self.current_length = current_length
+
+    def is_compatible(
+        self,
+        state_or_buffers: Union["KVCacheWithBuffersState", KVCacheBuffers],
+    ) -> Optional[str]:
+        return self._is_compatible(
+            state_or_buffers,
+            (
+                "max_initial_fraction",
+                "include_end_string",
+                "pad_id",
+                "range_is_prefix: bool",
+            ),
+        )
+
+
 class SmartInitialLastRecentlyInsertedKVCachePolicy(
     DefaultKVCachePolicy,
     NextPositionsMixin,
@@ -589,3 +651,27 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(
             **index_kwargs,
         )
         return torch.cat([index for index, _, _ in indexes], dim=-1)
+
+    def get_state(
+        self, driver_state: KVCacheWithBuffersState
+    ) -> KVCacheWithBuffersState:
+        return SmartInitialLastRecentlyInsertedKVCacheState(
+            **driver_state.__dict__,
+            max_initial_fraction=self.max_initial_fraction,
+            include_end_string=self.include_end_string,
+            pad_id=self._pad_id,
+            range_is_prefix=self.range_is_prefix,
+            token_pos=self.token_pos,
+            next_position=self.next_position,
+            protected_start=self.protected_start,
+            protected_end=self.protected_end,
+            current_length=self._current_length,
+        )
+
+    def set_state(self, state: KVCacheWithBuffersState):
+        assert isinstance(state, SmartInitialLastRecentlyInsertedKVCacheState)
+        self.token_pos.copy_(state.token_pos)
+        self.next_position = state.next_position
+        self.protected_start = state.protected_start
+        self.protected_end = state.protected_end
+        self._current_length = state.current_length

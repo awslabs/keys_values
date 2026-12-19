@@ -316,7 +316,9 @@ class KVCachePolicy(torch.nn.Module):
         """
         raise NotImplementedError
 
-    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+    def get_state(
+        self, driver_state: KVCacheWithBuffersState
+    ) -> KVCacheWithBuffersState:
         """
         Supports :class:`ReplayKVCacheBuffers` for token generation with
         efficient buffer rollback. Subclasses for which the policy state
@@ -654,5 +656,3 @@ class KVCacheDriver(torch.nn.Module):
                 raise ValueError(
                     f"positions.shape = {positions.shape}: Must be 3D with final axis >= {num}"
                 )
-
-

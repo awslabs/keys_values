@@ -27,8 +27,6 @@ import torch
 import torch.nn as nn
 from torch.linalg import vector_norm
 
-from keys_values.config import Config
-from keys_values.kvcache.new import GenericKVCache
 from litgpt.scripts.convert_hf_checkpoint import qkv_reassemble
 
 from keys_values.attention.base import (
@@ -37,9 +35,10 @@ from keys_values.attention.base import (
     do_softcapping,
 )
 from keys_values.attention.use_eager_kernel import transform_mha_kwargs
+from keys_values.config import Config
 from keys_values.kvcache.base import KVCacheParams, KVCache
-from keys_values.rope_utils import ContextWidthType
 from keys_values.kvcache.buffers import DefaultKVCacheBuffers, KVCacheBuffersParams
+from keys_values.rope_utils import ContextWidthType
 from keys_values.utils import copy_parameters
 
 # See `GPT.set_start_of_layer_hook`. A start of layer hook is called just before
@@ -120,8 +119,9 @@ class GPT(nn.Module):
                 training. It can also be smaller.
 
         """
-        from keys_values.kvcache.new.policy import DenseKVCachePolicy
         from keys_values.kvcache.basics import DenseKVCache
+        from keys_values.kvcache.new.generic_cache import GenericKVCache
+        from keys_values.kvcache.new.policy import DenseKVCachePolicy
 
         self._max_seq_length[:] = value
         # KV caches and sequence length.
@@ -840,7 +840,7 @@ class CausalSelfAttention(nn.Module):
         dtype: Optional[torch.dtype] = None,
         max_sequence_length: Optional[int] = None,
     ):
-        from keys_values.kvcache.new.basics import GenericKVCache
+        from keys_values.kvcache.new.generic_cache import GenericKVCache
         from keys_values.kvcache.new.policy import DenseKVCachePolicy
         from keys_values.kvcache.new.driver import KVCacheDriverWithBuffers
 

@@ -264,7 +264,9 @@ class H2OKVCachePolicy(AttnWeightsKVCachePolicy):
             sz_sc += sz
         return sz_total + sz_sc, dict(dct_sz, scores=sz_sc)
 
-    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+    def get_state(
+        self, driver_state: KVCacheWithBuffersState
+    ) -> KVCacheWithBuffersState:
         super_state = super().get_state(driver_state)
         return H2OKVCacheState(
             **super_state.__dict__,
@@ -502,7 +504,9 @@ class VLengthH2OKVCachePolicy(H2OKVCachePolicy, VLengthInstantScoreMixin):
             result._set_replay_log(self._replay_log)
         return result
 
-    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+    def get_state(
+        self, driver_state: KVCacheWithBuffersState
+    ) -> KVCacheWithBuffersState:
         super_state = super().get_state(driver_state)
         return VLengthH2OKVCacheState(
             **super_state.__dict__,
@@ -663,7 +667,9 @@ class H2OOriginalKVCachePolicy(AttnWeightsKVCachePolicy):
         sz_total, dct_sz = super().size_estimate_apriori(params, **kwargs)
         return sz_total + sz_sc, dict(dct_sz, scores=sz_sc)
 
-    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+    def get_state(
+        self, driver_state: KVCacheWithBuffersState
+    ) -> KVCacheWithBuffersState:
         super_state = super().get_state(driver_state)
         return H2OOriginalKVCacheState(
             **super_state.__dict__,

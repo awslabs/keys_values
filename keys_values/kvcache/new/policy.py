@@ -600,7 +600,9 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin
             return_tensor=True,
         )
 
-    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+    def get_state(
+        self, driver_state: KVCacheWithBuffersState
+    ) -> KVCacheWithBuffersState:
         return LastRecentlyInsertedKVCacheState(
             **driver_state.__dict__,
             init_grace_tokens=self.init_grace_tokens,
@@ -629,4 +631,3 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin
             rsz = cl2 - sz
             if rsz > 0:
                 self.token_pos[igt : (igt + rsz)] = entries[sz:]
-

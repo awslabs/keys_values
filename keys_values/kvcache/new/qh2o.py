@@ -283,7 +283,9 @@ class QuantizedH2OKVCachePolicy(H2OKVCachePolicy):
             result._set_replay_log(self._replay_log)
         return result
 
-    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+    def get_state(
+        self, driver_state: KVCacheWithBuffersState
+    ) -> KVCacheWithBuffersState:
         super_state = super().get_state(driver_state)
         return QuantizedH2OKVCacheState(
             **super_state.__dict__,
@@ -442,7 +444,9 @@ class QuantizedVLengthH2OKVCachePolicy(
             result._set_replay_log(self._replay_log)
         return result
 
-    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+    def get_state(
+        self, driver_state: KVCacheWithBuffersState
+    ) -> KVCacheWithBuffersState:
         super_state = super().get_state(driver_state)
         return QuantizedVLengthH2OKVCacheState(
             **super_state.__dict__,

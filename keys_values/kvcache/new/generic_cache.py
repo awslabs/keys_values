@@ -186,7 +186,9 @@ class GenericKVCache(KVCache, NextPositionsMixin):
 
         """
         if not isinstance(self.driver, KVCacheDriverWithBuffers):
-            raise TypeError("get_state requires driver of type KVCacheDriverWithBuffers")
+            raise TypeError(
+                "get_state requires driver of type KVCacheDriverWithBuffers"
+            )
         driver_state = self.driver.get_state()
         return self.policy.get_state(driver_state)
 
@@ -196,7 +198,9 @@ class GenericKVCache(KVCache, NextPositionsMixin):
         cache_state: Optional[KVCacheWithBuffersState] = None,
     ):
         if not isinstance(self.driver, KVCacheDriverWithBuffers):
-            raise TypeError("switch_buffers requires driver of type KVCacheDriverWithBuffers")
+            raise TypeError(
+                "switch_buffers requires driver of type KVCacheDriverWithBuffers"
+            )
         self.driver.switch_buffers(new_buffers, cache_state)
         if cache_state is not None:
             self.policy.set_state(cache_state)

@@ -786,7 +786,9 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
                 self.n_query_groups,
             )
 
-    def get_state(self, driver_state: KVCacheWithBuffersState) -> KVCacheWithBuffersState:
+    def get_state(
+        self, driver_state: KVCacheWithBuffersState
+    ) -> KVCacheWithBuffersState:
         return AttnWeightsKVCacheState(
             **driver_state.__dict__,
             grace_period=self.grace_period,
