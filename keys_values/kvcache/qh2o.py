@@ -25,7 +25,10 @@ from keys_values.kvcache.h2o import (
     H2OKVCacheState,
 )
 from keys_values.kvcache.new.h2o import VLengthInstantScoreMixin
-from keys_values.kvcache.new.qh2o import DEFAULT_COMBINATION_CONSTANT, DEFAULT_SCRATCH_BLOCKSIZE
+from keys_values.kvcache.new.qh2o import (
+    DEFAULT_COMBINATION_CONSTANT,
+    DEFAULT_SCRATCH_BLOCKSIZE,
+)
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
 
 

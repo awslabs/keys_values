@@ -17,12 +17,12 @@ from typing import List, Optional, Tuple, Dict
 import torch
 
 from keys_values.attention import KeysAndValues
-from keys_values.kvcache.basics import KVCacheWithBuffers
 from keys_values.kvcache.buffers import (
     KVCacheBuffers,
     PositionsType,
     KVCacheBuffersParams,
 )
+from keys_values.kvcache.new.factory import extract_buffers
 from keys_values.kvcache.quant_buffers import (
     QuantizedKVCacheBuffers,
     TestingKVCacheBuffers,
@@ -229,6 +229,7 @@ class ReplayKVCacheBuffers(KVCacheBuffers):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         self.quant_buffers._assert_buffers_allocated()
         if self._need_to_replay():
+            # TODO: Could use `self.quant_buffers` here?
             self.dequant_buffers.set_quantized_cache(self)
             self._replay_updates()
         return self.dequant_buffers.get_slots(positions)
@@ -241,6 +242,7 @@ class ReplayKVCacheBuffers(KVCacheBuffers):
     ) -> KeysAndValues:
         self.quant_buffers._assert_buffers_allocated()
         if self._need_to_replay():
+            # TODO: Could use `self.quant_buffers` here?
             self.dequant_buffers.set_quantized_cache(self)
             self._replay_updates()
         keys = self.dequant_buffers.k_buff[: self.batch_size, ...]
@@ -448,12 +450,13 @@ class ModelForTokenGeneration:
         if not gpt_model.are_kv_caches_assigned():
             raise ValueError("gpt_model must have assigned kv_caches")
         for layer_idx, cache in enumerate(gpt_model.get_kv_caches()):
-            if not isinstance(cache, KVCacheWithBuffers):
+            kv_buffers = extract_buffers(cache)
+            if kv_buffers is None:
                 raise ValueError(
-                    f"Cache for layer {layer_idx} is not a KVCacheWithBuffers"
+                    f"Cache for layer {layer_idx} does not maintain kv_buffers"
                 )
             if not isinstance(
-                cache.kv_buffers, (QuantizedKVCacheBuffers, TestingKVCacheBuffers)
+                kv_buffers, (QuantizedKVCacheBuffers, TestingKVCacheBuffers)
             ):
                 raise ValueError(
                     f"Cache for layer {layer_idx} does not have buffers of type QuantizedKVCacheBuffers"
@@ -465,29 +468,29 @@ class ModelForTokenGeneration:
     def switch_status(self, token_generating: bool):
         if token_generating == self.is_token_generating:
             return
+        buffers = [extract_buffers(cache) for cache in self.gpt_model.get_kv_caches()]
         if token_generating:
             # False -> True: Switch in replay buffers
             self._cache_states = []
-            for cache in self.gpt_model.get_kv_caches():
+            for cache, buffer in zip(self.gpt_model.get_kv_caches(), buffers):
                 self._cache_states.append(cache.get_state())
-                cache.switch_buffers(ReplayKVCacheBuffers(cache.kv_buffers))
+                cache.switch_buffers(ReplayKVCacheBuffers(buffer))
         else:
             # True -> False: Switch back to base buffers
             assert (
                 self._cache_states is not None
                 and len(self._cache_states) == self.gpt_model.config.n_layer
             )
-            if any(
-                c.kv_buffers.base_has_been_updated
-                for c in self.gpt_model.get_kv_caches()
-            ):
+            if any(buffer.base_has_been_updated for buffer in buffers):
                 raise IndexError(
                     "At least one of the base KV cache buffers have been "
                     "updated. Cannot switch status back."
                 )
-            for cache, state in zip(self.gpt_model.get_kv_caches(), self._cache_states):
+            for cache, buffer, state in zip(
+                self.gpt_model.get_kv_caches(), buffers, self._cache_states
+            ):
                 cache.switch_buffers(
-                    new_buffers=cache.kv_buffers.quant_buffers,
+                    new_buffers=buffer.quant_buffers,
                     cache_state=state,
                 )
             self._cache_states = None
