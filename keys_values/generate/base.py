@@ -203,6 +203,8 @@ def generate_fn(
                 if stop_progress[i] == len(seq):
                     if include_eos:
                         yield from tokens[yielded_idx:]
+                    if deallocate_cache_buffers:
+                        deallocate_kv_cache_buffers_of_model(gpt_model)
                     return
             else:
                 stop_progress[i] = 0
