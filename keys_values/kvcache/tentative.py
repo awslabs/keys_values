@@ -29,12 +29,6 @@ import torch
 
 from keys_values.attention import KeysAndValues
 from keys_values.kvcache.base import KVCache
-from keys_values.kvcache.basics import (
-    DenseKVCache,
-    KVCacheWithBuffers,
-    LastRecentlyInsertedKVCache,
-    LastRecentlyInsertedKVCacheState,
-)
 from keys_values.kvcache.buffers import (
     DefaultKVCacheBuffers,
     KVCacheBuffers,
@@ -259,31 +253,33 @@ def _advance_state(
 ) -> KVCacheWithBuffersState:
     """
     Args:
-        state: State of a :class:`DenseKVCache` or
-            :class:`LastRecentlyInsertedKVCache`
+        state: State of a KV cache with :class:`DenseKVCachePolicy` or
+            :class:`LastRecentlyInsertedKVCachePolicy`
         num: Number of tokens inserted after `state`
 
     Returns:
         State after inserting `num` more tokens
 
     """
+    from keys_values.kvcache.new.policy import (
+        LastRecentlyInsertedKVCacheState,
+        LastRecentlyInsertedKVCachePolicy,
+    )
+
     new_state = copy.copy(state)
     new_state.input_pos = state.input_pos + num
-    if type(state) is LastRecentlyInsertedKVCacheState:
-        # Same updates as in `LastRecentlyInsertedKVCache._forward_internal`
-        start = state.init_grace_tokens
-        end = state.cache_length
-        next_position = state.next_position
-        num_left = num
-        while num_left > 0:
-            num_part = min(num_left, end - next_position)
-            next_position += num_part
-            num_left -= num_part
-            if next_position == end:
-                next_position = start
-        new_state.next_position = next_position
-    elif type(state) is not KVCacheWithBuffersState:
-        raise NotImplementedError(f"State of type {type(state)} is not supported")
+    if isinstance(state, LastRecentlyInsertedKVCacheState):
+        new_state.token_pos = state.token_pos.clone()
+        # Same updates as in `LastRecentlyInsertedKVCachePolicy._forward`
+        new_state.next_position = LastRecentlyInsertedKVCachePolicy.update_token_pos_and_next_position(
+            num=num,
+            token_pos=new_state.token_pos,
+            next_position=state.next_position,
+            cache_length=state.cache_length,
+            input_pos=state.input_pos,
+            device=state.device,
+            start=state.init_grace_tokens,
+        )
     return new_state
 
 

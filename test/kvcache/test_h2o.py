@@ -314,7 +314,7 @@ def test_token_pos_and_pos_log(device, dtype):
     # The cache sorts its own scores, which are only close to `scores`, so
     # near-ties may be ordered differently. Check that the cache's order is
     # a permutation of the slots and sorts `scores` up to the tolerance above.
-    next_positions = kv_cache.next_positions(pos).clone()
+    next_positions = kv_cache.policy.next_positions(pos).clone()
     torch.testing.assert_close(
         next_positions.sort(dim=-1).values,
         torch.arange(pos, device=device).expand(*shape, -1),

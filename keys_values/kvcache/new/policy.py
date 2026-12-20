@@ -493,6 +493,36 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin
             self.n_query_groups,
         )
 
+    @staticmethod
+    def update_token_pos_and_next_position(
+        num: int,
+        token_pos: torch.Tensor,
+        next_position: int,
+        cache_length: int,
+        input_pos: int,
+        device: torch.device,
+        start: int,
+    ) -> int:
+        np = next_position
+        num1 = min(num, cache_length - np)
+        diff = num - num1
+        ntp = input_pos
+        ind_kwargs = dict(device=device, dtype=torch.int)
+        token_pos[np : (np + num1)] = torch.arange(
+            ntp,
+            ntp + num1,
+            **ind_kwargs,
+        )
+        np += num1
+        if diff > 0 or np == cache_length:
+            token_pos[start : (start + diff)] = torch.arange(
+                ntp + num1,
+                ntp + num,
+                **ind_kwargs,
+            )
+            np = start + diff
+        return np
+
     def _forward(
         self,
         query: Optional[torch.Tensor],
@@ -521,24 +551,15 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin
                     self.batch_size,
                     self.n_query_groups,
                 )
-        np = self.next_position
-        num1 = min(num, self.cache_length - np)
-        diff = num - num1
-        ntp = self._input_pos
-        self.token_pos[np : (np + num1)] = torch.arange(
-            ntp,
-            ntp + num1,
-            **ind_kwargs,
+        self.next_position = self.update_token_pos_and_next_position(
+            num=num,
+            token_pos=self.token_pos,
+            next_position=self.next_position,
+            cache_length=self.cache_length,
+            input_pos=self._input_pos,
+            device=device,
+            start=start,
         )
-        np += num1
-        if diff > 0 or np == self.cache_length:
-            self.token_pos[start : (start + diff)] = torch.arange(
-                ntp + num1,
-                ntp + num,
-                **ind_kwargs,
-            )
-            np = start + diff
-        self.next_position = np
         self._current_length = min(self._input_pos + num, self.cache_length)
         return positions
 
@@ -620,3 +641,4 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin
         super().set_state(state)
         self.next_position = state.next_position
         self.token_pos.copy_(state.token_pos)
+        self._current_length = min(state.input_pos, self._cache_length)
