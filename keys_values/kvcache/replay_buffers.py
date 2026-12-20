@@ -532,7 +532,6 @@ class ModelForTokenGeneration:
 
         if not gpt_model.are_kv_caches_assigned():
             raise ValueError("gpt_model must have assigned kv_caches")
-        self._kv_buffers = []
         for layer_idx, cache in enumerate(gpt_model.get_kv_caches()):
             buffer = extract_buffers(cache)
             if buffer is None:
@@ -543,20 +542,22 @@ class ModelForTokenGeneration:
                 raise ValueError(
                     f"Cache for layer {layer_idx} does not have buffers of type QuantizedKVCacheBuffers"
                 )
-            self._kv_buffers.append(buffer)
         self.gpt_model = gpt_model
         self.is_token_generating = False
         self._cache_states = None
 
     def switch_status(self, token_generating: bool):
+        from keys_values.kvcache.new.factory import extract_buffers
+
         if token_generating == self.is_token_generating:
             return
+        buffers = [extract_buffers(cache) for cache in self.gpt_model.get_kv_caches()]
         if token_generating:
             # False -> True: Switch in replay buffers
             self._cache_states = []
             for cache, buffer in zip(
                 self.gpt_model.get_kv_caches(),
-                self._kv_buffers,
+                buffers,
             ):
                 self._cache_states.append(cache.get_state())
                 cache.switch_buffers(ReplayKVCacheBuffers(buffer))
@@ -566,14 +567,14 @@ class ModelForTokenGeneration:
                 self._cache_states is not None
                 and len(self._cache_states) == self.gpt_model.config.n_layer
             )
-            if any(buffer.base_has_been_updated for buffer in self._kv_buffers):
+            if any(buffer.base_has_been_updated for buffer in buffers):
                 raise IndexError(
                     "At least one of the base KV cache buffers have been "
                     "updated. Cannot switch status back."
                 )
             for cache, buffer, state in zip(
                 self.gpt_model.get_kv_caches(),
-                self._kv_buffers,
+                buffers,
                 self._cache_states,
             ):
                 cache.switch_buffers(

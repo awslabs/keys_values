@@ -801,6 +801,7 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
 
     def set_state(self, state: KVCacheWithBuffersState):
         assert isinstance(state, AttnWeightsKVCacheState)
+        super().set_state(state)
         self.next_grace_pos = state.next_grace_pos
         self.prefill_length = state.prefill_length
         self.token_pos.copy_(state.token_pos)

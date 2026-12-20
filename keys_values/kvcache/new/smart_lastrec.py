@@ -670,6 +670,7 @@ class SmartInitialLastRecentlyInsertedKVCachePolicy(
 
     def set_state(self, state: KVCacheWithBuffersState):
         assert isinstance(state, SmartInitialLastRecentlyInsertedKVCacheState)
+        super().set_state(state)
         self.token_pos.copy_(state.token_pos)
         self.next_position = state.next_position
         self.protected_start = state.protected_start

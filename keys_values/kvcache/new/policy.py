@@ -316,6 +316,9 @@ class DefaultKVCachePolicy(KVCachePolicy):
         """
         raise NotImplementedError
 
+    def set_state(self, state: KVCacheWithBuffersState):
+        self._input_pos = state.input_pos
+
 
 class DenseKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
     """
@@ -406,6 +409,7 @@ class LastRecentlyInsertedKVCacheState(KVCacheWithBuffersState):
         input_pos: int,
         init_grace_tokens: int,
         next_position: int,
+        token_pos: torch.Tensor,
     ):
         super().__init__(
             n_head,
@@ -420,6 +424,7 @@ class LastRecentlyInsertedKVCacheState(KVCacheWithBuffersState):
         )
         self.init_grace_tokens = init_grace_tokens
         self.next_position = next_position
+        self.token_pos = token_pos.clone()
 
     def is_compatible(
         self,
@@ -607,27 +612,11 @@ class LastRecentlyInsertedKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin
             **driver_state.__dict__,
             init_grace_tokens=self.init_grace_tokens,
             next_position=self.next_position,
+            token_pos=self.token_pos,
         )
 
     def set_state(self, state: KVCacheWithBuffersState):
         assert isinstance(state, LastRecentlyInsertedKVCacheState)
+        super().set_state(state)
         self.next_position = state.next_position
-
-    def _create_token_pos(self):
-        kwargs = dict(dtype=self.token_pos.dtype, device=self.token_pos.device)
-        igt = self.init_grace_tokens
-        cl = self.cache_length
-        ip = self._input_pos
-        np = self.next_position
-        if ip <= cl:
-            self.token_pos[:ip] = torch.arange(ip, **kwargs)
-        else:
-            if igt > 0:
-                self.token_pos[:igt] = torch.arange(igt, **kwargs)
-            cl2 = cl - igt
-            entries = torch.arange(ip - cl2, ip, **kwargs)
-            sz = cl - np
-            self.token_pos[np:] = entries[:sz]
-            rsz = cl2 - sz
-            if rsz > 0:
-                self.token_pos[igt : (igt + rsz)] = entries[sz:]
+        self.token_pos.copy_(state.token_pos)
