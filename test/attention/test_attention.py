@@ -48,7 +48,7 @@ from keys_values.head_model_factory import HeadModelFactory
 from keys_values.kvcache.base import KVCache, KVCacheParams
 from keys_values.kvcache.gradient.cell import CellComputation
 from keys_values.kvcache.gradient.main import LongContextGradientModel
-from keys_values.kvcache.new.driver import extract_mha
+from keys_values.kvcache.new.factory import extract_mha
 from keys_values.kvcache.stack_layers import DefaultCellBlocks
 from keys_values.kvcache.test_utils import (
     product_with_devices,

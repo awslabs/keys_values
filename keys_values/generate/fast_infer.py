@@ -33,7 +33,8 @@ from keys_values.generate.single_token import (
     SingleTokenLongContextInference,
     DefaultSingleTokenInference,
 )
-from keys_values.kvcache.base import KVCache, DefaultKVCache
+from keys_values.kvcache.base import KVCache
+from keys_values.kvcache.new.factory import extract_mha
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
@@ -488,9 +489,9 @@ class SingleTokenFastInferenceDriver:
                 raise TypeError(
                     f"Block {block_idx}: type(cache) = {type(cache)}, must inherit from NextPositionsMixin"
                 )
-            if not isinstance(cache, DefaultKVCache):
+            if extract_mha(cache) is None:
                 raise TypeError(
-                    f"Block {block_idx}: type(cache) = {type(cache)}, must inherit from DefaultKVCache"
+                    f"Block {block_idx}: type(cache) = {type(cache)}, must have 'mha' attribute"
                 )
             if self.cache_length is None:
                 self.cache_length = cache.cache_length

@@ -1689,3 +1689,34 @@ Compare grad[query]
 ## Answer:
 
 All 37 tests pass. The root cause was in `ForwardInput.from_inputs` in `test_before_after.py` — the cache buffers and `token_pos` were captured without cloning, so by gradient computation time they had been mutated to their final post-inference state. The fix clones all three tensors (`cache_keys`, `cache_values`, `cache_token_pos`) at capture time, matching the original code at `e3c8572`.
+
+
+## Follow-up:
+
+I am refactoring the codebase so that old KV cache implementations in
+`keys_values/kvcache`, such as `attn_weights.py`, `basics.py`, `h2o.py`,
+`qh2o.py`, `smart_lastrec.py`, `factory.py`, are replaced by new KV cache
+code in `keys_values/kvcache/new`. The tests in `test/generate/test_fast_single_token.py`
+fail. Can you please debug this?
+
+* The new code uses `keys_values.kvcache.new.generic_cache.GenericKVCache` with
+  `policy`, `driver`. Caches are created by
+  `keys_values.kvcache.new.factory.KVCacheFactory`.
+* Please note the methods `KVCachePolicy.get_state`, `KVCachePolicy.set_state`,
+  `KVCacheDriverWithBuffers.get_state`. This is new code for saving and restoring
+  the state of a cache (separate for policy and driver). This is mainly used
+  in `keys_values/kvcache/replay_buffers.py`.
+* The tests in `test_fast_single_token.py` have been written for the old KV
+  cache code and are partly dependent on implementation details. I'd like this
+  test to use the new `get_state`, `set_state` code. I have started refactoring
+  `_save_cache_state`, `_restore_cache_state`, but may have missed other changes.
+* You can run the tests using the venv at `~/virtenvs/keysvals`
+
+
+## Answer:
+
+All 42 tests pass. Here's a summary of the two bugs and their fixes:
+
+**Bug 1** — [test_fast_single_token.py:153](test/generate/test_fast_single_token.py#L153): `_freeze_h2o_positions` was setting `cache._next_positions` on the `GenericKVCache` instance. That attribute is never read by the cache's forward pass. The H2O policy's `_forward()` reads `self._next_positions` from the **policy** object. Fix: `cache.policy._next_positions = ...`.
+
+**Bug 2** — [attn_weights.py:802](keys_values/kvcache/new/attn_weights.py#L802): `AttnWeightsKVCachePolicy.set_state()` restored all scalar state (`input_pos`, `next_grace_pos`, `token_pos`, `_next_positions`) but left `_current_length` at its pre-restore value. When the checkpoint was taken while the cache was partially full (e.g. `input_pos=9, cache_length=12 → _current_length=9`), but the restore happened while `_current_length` was 11 (from later generation steps), `max_forward_length()` returned `min(12, 12-11)=1` instead of `min(12, 12-9)=3`, causing joint-pass chunks of 2 tokens to be rejected. Fix: `self._current_length = min(state.input_pos, self._cache_length)`.

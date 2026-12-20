@@ -43,8 +43,7 @@ from keys_values.attention.base import (
     SDPA_IMPL_QPADDED_PYTORCH,
 )
 from keys_values.attention.flex_attention import FlexAttentionArgs, choose_q_lens
-from keys_values.kvcache.base import DefaultKVCache
-from keys_values.kvcache.gradient.train_replay_new import gradient_mha, select_sdpa_mode
+from keys_values.kvcache.gradient.train_attn_weights_replay import gradient_mha, select_sdpa_mode
 from keys_values.model import GPT
 
 # Names of the SDPA modes a gradient cell can select (`select_sdpa_mode`)
@@ -105,8 +104,10 @@ def gradient_sdpa_mode_name(
     the choice in :class:`TrainingAttnWeightsReplayCache` for the first
     layer with a :class:`DefaultKVCache`.
     """
+    from keys_values.kvcache.new.factory import extract_mha
+
     kv_cache = next(
-        (kvc for kvc in gpt_model.get_kv_caches() if isinstance(kvc, DefaultKVCache)),
+        (kvc for kvc in gpt_model.get_kv_caches() if extract_mha(kvc) is not None),
         None,
     )
     if kv_cache is None:

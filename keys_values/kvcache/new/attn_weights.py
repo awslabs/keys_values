@@ -806,3 +806,4 @@ class AttnWeightsKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
         self.prefill_length = state.prefill_length
         self.token_pos.copy_(state.token_pos)
         self._next_positions = state.next_positions
+        self._current_length = min(state.input_pos, self._cache_length)

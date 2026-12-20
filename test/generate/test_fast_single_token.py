@@ -24,8 +24,8 @@ from keys_values.generate.single_token import (
     SingleTokenLongContextInference,
 )
 from keys_values.generate.test_utils import _gpt, _inference_model, _prompt
-from keys_values.kvcache.basics import DenseKVCache, LastRecentlyInsertedKVCache
-from keys_values.kvcache.h2o import H2OKVCache
+from keys_values.kvcache.new.driver import KVCacheDriverWithBuffers
+from keys_values.kvcache.new.generic_cache import GenericKVCache
 from keys_values.kvcache.test_utils import product_with_devices
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
@@ -59,32 +59,19 @@ class _LogitsRecorder(SingleTokenLongContextInference):
 def _save_cache_state(gpt: GPT) -> List[dict]:
     """
     Deep-copy the full KV state of every cache layer.
-    Supports `DenseKVCache``, ``LastRecentlyInsertedKVCache`` and ``H2OKVCache``.
+
     """
     state = []
     for cache in gpt.get_kv_caches():
-        kv = cache.get_keys_values()
+        assert isinstance(cache, GenericKVCache)
+        driver = cache.driver
+        assert isinstance(driver, KVCacheDriverWithBuffers)
+        kv = driver.get_keys_values()
         entry: dict = {
-            "current_length": cache.kv_buffers.current_length,
             "keys": kv.keys().clone(),
             "values": kv.values().clone(),
-            "input_pos": cache._input_pos,
+            "state": cache.get_state(),
         }
-        if isinstance(cache, LastRecentlyInsertedKVCache):
-            entry["token_pos"] = cache.token_pos.clone()
-            entry["next_position"] = cache.next_position
-        elif isinstance(cache, H2OKVCache):
-            entry["token_pos"] = cache.token_pos.clone()
-            entry["scores"] = cache.scores.clone()
-            entry["_next_positions"] = (
-                cache._next_positions.clone()
-                if cache._next_positions is not None
-                else None
-            )
-            entry["_use_initial_rule"] = cache._use_initial_rule
-            entry["next_grace_pos"] = cache.next_grace_pos
-        elif not isinstance(cache, DenseKVCache):
-            raise ValueError(f"Unsupported cache type: {type(cache)}")
         state.append(entry)
     return state
 
@@ -92,27 +79,10 @@ def _save_cache_state(gpt: GPT) -> List[dict]:
 def _restore_cache_state(gpt: GPT, state: List[dict]) -> None:
     """Restore KV state saved by ``_save_cache_state``."""
     for cache, s in zip(gpt.get_kv_caches(), state):
-        # Restore current_length first so that get_keys_values() returns a view
-        # of the correct size before we copy into it.
-        cache.kv_buffers.current_length = s["current_length"]
-        kv = cache.get_keys_values()
-        kv.keys().copy_(s["keys"])
-        kv.values().copy_(s["values"])
-        cache._input_pos = s["input_pos"]
-        if isinstance(cache, LastRecentlyInsertedKVCache):
-            cache.token_pos.copy_(s["token_pos"])
-            cache.next_position = s["next_position"]
-        elif isinstance(cache, H2OKVCache):
-            cache.token_pos.copy_(s["token_pos"])
-            cache.scores.copy_(s["scores"])
-            if s["_next_positions"] is None:
-                cache._next_positions = None
-            else:
-                cache._next_positions = s["_next_positions"].clone()
-            cache._use_initial_rule = s["_use_initial_rule"]
-            cache.next_grace_pos = s["next_grace_pos"]
-        elif not isinstance(cache, DenseKVCache):
-            raise ValueError(f"Unsupported cache type: {type(cache)}")
+        driver = cache.driver
+        driver.kv_buffers.prefill(s["keys"], s["values"])
+        driver._input_pos = s["state"].input_pos
+        cache.policy.set_state(s["state"])
 
 
 class _ChunkJointReference(SingleTokenLongContextInference):
@@ -164,10 +134,13 @@ class _ChunkJointReference(SingleTokenLongContextInference):
 
     def _capture_frozen_h2o_positions(self) -> None:
         """Capture positions from H2O caches after a joint pass."""
+        from keys_values.kvcache.new.h2o import H2OKVCachePolicy
+
         self._frozen_positions = {}
         for cache in self._gpt.get_kv_caches():
-            if isinstance(cache, H2OKVCache):
-                self._frozen_positions[id(cache)] = cache.next_positions_ext(
+            policy = cache.policy
+            if isinstance(policy, H2OKVCachePolicy):
+                self._frozen_positions[id(cache)] = policy.next_positions_ext(
                     self._effective_chunk_size()
                 ).clone()
 
@@ -177,7 +150,7 @@ class _ChunkJointReference(SingleTokenLongContextInference):
             cid = id(cache)
             if cid in self._frozen_positions:
                 fp = self._frozen_positions[cid]
-                cache._next_positions = fp[
+                cache.policy._next_positions = fp[
                     :, :, pos_in_chunk : pos_in_chunk + 1
                 ].clone()
 

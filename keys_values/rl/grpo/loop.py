@@ -55,7 +55,7 @@ from keys_values.attention.base import do_softcapping
 from keys_values.finetune.utils import may_match_twice_flex_attention_sdpa
 from keys_values.generate.fast_infer import create_single_token_inference
 from keys_values.generate.single_token import SingleTokenLongContextInference
-from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
+from keys_values.kvcache.new.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.rl.grpo.attention import gradient_sdpa_mode_name
 from keys_values.rl.grpo.loss import GRPOLossHeadModel
 from keys_values.rl.grpo.rollout import generate_completions_with_logprobs

@@ -16,6 +16,7 @@ from typing import List, Any, Dict, Optional, Tuple, Union
 
 import torch
 
+from keys_values.attention import MultiHeadSelfAttention
 from keys_values.config import Config
 from keys_values.constants import DEFAULT_PAD_ID
 from keys_values.kvcache.base import KVCache, KVCacheParams
@@ -37,6 +38,7 @@ from keys_values.kvcache.new import (
     QuantizedVLengthH2OKVCachePolicy,
     H2OOriginalKVCachePolicy,
 )
+from keys_values.kvcache.new.driver import DefaultKVCacheDriver
 from keys_values.kvcache.new.qh2o import (
     DEFAULT_COMBINATION_CONSTANT,
     DEFAULT_SCRATCH_BLOCKSIZE,
@@ -691,6 +693,20 @@ def extract_buffers(cache: KVCache) -> Optional[KVCacheBuffers]:
             result = driver.kv_buffers
     elif isinstance(cache, KVCacheWithBuffers):
         result = cache.kv_buffers
+    return result
+
+
+def extract_mha(kv_cache: KVCache) -> Optional[MultiHeadSelfAttention]:
+    from keys_values.kvcache.new.generic_cache import GenericKVCache
+    from keys_values.kvcache.base import DefaultKVCache
+
+    result = None
+    if isinstance(kv_cache, GenericKVCache):
+        driver = kv_cache.driver
+        if isinstance(driver, DefaultKVCacheDriver):
+            result = driver.mha
+    elif isinstance(kv_cache, DefaultKVCache):
+        result = kv_cache.mha
     return result
 
 

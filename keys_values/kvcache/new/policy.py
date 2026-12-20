@@ -389,7 +389,7 @@ class DenseKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
     def next_positions_ext(self, num: int) -> torch.Tensor:
         device = torch.get_default_device() if self.device is None else self.device
         return index_to_3d(
-            torch.arange(num, device=device) + self.input_pos,
+            torch.arange(num, device=device) + self._input_pos,
             self.batch_size,
             self.n_query_groups,
         )
