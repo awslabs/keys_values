@@ -459,6 +459,9 @@ class GPTShardCellBlock(CellBlocks):
     def max_seq_length(self) -> torch.Tensor:
         return self._shard.max_seq_length
 
+    def set_max_seq_length(self, value: ContextWidthType) -> None:
+        self._shard.set_max_seq_length(value)
+
     def blocks_with_kwargs(self) -> Iterable[Tuple[int, BlockFull, Dict[str, Any]]]:
         block_kwargs = dict(mha=self._shard.mha)
         fli = self.first_layer_idx
@@ -475,6 +478,10 @@ class GPTShardCellBlock(CellBlocks):
     @property
     def num_layers(self) -> int:
         return len(self._shard.transformer.h)
+
+    @property
+    def mha(self) -> MultiHeadSelfAttention:
+        return self._shard.mha
 
 
 FLOAT_DTYPES_FROM_STR = {
