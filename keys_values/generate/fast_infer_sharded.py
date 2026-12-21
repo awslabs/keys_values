@@ -38,9 +38,12 @@ from keys_values.kvcache.base import DefaultKVCache
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.model import GPT
-from keys_values.utils import index_to_3d
+from keys_values.utils import index_to_3d, check_model_is_on_device
 
 
+# TODO:
+# This does not work. Need to make weights of model shard explicit, say as
+# flat vectors. Have code for this already, just need to split it up a bit!
 def single_token_forward_for_shard(
     inputs: torch.Tensor,
     token_idx: torch.Tensor,
@@ -127,37 +130,39 @@ def single_token_forward_for_shard(
 
 class ShardedSingleTokenFastInferenceDriver:
     """
-    Driver for fast inference in a single new token. This is needed during
-    token generation.
+    Sharded version of :class:`SingleTokenFastInferenceDriver`. Inference for
+    a single token is split into pieces, one for each model shard.
 
     Concepts:
+    - In terms of chunks, policy decisions and buffer updates, the same applies
+      as for :class:`SingleTokenFastInferenceDriver`
+    - The complete model in `model` is stored on CPU. It is split into
+      `num_shards` shards. If `config.n_layer % num_shards == 0`, all shards
+      have the same number of layers. Otherwise, the top shard has less layers
+      than the others.
+    - Both :meth:`forward` and :meth:`update` operate as loops over shards.
     - Group single token calls into chunks of size `chunk_size`. All expensive
       computations are done at chunk boundaries only.
-    - Use compiled graph (`torch.compile`) for the complete single token forward
-      expression
-    - Within a chunk, KV buffers are maintained as tensors on GPU and are not
-      written back. If KV caches use quantization, this is not used.
-    - Both writing back cache buffers and policy decisions (i.e., which slots to
-      overwrite next) are done at chunk boundaries only.
+    - Graphs in `_inference_graph` are indexed by `(kv_len, n_blocks)`, where
+      `n_blocks` is the number of blocks (or layers) of a shard. If the final
+      shard has less layers than the others, there are two different values
+      for `n_blocks`, so more graphs need to be maintained (but recall that
+      different graphs share most of their GPU memory).
 
-    Choices:
-    - The inference graph only returns the new keys, values. These are then
-      used to update the KV buffers in place. This requires less GPU memory.
-    - Once `chunk_size` tokens are sampled, we need to update the KV caches (not
-      just the buffer nodes replicated here) and make decisions for the next
-      `chunk_size` slots. This is done by running a normal forward pass through
-      the model, updating internal states of caches as needed.
-      An alternative would be to write back the buffer node replicas and change
-      inner states according to the fixed decisions. We'd not have to recompute
-      the updates then. But this would be difficult to support generically, and
-      a chunk update of KV caches is cheap anyways.
-      TODO: If the added time for the extra update is significant, we could
-      explore this in the future.
+    :meth:`forward` works as follows:
+    - Map `token_idx` to input embeddings on GPU -> `embeddings`.
+    - Loop over shards:
+      - Create model shard on `gpu_device`, copying relevant weights from
+        `model` (on CPU).
+      - Copy KV buffers from CPU, using checkpointing logic.
+      - Run forward on shard, using a compiled graph based on
+        :func:`single_token_forward_for_shard`. Output replaces `embeddings`.
+      - Update KV buffers, write back to CPU
+    - Apply head transform to logits on `embeddings`.
 
-    Usage (wrapped in :class:`FastSingleTokenInference`):
-    - Pass GPT model and chunk size at construction. The graph is compiled if
-      the KV caches of the model have allocated buffers already. Otherwise,
-      graph compilation is delayed until the first :meth:`initialize` call.
+    Usage (wrapped in :class:`ShardedFastSingleTokenInference`):
+    - Pass GPT model (on CPU) and chunk size at construction. Graph compilations
+      are delayed until the first :meth:`initialize` call.
     - Call :meth:`initialize` once the prompt for a new sequence batch has
       been processed and token generation is to be started.
     - Call :meth:`forward` up to `chunk_size` times. This method can be
@@ -176,50 +181,29 @@ class ShardedSingleTokenFastInferenceDriver:
       This means the cache policy must be such that the decision made in
       :meth:`forward` does not depend on `query, key, value, token_idx` apart
       from their length.
-
-    Example: All currently implemented KV cache policies support
-    :meth:`next_positions_ext`, except
-    :class:`SmartInitialLastRecentlyInsertedKVCache` only allows calling this
-    method once all protected ranges have been set. Normally, these ranges are
-    set with the first prefill call during prompt processing, so that the
-    KV cache can be used here. But in odd cases, this may fail.
-
-    The "cat" case (cache buffers not yet full):
-
-    We allow the cache buffers not to be full when :meth:`initialize` is called.
-    In this case, a chunk must end at `cache_length`. This case is tricky to
-    implement, because the input shapes for the compute graph must not change.
-
-    If `kv_lens` is given, we maintain different graphs, one for each value
-    `kv_len`. The final entry must be `cache_length`, If `kv_lens` is not given,
-    we use `kv_lens = [cache_length]`. For :meth:`forward` calls, we use cache
-    buffers of length `kv_len`, the smallest entry in `kv_lens` so that
-    `input_pos < kv_len`. NaN padding is done up to `kv_len` then. The effective
-    chunk size is chosen such that the chunk ends at `kv_len`.
-
-    - `_keys_buffers, _values_buffers, _token_positions`: Length is `kv_len`
-    - We use masking: `keys_buffers` with NaN, `_values_buffers` with zero
-    - We use SDPA kernels where NaN -> -infty before the softmax
-
-    Choice of `kv_lens`: The more entries, the more graphs may be compiled.
-    The different graphs share most of the GPU memory they use, so quite a
-    number of them can be used. More graphs implies some overhead and spikes
-    which could affect inference latency (if that is a problem for you, make
-    sure to compile all graphs during some warm-up period). But more entries
-    also mean less NaN padding, so faster generation when prompts are significantly
-    shorter than the cache length.
     """
 
     def __init__(
         self,
         model: GPT,
         chunk_size: int,
+        num_shards: int,
+        gpu_device: torch.device,
         kv_lens: Optional[List[int]] = None,
         eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
     ):
+        check_model_is_on_device(model, torch.device("cpu"), "model")
+        if num_shards < 2:
+            raise ValueError(f"num_shards = {num_shards}, must be >= 2")
+        if gpu_device.type != "cuda":
+            raise ValueError(f"gpu_device = {gpu_device}, must be GPU")
         self.model = model
         self.chunk_size = chunk_size
         self._eager_sdpa_tmp_array_limit_gb = eager_sdpa_tmp_array_limit_gb
+        self.num_shards = num_shards
+        self.gpu_device = gpu_device
+        config = model.config
+        self._shard_sizes = self.shard_sizes(config.n_layer, num_shards)
         self.cache_length = None
         self.batch_size = None
         self._next_positions = None
@@ -251,15 +235,23 @@ class ShardedSingleTokenFastInferenceDriver:
                 self._kv_lens = kv_lens.copy()
         self._orig_kv_caches = model.get_kv_caches()
         # `_sdpa`, `_kv_caches`, `_inference_graph` are created with the first
-        # :meth:`initialize` call. They are dictionaries, mapping `kv_len` to
-        # variants. Sharing `_sdpa`, `_kv_caches` between different
-        # `_inference_graph` entries would be possible, but would run the risk
-        # of wrong assignments when graphs are really compiled (which happens
-        # with the first usage).
+        # :meth:`initialize` call.
+        # `_sdpa`, `_kv_caches` are dictionaries, mapping `kv_len` to variants.
+        # `_inference_graph` is a dictionary, mapping `(kv_len, n_blocks)` to
+        # variants, where `n_blocks` is the number of blocks of a shard (either
+        # 1 or 2 different values).
         self._sdpa = dict()
         self._kv_caches = dict()
         self._inference_graph = dict()
-        self.num_hits: Dict[int, int] = dict()
+        self.num_hits: Dict[Tuple[int, int], int] = dict()
+
+    @staticmethod
+    def shard_sizes(n_layer: int, num_shards: int) -> List[int]:
+        if num_shards > n_layer:
+            raise ValueError(f"num_shards = {num_shards}, must be <= n_layer = {n_layer}")
+        max_size = n_layer // num_shards + int(n_layer % num_shards != 0)
+        fin_size = n_layer - max_size * (num_shards - 1)
+        return [max_size] * (num_shards - 1) + [fin_size]
 
     def _check_init_args(self):
         self.cache_length = None
@@ -323,15 +315,17 @@ class ShardedSingleTokenFastInferenceDriver:
                 sdpa_for_eager_attention,
                 tmp_array_limit_gb=tmp_array_limit_gb,
             )
+        max_n_blocks = self._shard_sizes[0]
+        max_batch_size = self._orig_kv_caches[0].max_batch_size
         self._kv_caches[kv_len] = [
             SingleTokenInferenceKVCache(
                 config=self.model.config,
-                max_batch_size=cache.max_batch_size,
+                max_batch_size=max_batch_size,
                 layer_idx=layer_idx,
                 sdpa=self._sdpa[kv_len],
-                dtype=cache.dtype,
+                dtype=dtype,
             )
-            for layer_idx, cache in enumerate(self._orig_kv_caches)
+            for layer_idx in range(max_n_blocks)
         ]
 
     def _kv_len_for_input_pos(self, input_pos) -> int:
@@ -358,10 +352,11 @@ class ShardedSingleTokenFastInferenceDriver:
                 or self.batch_size != batch_size
             )
         ):
-            # Compile the graph
+            # Compile the graph(s)
             # Note: The real compilation takes place when the graph is used for
             # the first time, since only then the shapes of input arguments are
             # determined. This is why we don't have to create buffers here.
+            n_blocks = list({self._shard_sizes[0], self._shard_sizes[-1]})
             self.batch_size = batch_size
             self._create_sdpa_and_caches(dtype=dtype, device=device)
             # Note: This assignment of caches to `model` is not sufficient,

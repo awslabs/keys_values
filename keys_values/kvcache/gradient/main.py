@@ -71,6 +71,7 @@ from keys_values.utils import (
     wrap_tqdm_if_verbose,
     message_with_device_memory,
     print_list_int,
+    check_model_is_on_device,
 )
 
 
@@ -129,18 +130,6 @@ class LossValue(torch.Tensor):
         if not self._model.ready_for_backward():
             raise IndexError("Model not ready to run 'backward'")
         self._model.backward()
-
-
-def check_model_is_on_device(
-    model: torch.nn.Module,
-    device: torch.device,
-    model_name: str,
-):
-    for name, param in model.named_parameters():
-        if param.device != device:
-            raise ValueError(
-                f"Model {model_name} must be on {device}, but device['{name}'] = {param.device}"
-            )
 
 
 class LongContextGradientModel(LongContextInferenceModel):

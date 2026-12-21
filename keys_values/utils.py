@@ -419,3 +419,15 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
+
+
+def check_model_is_on_device(
+    model: torch.nn.Module,
+    device: torch.device,
+    model_name: str,
+):
+    for name, param in model.named_parameters():
+        if param.device != device:
+            raise ValueError(
+                f"Model {model_name} must be on {device}, but device['{name}'] = {param.device}"
+            )
