@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Dict, Union
+from typing import List, Optional, Tuple, Dict, Union, Any
 
 import torch
 
@@ -479,6 +479,22 @@ class KVCacheWithBuffersState:
         state_or_buffers: Union["KVCacheWithBuffersState", KVCacheBuffers],
     ) -> Optional[str]:
         return self._is_compatible(state_or_buffers)
+
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        return dict(
+            n_head=self.n_head,
+            n_query_groups=self.n_query_groups,
+            head_size=self.head_size,
+            max_batch_size=self.max_batch_size,
+            cache_length=self.cache_length,
+            block_idx=self.block_idx,
+            dtype=self.dtype,
+            device=self.device,
+            input_pos=self.input_pos,
+        )
+
+    def clone(self) -> "KVCacheWithBuffersState":
+        return KVCacheWithBuffersState(**self._base_kwargs_for_clone())
 
 
 class ModelForTokenGeneration:

@@ -82,6 +82,16 @@ class H2OKVCacheState(AttnWeightsKVCacheState):
             ),
         )
 
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        return dict(
+            super()._base_kwargs_for_clone(),
+            normalize_scores=self.normalize_scores,
+            scores=self.scores,
+        )
+
+    def clone(self) -> "KVCacheWithBuffersState":
+        return H2OKVCacheState(**self._base_kwargs_for_clone())
+
 
 class H2OKVCachePolicy(AttnWeightsKVCachePolicy):
     """
@@ -398,6 +408,15 @@ class VLengthH2OKVCacheState(H2OKVCacheState):
         )
         self.v_norm = v_norm.clone()
 
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        return dict(
+            super()._base_kwargs_for_clone(),
+            v_norm=self.v_norm,
+        )
+
+    def clone(self) -> "KVCacheWithBuffersState":
+        return VLengthH2OKVCacheState(**self._base_kwargs_for_clone())
+
 
 class VLengthH2OKVCachePolicy(H2OKVCachePolicy, VLengthInstantScoreMixin):
     """
@@ -557,6 +576,15 @@ class H2OOriginalKVCacheState(AttnWeightsKVCacheState):
             next_positions,
         )
         self.scores = scores.clone()
+
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        return dict(
+            super()._base_kwargs_for_clone(),
+            scores=self.scores,
+        )
+
+    def clone(self) -> "KVCacheWithBuffersState":
+        return H2OOriginalKVCacheState(**self._base_kwargs_for_clone())
 
 
 REMOVE_ARG_NAMES = (

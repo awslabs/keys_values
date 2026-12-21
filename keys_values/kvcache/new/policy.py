@@ -432,6 +432,17 @@ class LastRecentlyInsertedKVCacheState(KVCacheWithBuffersState):
     ) -> Optional[str]:
         return self._is_compatible(state_or_buffers, ("init_grace_tokens",))
 
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        return dict(
+            super()._base_kwargs_for_clone(),
+            init_grace_tokens=self.init_grace_tokens,
+            next_position=self.next_position,
+            token_pos=self.token_pos,
+        )
+
+    def clone(self) -> "KVCacheWithBuffersState":
+        return LastRecentlyInsertedKVCacheState(**self._base_kwargs_for_clone())
+
 
 DEFAULT_INIT_GRACE_TOKENS = 16
 

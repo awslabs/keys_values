@@ -199,6 +199,20 @@ class AttnWeightsKVCacheState(KVCacheWithBuffersState):
             ("grace_period", "keep_initial_fraction"),
         )
 
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        return dict(
+            super()._base_kwargs_for_clone(),
+            grace_period=self.grace_period,
+            keep_initial_fraction=self.keep_initial_fraction,
+            next_grace_pos=self.next_grace_pos,
+            prefill_length=self.prefill_length,
+            token_pos=self.token_pos,
+            next_positions=self.next_positions,
+        )
+
+    def clone(self) -> "KVCacheWithBuffersState":
+        return AttnWeightsKVCacheState(**self._base_kwargs_for_clone())
+
 
 class AttnWeightsKVCachePolicy(DefaultKVCachePolicy, NextPositionsMixin):
     """

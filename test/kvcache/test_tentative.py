@@ -571,7 +571,7 @@ def test_errors():
     params = _params(16, torch.float32)
     torch.random.manual_seed(3)
     data = random_args_cache_forward(params, 10, vocab_size=64)
-    with pytest.raises(NotImplementedError, match="H2OKVCache"):
+    with pytest.raises(NotImplementedError, match="H2OKVCachePolicy"):
         TentativeKVCacheUpdates([create_kv_cache("h2o-default", params)])
     kv_cache = create_kv_cache("lastrec-default", params)
     updates = TentativeKVCacheUpdates([kv_cache])
@@ -580,25 +580,21 @@ def test_errors():
     kv_cache(**range_from_args(data, 0, 4))
     with pytest.raises(IndexError, match="not been started"):
         updates.keep(0)
-    kv_cache.switch_replay_logging(True)
-    with pytest.raises(IndexError, match="replay logging"):
-        updates.start()
-    kv_cache.switch_replay_logging(False)
-    kv_cache.set_checkpoint_hook(lambda buffers, chunk_idx: None)
+    kv_cache.driver.set_checkpoint_hook(lambda buffers, chunk_idx: None)
     with pytest.raises(IndexError, match="checkpoint hook"):
         updates.start()
-    kv_cache.set_checkpoint_hook(None)
+    kv_cache.driver.set_checkpoint_hook(None)
     updates.start()
-    assert isinstance(kv_cache.kv_buffers, UndoKVCacheBuffers)
+    assert isinstance(kv_cache.driver.kv_buffers, UndoKVCacheBuffers)
     with pytest.raises(IndexError, match="already been started"):
         updates.start()
     kv_cache(**range_from_args(data, 4, 6))
     with pytest.raises(ValueError):
         updates.keep(3)
     with pytest.raises(NotImplementedError, match="tentative"):
-        kv_cache.deallocate_buffers()
+        kv_cache.driver.deallocate_buffers()
     updates.keep(2)
-    assert type(kv_cache.kv_buffers) is DefaultKVCacheBuffers
+    assert type(kv_cache.driver.kv_buffers) is DefaultKVCacheBuffers
     assert kv_cache.input_pos == 6
 
 

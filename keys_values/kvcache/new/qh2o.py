@@ -93,6 +93,17 @@ class QuantizedH2OKVCacheState(H2OKVCacheState):
             ),
         )
 
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        return dict(
+            super()._base_kwargs_for_clone(),
+            combination_constant=self.combination_constant,
+            scratch_blocksize=self.scratch_blocksize,
+            q_errors=self.q_errors,
+        )
+
+    def clone(self) -> "KVCacheWithBuffersState":
+        return QuantizedH2OKVCacheState(**self._base_kwargs_for_clone())
+
 
 class QuantizedH2OKVCachePolicy(H2OKVCachePolicy):
     """
@@ -348,6 +359,15 @@ class QuantizedVLengthH2OKVCacheState(QuantizedH2OKVCacheState):
             q_errors,
         )
         self.v_norm = v_norm.clone()
+
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        return dict(
+            super()._base_kwargs_for_clone(),
+            v_norm=self.v_norm,
+        )
+
+    def clone(self) -> "KVCacheWithBuffersState":
+        return QuantizedVLengthH2OKVCacheState(**self._base_kwargs_for_clone())
 
 
 class QuantizedVLengthH2OKVCachePolicy(

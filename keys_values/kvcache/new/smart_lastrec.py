@@ -289,6 +289,23 @@ class SmartInitialLastRecentlyInsertedKVCacheState(KVCacheWithBuffersState):
             ),
         )
 
+    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+        return dict(
+            super()._base_kwargs_for_clone(),
+            max_initial_fraction=self.max_initial_fraction,
+            include_end_string=self.include_end_string,
+            pad_id=self.pad_id,
+            range_is_prefix=self.range_is_prefix,
+            token_pos=self.token_pos,
+            next_position=self.next_position,
+            protected_start=self.protected_start,
+            protected_end=self.protected_end,
+            current_length=self.current_length,
+        )
+
+    def clone(self) -> "KVCacheWithBuffersState":
+        return SmartInitialLastRecentlyInsertedKVCacheState(**self._base_kwargs_for_clone())
+
 
 class SmartInitialLastRecentlyInsertedKVCachePolicy(
     DefaultKVCachePolicy,

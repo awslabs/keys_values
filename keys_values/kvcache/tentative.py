@@ -20,8 +20,6 @@ This is an add-on on top of buffer switching
 changed.
 
 """
-
-import copy
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -35,6 +33,9 @@ from keys_values.kvcache.buffers import (
     KVCacheBuffersParams,
     PositionsType,
 )
+from keys_values.kvcache.new.generic_cache import GenericKVCache
+from keys_values.kvcache.new.driver import KVCacheDriverWithBuffers
+from keys_values.kvcache.new.policy import DenseKVCachePolicy, LastRecentlyInsertedKVCachePolicy
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
 from keys_values.kvcache.replay_buffers import (
     ReplayKVCacheBuffers,
@@ -244,7 +245,10 @@ class UndoKVCacheBuffers(KVCacheBuffers):
         UndoKVCacheBuffers._raise_error("size_estimate_apriori")
 
 
-SUPPORTED_CACHE_TYPES = (DenseKVCache, LastRecentlyInsertedKVCache)
+SUPPORTED_POLICY_TYPES = (
+    DenseKVCachePolicy,
+    LastRecentlyInsertedKVCachePolicy,
+)
 
 
 def _advance_state(
@@ -261,15 +265,11 @@ def _advance_state(
         State after inserting `num` more tokens
 
     """
-    from keys_values.kvcache.new.policy import (
-        LastRecentlyInsertedKVCacheState,
-        LastRecentlyInsertedKVCachePolicy,
-    )
+    from keys_values.kvcache.new.policy import LastRecentlyInsertedKVCacheState
 
-    new_state = copy.copy(state)
+    new_state = state.clone()
     new_state.input_pos = state.input_pos + num
     if isinstance(state, LastRecentlyInsertedKVCacheState):
-        new_state.token_pos = state.token_pos.clone()
         # Same updates as in `LastRecentlyInsertedKVCachePolicy._forward`
         new_state.next_position = LastRecentlyInsertedKVCachePolicy.update_token_pos_and_next_position(
             num=num,
@@ -311,17 +311,24 @@ class TentativeKVCacheUpdates:
     several calls are made in between, later calls see these entries without
     quantization error, unlike with the original buffers.
 
+    TODO:
+    Support policies other than those in :const:`SUPPORTED_POLICY_TYPES`. This
+    requires :func:`_advance_state` to be implemented for other policies.
     """
 
     def __init__(self, kv_caches: Sequence[KVCache]):
         for layer_idx, cache in enumerate(kv_caches):
-            if type(cache) not in SUPPORTED_CACHE_TYPES:
-                names = ", ".join(c.__name__ for c in SUPPORTED_CACHE_TYPES)
-                raise NotImplementedError(
-                    f"Layer {layer_idx}: Tentative updates not supported for "
-                    f"KV caches of type {type(cache).__name__}. Supported: {names}"
-                )
-        self.kv_caches: List[KVCacheWithBuffers] = list(kv_caches)
+            if not isinstance(cache, GenericKVCache) or not isinstance(cache.driver, KVCacheDriverWithBuffers) or type(cache.policy) not in SUPPORTED_POLICY_TYPES:
+                names = ", ".join(c.__name__ for c in SUPPORTED_POLICY_TYPES)
+                msg = f"Layer {layer_idx}: Tentative updates not supported for KV cache"
+                if not isinstance(cache, GenericKVCache):
+                    msg += f" of type {type(cache).__name__}. Need GenericKVCache"
+                elif not isinstance(cache.driver, KVCacheDriverWithBuffers):
+                    msg += f" with driver of type {type(cache.driver).__name__}. Need KVCacheDriverWithBuffers"
+                else:
+                    msg += f" with policy of type {type(cache.policy).__name__}. Supported policies: {names}"
+                raise NotImplementedError(msg)
+        self.kv_caches: List[GenericKVCache] = list(kv_caches)
         self._saved: Optional[List[Tuple[KVCacheWithBuffersState, KVCacheBuffers]]] = (
             None
         )
@@ -357,23 +364,19 @@ class TentativeKVCacheUpdates:
         return next(iter(nums))
 
     @staticmethod
-    def _check_cache(layer_idx: int, cache: KVCacheWithBuffers):
+    def _check_cache(layer_idx: int, cache: GenericKVCache) -> None:
         prefix = f"Layer {layer_idx}: "
-        if not cache.buffers_are_allocated or cache.input_pos == 0:
+        if not cache.driver.buffers_are_allocated or cache.input_pos == 0:
             raise IndexError(prefix + "KV cache must be prefilled before start")
-        if cache.do_replay_logging:
-            raise IndexError(
-                prefix + "Tentative updates not supported while replay logging is on"
-            )
-        if cache._checkpoint_hook is not None:
+        if getattr(cache.driver, "_checkpoint_hook", None) is not None:
             raise IndexError(
                 prefix + "Tentative updates not supported with a checkpoint hook"
             )
         if not isinstance(
-            cache.kv_buffers, (QuantizedKVCacheBuffers, DefaultKVCacheBuffers)
+            cache.driver.kv_buffers, (QuantizedKVCacheBuffers, DefaultKVCacheBuffers)
         ):
             raise NotImplementedError(
-                prefix + f"Buffers of type {type(cache.kv_buffers)} not supported"
+                prefix + f"Buffers of type {type(cache.driver.kv_buffers)} not supported"
             )
 
     def start(self):
@@ -388,7 +391,7 @@ class TentativeKVCacheUpdates:
         saved = []
         try:
             for cache in self.kv_caches:
-                base = cache.kv_buffers
+                base = cache.driver.kv_buffers
                 state = cache.get_state()
                 if isinstance(base, QuantizedKVCacheBuffers):
                     cache.switch_buffers(ReplayKVCacheBuffers(base))
@@ -396,7 +399,7 @@ class TentativeKVCacheUpdates:
                     cache.switch_buffers(UndoKVCacheBuffers(base))
                 saved.append((state, base))
         except Exception:
-            # Leave caches as they were
+            # Undo buffer switches
             for cache, (state, base) in zip(self.kv_caches, saved):
                 cache.switch_buffers(base, cache_state=state)
             raise
@@ -426,7 +429,7 @@ class TentativeKVCacheUpdates:
         try:
             for pos, cache in enumerate(self.kv_caches):
                 state, base = self._saved[pos]
-                cache.kv_buffers.commit_prefix(num)
+                cache.driver.kv_buffers.commit_prefix(num)
                 cache.switch_buffers(base, cache_state=_advance_state(state, num))
                 self._saved[pos] = None
         except BaseException:
