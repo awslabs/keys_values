@@ -266,17 +266,19 @@ python3 keys_values/__main__.py finetune_long_lora \
 
 ## Long Context Inference
 
-The library supports inference in the same rudimentary way than `LitGPT`, but
-for contexts of essentially arbitrary length. The code in `generate/base` can
-be used in the same way as the original `LitGPT` code. We integrate with
-PyTorch `flex_attention` and with [FlashInfer](https://github.com/flashinfer-ai/flashinfer)
-for fast scaled dot product attention (SDPA).
+Our library supports inference for contexts of essentially arbitrary length.
+The code in `generate/base` can be used in the same way as the original
+`LitGPT` code. We integrate with PyTorch `flex_attention` and with
+[FlashInfer](https://github.com/flashinfer-ai/flashinfer) for fast scaled dot
+product attention (SDPA).
 
-Having said that, we are aware that this is not competitive with leading
-inference libraries, such as [vLLM](https://github.com/vllm-project/vllm) or
-[SGLang](https://github.com/sgl-project/sglang). Our library currently lacks support
-for multi-device strategies (context parallelism in particular) as well as
-many crucial optimizations.
+Using fast single-token inference (detailed below), inference latency for
+models of moderate size can be competitive with leading inference libraries,
+such as [vLLM](https://github.com/vllm-project/vllm) or
+[SGLang](https://github.com/sgl-project/sglang). However, our library
+currently lacks support for multi-device strategies (context parallelism in
+particular) as well a number of crucial optimizations. In particular, our focus
+is not on supporting the latest and most expensive GPU hardware comprehensively.
 
 We are providing a better support of advanced KV cache strategies like
 [Heavy Hitter Oracle](https://arxiv.org/abs/2306.14048) than vLLM. One reason
@@ -304,6 +306,77 @@ Scripts for evaluating fine-tuned models on long context test data are provided
 in [finetune/longcontext_eval.py](keys_values/evaluation/longcontext_eval.py) and
 [finetune/longcontext_eval_ext.py](keys_values/evaluation/longcontext_eval_ext.py),
 more details are given [below](#evaluation-of-fine-tuned-models).
+
+### Fast Single-Token Inference
+
+Say we run inference with an advanced cache policy such as H2O. Prompt processing
+may run fast, but token generation is typically quite slow. For each token, we
+need a forward pass through the entire model. Worse, the score values of the policy
+need to be updated in all layers, using an SDPA kernel returning attention weights.
+
+Single-token inference for token generation can be sped up by setting
+`--eval.fast_generate_chunk_size 64` (say). In this case:
+
+* Tokens are internally generated in chunks of length 64. Within each chunk,
+  inference for a single new token uses a compiled graph for the complete
+  forward pass over all layers.
+* Single token inference within a chunk does not use the KV cache policy to make
+  eviction decisions. In fact, they are taken for the whole chunk at the start.
+  This is much the same as a given prompt is processed in chunks. Not using the
+  cache policy for each step renders the compiled graph as simple as possible,
+  using the simplest SDPA kernel even for advanced policies like H2O. Moreover,
+  the graph is completely on GPU, no transfers from CPU are needed.
+* Only when starting a new chunk, we update the KV caches properly and use their
+  policies to make decisions for the next chunk.
+
+The fast generation chunk size is set by `--eval.fast_generate_chunk_size X`. In
+principle, larger values can lead to more speed-up, but outcomes can differ more
+from the default way of single token inference. Note:
+
+* Results can be worse with the new feature. This is because KV cache decisions
+  are made up front for each chunk. With policies such as H2O, it can pay off to
+  make decisions more frequently, based on scores which are updated after each
+  token.
+* This feature needs additional GPU memory. If you see CUDA out of memory errors
+  after switching this on, try to activate CPU offloading of the KV cache buffers
+  by `--kv_cache.cpu_offload True`. Also, consider using the sharded variant
+  (see below).
+* If prompts are frequently shorter than the cache length, consider using
+  `--eval.fast_generate_num_kv_lens` (must be `>= 2`) and
+  `--eval.fast_generate_min_kv_len`.
+  In this case, up to `fast_generate_num_kv_lens` compiled graphs are maintained
+  for different buffer lengths smaller than or equal to the cache length.
+  `fast_generate_min_kv_len` is the smallest buffer length for which a graph
+  is compiled. Since multiple compiled graphs tend to share most of their GPU
+  memory, you can use this feature with limited memory as well, but there is some
+  overhead for each graph. Also, you will see initial latency spikes whenever a
+  graph is compiled. The feature can reduce runtime by faster MHA computations,
+  since less padding needs to be used.
+* By default, single token inference uses FlexAttention SDPA if it is available.
+  But if `--eval.fast_generate_eager_sdpa_tmp_array_limit_gb 2` is set, we use
+  eager SDPA for the single token inference instead. Here, "2" is the size of
+  temporary memory buffers for eager SDPA (in GB). Eager SDPA leads to a somewhat
+  simpler expression to be compiled.
+
+If you run out of GPU memory with fast single-token inference, try to use the
+sharded variant by specifying `--eval.fast_generate_num_shards 2` (or choose a
+larger value for the number of shards). In this variant:
+
+* The model layers (or blocks) are partitioned into the requested number of
+  shards. All shards span the same number of layers, except for the top shard
+  which may have less layers.
+* Model weights and KV cache buffers are kept on CPU.
+* They are loaded to GPU memory for each shard, whenever needed. At any given
+  time, weights and buffers of a single shard reside in GPU memory.
+* We still make use of compiled graphs. Since the same graph is used for
+  different shards of the same number of layers, this does not increase the
+  number of compiled graphs in general. However, a forward pass calls several
+  graphs in sequence, with CPU-GPU memory transfer in between.
+
+Sharded inference can be run for models of any size, as long as weights and
+buffers for one shard fit into GPU memory. A downside is increased latency,
+since in our current implementation, CPU-GPU memory transfer is not run in
+parallel with GPU computations.
 
 ### Speculative Decoding
 
@@ -376,56 +449,6 @@ The phases of each step (draft, verify, accept, keep) are annotated for
 compares generation with and without speculative decoding on a set of prompts
 (for example, from a Hugging Face dataset), and with `--profile` breaks down
 where time is spent.
-
-### Fast Single-Token Inference
-
-Say we run inference with an advanced cache policy such as H2O. Prompt processing
-may run fast, but token generation is typically quite slow. For each token, we
-need a forward pass through the entire model. Worse, the score values of the policy
-need to be updated in all layers, using an SDPA kernel returning attention weights.
-
-Single-token inference for token generation can be sped up by setting
-`--eval.fast_generate_chunk_size 128` (say). In this case:
-
-* Tokens are internally generated in chunks of length 128. Within each chunk,
-  inference for a single new token uses a compiled graph for the complete
-  forward pass over all layers.
-* Single token inference within a chunk does not use the KV cache policy to make
-  eviction decisions. In fact, they are taken for the whole chunk at the start.
-  This is much the same as a given prompt is processed in chunks. Not using the
-  cache policy for each step renders the compiled graph as simple as possible,
-  using the simplest SDPA kernel even for advanced policies like H2O. Moreover,
-  the graph is completely on GPU, no transfers from CPU are needed.
-* Only when starting a new chunk, we update the KV caches properly and use their
-  policies to make decisions for the next chunk.
-
-The fast generation chunk size is set by `--eval.fast_generate_chunk_size X`. In
-principle, larger values can lead to more speed-up, but outcomes can differ more
-from the default way of single token inference. Note:
-
-* Results can be worse with the new feature. This is because KV cache decisions
-  are made up front for each chunk. With policies such as H2O, it can pay off to
-  make decisions more frequently, based on scores which are updated after each
-  token.
-* This feature needs additional GPU memory. If you see CUDA out of memory errors
-  after switching this on, try to activate CPU offloading of the KV cache buffers
-  by `--kv_cache.cpu_offload True`.
-* If prompts are frequently shorter than the cache length, consider using
-  `--eval.fast_generate_num_kv_lens` (must be `>= 2`) and
-  `--eval.fast_generate_min_kv_len`.
-  In this case, up to `fast_generate_num_kv_lens` compiled graphs are maintained
-  for different buffer lengths smaller than or equal to the cache length.
-  `fast_generate_min_kv_len` is the smallest buffer length for which a graph
-  is compiled. Since multiple compiled graphs tend to share most of their GPU
-  memory, you can use this feature with limited memory as well, but there is some
-  overhead for each graph. Also, you will see initial latency spikes whenever a
-  graph is compiled. The feature can reduce runtime by faster MHA computations,
-  since less padding needs to be used.
-* By default, single token inference uses FlexAttention SDPA if it is available.
-  But if `--eval.fast_generate_eager_sdpa_tmp_array_limit_gb 2` is set, we use
-  eager SDPA for the single token inference instead. Here, "2" is the size of
-  temporary memory buffers for eager SDPA (in GB). Eager SDPA leads to a somewhat
-  simpler expression to be compiled.
 
 
 ## Long Context Fine-tuning

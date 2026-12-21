@@ -20,6 +20,7 @@ from keys_values.config import Config
 
 from keys_values.attention import KeysAndValues
 from keys_values.kvcache.base import (
+    KVCache,
     KVCacheParams,
     DefaultKVCacheReplayLog,
     KVCacheReplayLog,
@@ -1084,8 +1085,12 @@ class AttnWeightsKVCache(KVCacheWithBuffers, NextPositionsMixin):
                 self.n_query_groups,
             )
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
-        base_kwargs = super()._base_kwargs_for_clone()
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
+        base_kwargs = super()._base_kwargs_for_clone(device, **kwargs)
         base_kwargs.update(
             dict(
                 grace_period=self.grace_period,
@@ -1133,3 +1138,13 @@ class AttnWeightsKVCache(KVCacheWithBuffers, NextPositionsMixin):
             self.token_pos.copy_(cache_state.token_pos)
             self._next_positions = cache_state.next_positions
         self._replay_log = None
+
+    def restore_from(self, other: KVCache) -> None:
+        _use_initial_rule = other._use_initial_rule
+        super().restore_from(other)
+        self._use_initial_rule = _use_initial_rule
+
+    def _post_process_clone(self, new_cache: KVCacheWithBuffers, device):
+        _use_initial_rule = self._use_initial_rule
+        super()._post_process_clone(new_cache, device)
+        new_cache._use_initial_rule = _use_initial_rule

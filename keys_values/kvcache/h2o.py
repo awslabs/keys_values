@@ -317,11 +317,21 @@ class H2OKVCache(AttnWeightsKVCache):
             sz_sc += sz
         return sz_total + sz_sc, dict(dct_sz, scores=sz_sc)
 
-    def clone(self) -> KVCache:
-        return H2OKVCache(**self._base_kwargs_for_clone())
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCache:
+        result = H2OKVCache(**self._base_kwargs_for_clone(device, **kwargs))
+        self._post_process_clone(result, device)
+        return result
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
-        base_kwargs = super()._base_kwargs_for_clone()
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
+        base_kwargs = super()._base_kwargs_for_clone(device, **kwargs)
         base_kwargs["normalize_scores"] = self.normalize_scores
         return base_kwargs
 
@@ -627,8 +637,14 @@ class VLengthH2OKVCache(H2OKVCache, VLengthInstantScoreMixin):
     def get_kv_buffers(self) -> KVCacheBuffers:
         return self.kv_buffers
 
-    def clone(self) -> KVCache:
-        return VLengthH2OKVCache(**self._base_kwargs_for_clone())
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCache:
+        result = VLengthH2OKVCache(**self._base_kwargs_for_clone(device, **kwargs))
+        self._post_process_clone(result, device)
+        return result
 
     def get_state(self) -> KVCacheWithBuffersState:
         return VLengthH2OKVCacheState(
@@ -836,13 +852,23 @@ class H2OOriginalKVCache(AttnWeightsKVCache):
     def _parameter_names(cls) -> List[str]:
         return super()._parameter_names() + ["scores"]
 
-    def clone(self) -> KVCache:
-        return H2OOriginalKVCache(**self._base_kwargs_for_clone())
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCache:
+        result = H2OOriginalKVCache(**self._base_kwargs_for_clone(device, **kwargs))
+        self._post_process_clone(result, device)
+        return result
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
         return {
             k: v
-            for k, v in super()._base_kwargs_for_clone().items()
+            for k, v in super()._base_kwargs_for_clone(device, **kwargs).items()
             if k not in REMOVE_ARG_NAMES
         }
 

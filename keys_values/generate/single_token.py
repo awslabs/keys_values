@@ -45,6 +45,16 @@ class SingleTokenLongContextInference:
     def model(self) -> LongContextInferenceModel:
         raise NotImplementedError
 
+    @property
+    def device(self) -> torch.device:
+        """
+        Returns:
+            Device used for computations, and of returns of :meth:`process_prompt`
+            and :meth:`inference_for_token`. Can be different from device of `model`.
+
+        """
+        raise NotImplementedError
+
     def reset(self):
         """
         This method must be called at the start of an evaluation loop, in which
@@ -96,6 +106,10 @@ class DefaultSingleTokenInference(SingleTokenLongContextInference):
     @property
     def model(self) -> LongContextInferenceModel:
         return self._model
+
+    @property
+    def device(self) -> torch.device:
+        return self.model.gpt_model.transformer.wte.weight.device
 
     def reset(self):
         pass

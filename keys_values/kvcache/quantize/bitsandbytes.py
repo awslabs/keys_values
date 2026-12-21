@@ -176,11 +176,7 @@ class BitsAndBytesQuantizer(Quantizer):
             raise ValueError(
                 f"batch_size = {batch_size} must be in (0, {self.max_batch_size}]"
             )
-        if device is None:
-            if self.buffers_are_allocated:
-                device = self.device
-            else:
-                device = torch.get_default_device()
+        device = self._get_device(device)
         # Note: If buffers are allocated with batch size >= `batch_size`, they
         # are not re-allocated
         if (
@@ -466,7 +462,7 @@ class BitsAndBytesQuantizer(Quantizer):
     ) -> "QuantizerState":
         return BitsAndBytesQuantizerState(
             quantizer=self,
-            device=device,
+            device=self._get_device(device),
             storage_path=storage_path,
             cache_length=cache_length,
             **kwargs,
@@ -483,6 +479,38 @@ class BitsAndBytesQuantizer(Quantizer):
     @staticmethod
     def supported_blocksizes() -> Tuple[int, ...]:
         return ALLOWED_BLOCK_SIZE
+
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> Quantizer:
+        device = self._get_device(device)
+        result = BitsAndBytesQuantizer(
+            shape=self.shape,
+            source_dtype=self.source_dtype,
+            num_bits=4 if self._is_4bit else 8,
+            blocks_over_heads=self.blocks_over_heads,
+            allocate_buffers=True,
+            device=device,
+            tmp_array_limit_gb=self.tmp_array_limit_gb,
+        )
+        if self.buffers_are_allocated:
+            result.quant_buffer.copy_(self.quant_buffer)
+            result.quant_absmax.copy_(self.quant_absmax)
+        return result
+
+    def restore_from(self, other: Quantizer) -> None:
+        assert isinstance(other, BitsAndBytesQuantizer)
+        if not other.buffers_are_allocated:
+            raise ValueError("other must have allocated buffers")
+        if not self.buffers_are_allocated:
+            self.allocate_buffers(
+                batch_size=other.batch_size,
+                device=other.device,
+            )
+        self.quant_buffer.copy_(other.quant_buffer)
+        self.quant_absmax.copy_(other.quant_absmax)
 
 
 class BitsAndBytesQuantizerState(QuantizerState):

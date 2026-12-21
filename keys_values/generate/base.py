@@ -384,7 +384,7 @@ def _batched_generate_impl(
     gpt_model = inference.model.gpt_model
     if is_logits:
         gpt_model.set_max_seq_length(input_pos + max_returned_tokens)
-        logits_final_position = prompts
+        logits_final_position = prompts.to(device=inference.device)
     else:
         gpt_model.set_max_seq_length(prompt_len + max_returned_tokens)
         logits_final_position = inference.process_prompt(prompts)
@@ -400,12 +400,12 @@ def _batched_generate_impl(
     stopped_mask = torch.tensor(
         has_stopped,
         dtype=torch.bool,
-        device=logits_final_position.device,
+        device=inference.device,
     )
     ignore_ind_vec = torch.tensor(
         ignore_index,
         dtype=torch.int64 if is_logits else prompts.dtype,
-        device=logits_final_position.device,
+        device=inference.device,
     )
 
     # Generation loop: One token per iteration

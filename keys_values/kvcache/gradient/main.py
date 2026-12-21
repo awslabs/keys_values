@@ -71,6 +71,7 @@ from keys_values.utils import (
     wrap_tqdm_if_verbose,
     message_with_device_memory,
     print_list_int,
+    check_model_is_on_device,
 )
 
 
@@ -129,18 +130,6 @@ class LossValue(torch.Tensor):
         if not self._model.ready_for_backward():
             raise IndexError("Model not ready to run 'backward'")
         self._model.backward()
-
-
-def check_model_is_on_device(
-    model: torch.nn.Module,
-    device: torch.device,
-    model_name: str,
-):
-    for name, param in model.named_parameters():
-        if param.device != device:
-            raise ValueError(
-                f"Model {model_name} must be on {device}, but device['{name}'] = {param.device}"
-            )
 
 
 class LongContextGradientModel(LongContextInferenceModel):
@@ -700,12 +689,12 @@ class LongContextGradientModel(LongContextInferenceModel):
         """
         if self.offload_device is None:
             raise IndexError("Only to be used if `offload_device` is set")
-        gpt_model_copy = clone_model_shard_via_flat_vectors(
-            model=self.gpt_model,
-            device=self.offload_device,
-            shard_type=None,
-            lm_head=True,
-        )
+        with torch.device(self.offload_device):
+            gpt_model_copy = clone_model_shard_via_flat_vectors(
+                model=self.gpt_model,
+                shard_type=None,
+                lm_head=True,
+            )
         return LongContextInferenceModel(
             gpt_model=gpt_model_copy,
             head_model=self.head_model,
@@ -1023,12 +1012,12 @@ class LongContextGradientModel(LongContextInferenceModel):
 
         if self.offload_device is not None:
             # Clone `gpt_model` to `offload_device`
-            gpt_model = clone_model_shard_via_flat_vectors(
-                model=self.gpt_model,
-                device=self.offload_device,
-                shard_type=None,
-                lm_head=self.head_model.needs_logits(),
-            )
+            with torch.device(self.offload_device):
+                gpt_model = clone_model_shard_via_flat_vectors(
+                    model=self.gpt_model,
+                    shard_type=None,
+                    lm_head=self.head_model.needs_logits(),
+                )
             if self.verbose is not VerbosityLevels.NONE:
                 print(
                     f"\nCopied complete model to device {self.offload_device}:\n"
@@ -1275,12 +1264,12 @@ class LongContextGradientModel(LongContextInferenceModel):
                 f"\nRunning backward pass over {num_rows} rows of cells, {self.config.n_layer} layers, using activation checkpointing"
             )
         if self.offload_device is not None:
-            shard_on_device = clone_model_shard_via_flat_vectors(
-                model=self.gpt_model,
-                device=self.offload_device,
-                shard_type="lm_head",
-                lm_head=self.head_model.needs_logits(),
-            )
+            with torch.device(self.offload_device):
+                shard_on_device = clone_model_shard_via_flat_vectors(
+                    model=self.gpt_model,
+                    shard_type="lm_head",
+                    lm_head=self.head_model.needs_logits(),
+                )
         else:
             shard_on_device = self.gpt_model
         self.accumulator.run_head_model(
@@ -1351,12 +1340,12 @@ class LongContextGradientModel(LongContextInferenceModel):
                     num_layers=num_layers,
                 )
             else:
-                shard_on_device = clone_model_shard_via_flat_vectors(
-                    model=self.gpt_model,
-                    device=self.offload_device,
-                    shard_type=f"h{first_layer_idx}:{end_layer_idx}",
-                    lm_head=self.head_model.needs_logits(),
-                )
+                with torch.device(self.offload_device):
+                    shard_on_device = clone_model_shard_via_flat_vectors(
+                        model=self.gpt_model,
+                        shard_type=f"h{first_layer_idx}:{end_layer_idx}",
+                        lm_head=self.head_model.needs_logits(),
+                    )
                 model_part = GPTShardCellBlock(shard_on_device)
             # Does gradient accumulation for all weights in layers covered
             # by `model_part`. Also,
@@ -1440,12 +1429,12 @@ class LongContextGradientModel(LongContextInferenceModel):
             )
             self._record_gpu_memory_snapshots.start_recording()
         if self.offload_device is not None:
-            shard_on_device = clone_model_shard_via_flat_vectors(
-                model=self.gpt_model,
-                device=self.offload_device,
-                shard_type="wte",
-                lm_head=self.head_model.needs_logits(),
-            )
+            with torch.device(self.offload_device):
+                shard_on_device = clone_model_shard_via_flat_vectors(
+                    model=self.gpt_model,
+                    shard_type="wte",
+                    lm_head=self.head_model.needs_logits(),
+                )
         else:
             shard_on_device = self.gpt_model
         self.accumulator.run_input_embeddings(

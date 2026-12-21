@@ -105,6 +105,9 @@ class KVCacheWithBuffersState:
                 names += extra_names
         for name in names:
             if getattr(self, name) != getattr(state_or_buffers, name):
+                print(
+                    f"{name}: self = {getattr(self, name)}, state_or_buffers = {getattr(state_or_buffers, name)}"
+                )
                 return name
         return None
 
@@ -409,7 +412,11 @@ class KVCacheWithBuffers(DefaultKVCache):
     def _reset(self):
         self.kv_buffers.reset()
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
         """
         Supports :meth:`clone` implementations in subclasses.
         Note that the copy created by :meth:`clone` uses the same `self.mha`
@@ -419,13 +426,44 @@ class KVCacheWithBuffers(DefaultKVCache):
             Keyword arguments for calling the constructor in :meth:`clone`
 
         """
-        if self.kv_buffers.buffers_are_allocated:
-            raise ValueError(f"Buffers must be deallocated, use `deallocate_buffers`")
-        result = super()._base_kwargs_for_clone()
+        result = super()._base_kwargs_for_clone(device, **kwargs)
         for name in NOT_NEEDED_ARGS:
             del result[name]
-        result["buffers"] = self.kv_buffers
+        # Copy of buffer on `device`
+        result["buffers"] = self.kv_buffers.clone(device, **kwargs)
         return result
+
+    def restore_from(self, other: KVCache) -> None:
+        assert type(self) == type(
+            other
+        ), f"type(self) = {type(self)}, type(other) = {type(other)}"
+        self.kv_buffers.restore_from(other.kv_buffers)
+        other_state = other.get_state()
+        other_state.device = self.kv_buffers.device
+        # Sync _device before switch_buffers so the compatibility check passes
+        # when restoring into an uninitialized cache (self._device=None).
+        self._device = other_state.device
+        self.switch_buffers(self.kv_buffers, other_state)
+
+    def _post_process_clone(
+        self,
+        new_cache: "KVCacheWithBuffers",
+        device: Optional[torch.device],
+    ):
+        """
+        To be called in :meth:`clone` implementations before the new cache
+        is returned. Ensures that the cache state is copied, possibly
+        adjusting the device. This is done by calling :meth:`switch_buffers`
+        on `new_cache`, which keeps the buffer the same, but changes the
+        state.
+
+        """
+        self_state = self.get_state()
+        if device is not None:
+            self_state.device = device
+        if self_state.device is None:
+            self_state.device = torch.get_default_device()
+        new_cache.switch_buffers(new_cache.kv_buffers, self_state)
 
 
 class DenseKVCache(KVCacheWithBuffers, NextPositionsMixin):
@@ -568,8 +606,14 @@ class DenseKVCache(KVCacheWithBuffers, NextPositionsMixin):
     def get_replay_log(self) -> Optional[KVCacheReplayLog]:
         return copy.copy(self._replay_log)
 
-    def clone(self) -> KVCache:
-        return DenseKVCache(**self._base_kwargs_for_clone())
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> "KVCache":
+        result = DenseKVCache(**self._base_kwargs_for_clone(device))
+        self._post_process_clone(result, device)
+        return result
 
     def switch_buffers(
         self,
@@ -901,13 +945,25 @@ class LastRecentlyInsertedKVCache(KVCacheWithBuffers, NextPositionsMixin):
     def get_replay_log(self) -> Optional[KVCacheReplayLog]:
         return copy.copy(self._replay_log)
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
-        result = super()._base_kwargs_for_clone()
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
+        result = super()._base_kwargs_for_clone(device, **kwargs)
         result["init_grace_tokens"] = self.init_grace_tokens
         return result
 
-    def clone(self) -> KVCache:
-        return LastRecentlyInsertedKVCache(**self._base_kwargs_for_clone())
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCache:
+        result = LastRecentlyInsertedKVCache(
+            **self._base_kwargs_for_clone(device, **kwargs)
+        )
+        self._post_process_clone(result, device)
+        return result
 
     def get_state(self) -> KVCacheWithBuffersState:
         return LastRecentlyInsertedKVCacheState(

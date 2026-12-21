@@ -13,7 +13,7 @@
 # limitations under the License.
 import itertools
 import os
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import pytest
 import torch
@@ -30,7 +30,11 @@ from keys_values.generate.speculative_decoding import (
     speculative_generate,
     speculative_generate_fn,
 )
-from keys_values.generate.test_utils import _gpt, _inference_model, _prompt
+from keys_values.generate.test_utils import (
+    _gpt as _gpt_with_dtype,
+    _inference_model as _inference_model_with_dtype,
+    _prompt,
+)
 from keys_values.kvcache.buffers import DefaultKVCacheBuffers
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
@@ -51,6 +55,44 @@ DRAFT_KINDS = {
 # 0.5.12, `sample` with `temperature=0` and `top_p > 0` does not pick the most
 # probable token, but samples from `softmax(logits)`, see `is_greedy`.
 GREEDY_REFERENCE = dict(temperature=1.0, top_k=1)
+
+
+def _gpt(
+    seed: int,
+    vocab_size: int,
+    noise: float = 0.0,
+    device: torch.device = torch.device("cpu"),
+    n_layer: Optional[int] = None,
+):
+    return _gpt_with_dtype(
+        seed,
+        vocab_size,
+        noise,
+        device,
+        n_layer,
+        dtype=torch.float64,
+    )
+
+
+def _inference_model(
+    gpt_model: GPT,
+    max_seq_length: int,
+    cache_name: Optional[str] = None,
+    cache_length: Optional[int] = None,
+    batch_size: int = 1,
+    chunk_size: int = 4,
+    device: torch.device = torch.device("cpu"),
+):
+    return _inference_model_with_dtype(
+        gpt_model,
+        max_seq_length,
+        cache_name,
+        cache_length,
+        batch_size,
+        chunk_size,
+        device,
+        dtype=torch.float64,
+    )
 
 
 @pytest.mark.parametrize(
@@ -463,7 +505,7 @@ def test_quantized_caches(cache_name, cache_length):
     prompt = _prompt(4, prompt_len, vocab_size)
 
     def inference_model(seed: int) -> LongContextInferenceModel:
-        gpt_model = _gpt(seed, vocab_size).to(dtype=torch.float32)
+        gpt_model = _gpt_with_dtype(seed, vocab_size, dtype=torch.float32)
         gpt_model.set_max_seq_length(max_returned_tokens)
         gpt_model.assign_kv_caches(
             KVCacheFactory.create(

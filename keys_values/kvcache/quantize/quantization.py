@@ -90,6 +90,13 @@ class Quantizer(torch.nn.Module):
     def tmp_array_limit_gb(self) -> Optional[TemporaryArrayLimit]:
         return self._tmp_array_limit_gb
 
+    def _get_device(self, device: Optional[torch.device]) -> torch.device:
+        if device is None:
+            device = self.device
+            if device is None:
+                device = torch.get_default_device()
+        return device
+
     def assign_callback(self, callback: QuantizerCallback):
         if self._callback is not None:
             raise IndexError("Callback has already been assigned")
@@ -293,6 +300,16 @@ class Quantizer(torch.nn.Module):
     def batch_size(self) -> Optional[int]:
         raise NotImplementedError
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> "Quantizer":
+        raise NotImplementedError
+
+    def restore_from(self, other: "Quantizer") -> None:
+        raise NotImplementedError
+
 
 class QuantizerState:
     """
@@ -314,14 +331,14 @@ class QuantizerState:
 
         Args:
             quantizer: Associated quantizer to copy from and to restore
-            device: Device for buffers here. Defaults to CPU
+            device: Device for buffers here.
             storage_path: If this is given, the :class:`Quantizer` is stored
                 to a file of this path, and loaded from there. `device` is
                 ignored then.
 
         """
         if device is None:
-            device = torch.device("cpu")
+            device = torch.get_default_device()
         if storage_path is not None and os.path.exists(storage_path):
             raise ValueError(
                 f"Storage path {storage_path} for QuantizerState already exists"

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 from typing import Tuple, Optional, Dict, List, Any, Union
 from inspect import isclass
 from dataclasses import dataclass, replace
@@ -332,6 +333,54 @@ class QuantizedKVCacheBuffers(KVCacheBuffers):
             self.quantizer_v.quantization_error(values),
         )
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCacheBuffers:
+        """
+        Note: Sometimes, several :class:`QuantizedKVCacheBuffers` objects share
+        the same :class:`DequantizedKVCacheBuffers`. If the cloned setup should
+        have the same shared setup, pass `dequant_buffers` in `**kwargs`.
+
+        If `dequant_buffers` is passed via `**kwargs`, this is used. Otherwise,
+        it is copied as well.
+
+        """
+        dequant_buffers = kwargs.get("dequant_buffers")
+        if dequant_buffers is None:
+            # Ensure everything is reset before cloning
+            self.dequant_buffers.write_back()
+            dequant_buffers = self.dequant_buffers.clone(device, **kwargs)
+        quantizer_k = self.quantizer_k.clone(device, **kwargs)
+        quantizer_v = self.quantizer_v.clone(device, **kwargs)
+        result = QuantizedKVCacheBuffers(
+            quantizer_k=quantizer_k,
+            quantizer_v=quantizer_v,
+            dequant_buffers=dequant_buffers,
+            debug_label=self._debug_label,
+            block_idx=self.block_idx,
+        )
+        result.batch_size = self.batch_size
+        result.current_length = self.current_length
+        return result
+
+    def restore_from(self, other: KVCacheBuffers) -> None:
+        assert isinstance(other, QuantizedKVCacheBuffers)
+        if not other.buffers_are_allocated:
+            raise ValueError("other must have allocated buffers")
+        if not self.buffers_are_allocated:
+            self._allocate_buffers(device=other.device)
+        self.quantizer_k.restore_from(other.quantizer_k)
+        self.quantizer_v.restore_from(other.quantizer_v)
+        self.batch_size = other.batch_size
+        self.current_length = other.current_length
+        # Quantizers were modified outside dequant_buffers; prevent stale
+        # dequant data from overwriting them on the next association change,
+        # and force re-dequantization on the next access.
+        self.dequant_buffers.reset()
+        self.drop_association()
+
 
 class TestingKVCacheBuffers(DefaultKVCacheBuffers):
     """
@@ -480,6 +529,16 @@ class TestingKVCacheBuffers(DefaultKVCacheBuffers):
     ) -> Tuple[int, Dict[str, int]]:
         raise NotImplementedError
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCacheBuffers:
+        raise NotImplementedError
+
+    def restore_from(self, other: KVCacheBuffers) -> None:
+        raise NotImplementedError
+
 
 @dataclass(frozen=True)
 class DebugDequantBuffEvent:
@@ -570,6 +629,7 @@ class DequantizedKVCacheBuffers:
         if allocate_buffers:
             self._allocate_buffers(params.device, params.dtype)
         self.debug_events = None
+        self._params = copy.copy(params)
 
     @property
     def device(self) -> torch.device:
@@ -866,6 +926,32 @@ class DequantizedKVCacheBuffers:
             dtype=self.dtype,
         )
 
+    def clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> "DequantizedKVCacheBuffers":
+        dtype = None
+        if self.buffers_are_allocated:
+            if device is None:
+                device = self.k_buff.device
+            dtype = self.v_buff.dtype
+        if device is None:
+            device = torch.get_default_device()
+        params = replace(self._params, device=device)
+        if dtype is not None:
+            params = replace(params, dtype=dtype)
+        result = DequantizedKVCacheBuffers(
+            params=params,
+            cache_length=self.cache_length,
+            max_num_ranges=self._max_num_ranges,
+            allocate_buffers=True,
+        )
+        if self.buffers_are_allocated:
+            result.k_buff[:] = self.k_buff
+            result.v_buff[:] = self.v_buff
+        return result
+
     def _check_positions(self, positions: PositionsType) -> PositionsType:
         if not isinstance(positions, torch.Tensor):
             assert isinstance(positions, tuple) and len(positions) == 2
@@ -1064,6 +1150,8 @@ def create_quantized_kv_buffers(
         raise ValueError(
             f"cache_lengths = {cache_lengths} must all be the same if callback is given"
         )
+    if device is None:
+        device = torch.get_default_device()
     buffer_params = replace(
         KVCacheBuffersParams.from_params(cache_params),
         device=device,
@@ -1120,6 +1208,8 @@ def create_testing_kv_buffers(
     device: Optional[torch.device] = None,
     first_block_idx: Optional[int] = None,
 ) -> List[TestingKVCacheBuffers]:
+    if device is None:
+        device = torch.get_default_device()
     buffer_params = replace(
         KVCacheBuffersParams.from_params(cache_params),
         device=device,

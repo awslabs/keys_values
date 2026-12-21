@@ -28,10 +28,7 @@ from keys_values.attention.sdpa_compile import (
 from keys_values.attention.flex_attention import transform_len
 from keys_values.attention.sdpa_op import scatter_on_buffers
 from keys_values.config import Config
-from keys_values.generate.single_token import (
-    SingleTokenLongContextInference,
-    DefaultSingleTokenInference,
-)
+from keys_values.generate.single_token import SingleTokenLongContextInference
 from keys_values.kvcache.base import KVCache, DefaultKVCache
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.long_context import LongContextInferenceModel
@@ -282,6 +279,9 @@ class SingleTokenInferenceKVCache(KVCache):
     ) -> None:
         pass
 
+    def max_forward_length(self) -> int:
+        return self._cache_length
+
 
 def single_token_forward(
     token_idx: torch.Tensor,
@@ -330,6 +330,7 @@ def single_token_forward(
     config = model.config
     assert config.n_layer == n_layer
     model.set_max_seq_length(max_seq_length)
+
     # Ensure that `scale_factor` is a vector of the same dtype as the arguments.
     # Otherwise, this leads to bugs downstream
     scale_factor = torch.zeros((1,), dtype=keys.dtype, device=keys.device)
@@ -349,8 +350,10 @@ def single_token_forward(
             scale_factor=scale_factor,
             outputs=outputs,
         )
+
     # Run forward pass
     logits = model(token_idx)
+
     # Collect return arguments: One entry per layer
     if len(outputs) != n_layer:
         raise IndexError(
@@ -361,6 +364,30 @@ def single_token_forward(
     new_value = torch.stack([out[1] for out in outputs], dim=0)
     new_token_positions = torch.stack([out[2] for out in outputs], dim=0)
     return logits, new_key, new_value, new_token_positions
+
+
+def check_and_modify_kv_lens(
+    kv_lens: Optional[List[int]],
+    cache_length: int,
+) -> List[int]:
+    if kv_lens is None:
+        result = [cache_length]
+    else:
+        if not all(x < y for x, y in zip(kv_lens[:-1], kv_lens[1:])):
+            raise ValueError(f"kv_lens = {kv_lens}, must be increasing")
+        if not all(0 < x <= cache_length for x in kv_lens):
+            raise ValueError(
+                f"kv_lens = {kv_lens}, entries must be in (0, {cache_length}]"
+            )
+        if kv_lens[-1] < cache_length:
+            result = kv_lens + [cache_length]
+            print(
+                f"kv_lens must contain cache_length = "
+                f"{cache_length}. Appending this value."
+            )
+        else:
+            result = kv_lens.copy()
+    return result
 
 
 class SingleTokenFastInferenceDriver:
@@ -472,23 +499,7 @@ class SingleTokenFastInferenceDriver:
         self._current_length = None
         self._current_kv_len = None
         self._check_init_args()
-        if kv_lens is None:
-            self._kv_lens = [self.cache_length]
-        else:
-            if not all(x < y for x, y in zip(kv_lens[:-1], kv_lens[1:])):
-                raise ValueError(f"kv_lens = {kv_lens}, must be increasing")
-            if not all(0 < x <= self.cache_length for x in kv_lens):
-                raise ValueError(
-                    f"kv_lens = {kv_lens}, entries must be in (0, {self.cache_length}]"
-                )
-            if kv_lens[-1] < self.cache_length:
-                self._kv_lens = kv_lens + [self.cache_length]
-                print(
-                    f"kv_lens = {self._kv_lens} must contain cache_length = "
-                    f"{self.cache_length}. Appending this value."
-                )
-            else:
-                self._kv_lens = kv_lens.copy()
+        self._kv_lens = check_and_modify_kv_lens(kv_lens, self.cache_length)
         self._orig_kv_caches = model.get_kv_caches()
         # `_sdpa`, `_kv_caches`, `_inference_graph` are created with the first
         # :meth:`initialize` call. They are dictionaries, mapping `kv_len` to
@@ -946,6 +957,10 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         return self._model
 
     @property
+    def device(self) -> torch.device:
+        return self._model.gpt_model.transformer.wte.weight.device
+
+    @property
     def num_hits(self) -> Dict[int, int]:
         return self._driver.num_hits
 
@@ -981,22 +996,3 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
             )
             self._driver.update(token_idx_since_last_update)
             self._token_idx_since_last_update = []
-
-
-def create_single_token_inference(
-    model: LongContextInferenceModel,
-    chunk_size: Optional[int] = None,
-    kv_lens: Optional[List[int]] = None,
-    recreate_graph: bool = False,
-    eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
-) -> SingleTokenLongContextInference:
-    if chunk_size is not None and chunk_size > 0:
-        return FastSingleTokenInference(
-            model=model,
-            chunk_size=chunk_size,
-            kv_lens=kv_lens,
-            recreate_graph=recreate_graph,
-            eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
-        )
-    else:
-        return DefaultSingleTokenInference(model)

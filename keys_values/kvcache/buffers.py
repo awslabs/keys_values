@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
+from dataclasses import dataclass, replace
 from typing import Optional, Tuple, Union, Dict
-from dataclasses import dataclass
 
 import torch
 
@@ -174,6 +175,7 @@ class KVCacheBuffers(torch.nn.Module):
         # Number of slots which are occupied. Grows until `cache_length`, then
         # stays there. Initialized by :meth:`prefill` or :meth:`reset`.
         self.current_length = None
+        self._params = copy.copy(params)
 
     @property
     def device(self) -> Optional[torch.device]:
@@ -400,6 +402,28 @@ class KVCacheBuffers(torch.nn.Module):
             dtype=self.dtype,
         )
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> "KVCacheBuffers":
+        """
+        Creates and returns deep copy of this object.
+
+        Args:
+            device: Copy is created on this device. If not given, the copy is
+                on the same device as this object.
+            kwargs: Extra arguments (optional)
+
+        Returns:
+            Deep copy
+
+        """
+        raise NotImplementedError()
+
+    def restore_from(self, other: "KVCacheBuffers") -> None:
+        raise NotImplementedError()
+
 
 class DefaultKVCacheBuffers(KVCacheBuffers):
     """
@@ -617,3 +641,38 @@ class DefaultKVCacheBuffers(KVCacheBuffers):
             if positions.dtype != torch.int64:
                 positions = positions.to(dtype=torch.int64)
         return positions
+
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCacheBuffers:
+        if device is None:
+            if self.buffers_are_allocated:
+                device = self.device
+            else:
+                device = torch.get_default_device()
+        params = replace(self._params, device=device)
+        result = DefaultKVCacheBuffers(
+            params=params,
+            cache_length=self.cache_length,
+            allocate_buffers=True,
+            debug_device_warning=self._debug_device_warning,
+        )
+        if self.buffers_are_allocated:
+            result.k.copy_(self.k)
+            result.v.copy_(self.v)
+        result.batch_size = self.batch_size
+        result.current_length = self.current_length
+        return result
+
+    def restore_from(self, other: KVCacheBuffers) -> None:
+        assert isinstance(other, DefaultKVCacheBuffers)
+        if not other.buffers_are_allocated:
+            raise ValueError("other must have allocated buffers")
+        if not self.buffers_are_allocated:
+            self._allocate_buffers(device=other.device, dtype=other.dtype)
+        self.k.copy_(other.k)
+        self.v.copy_(other.v)
+        self.batch_size = other.batch_size
+        self.current_length = other.current_length
