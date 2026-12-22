@@ -27,6 +27,11 @@ Data and rewards live in `keys_values/rl/longctx_tasks.py`:
 - ``longreason``: lz1bytedance/LongReason at --max-length; questions split
   80/20 train/eval by a hash of ``example_idx`` (same side at every length).
   Reward: 1 iff the option letter after "The answer is" is the gold letter.
+- ``longrlvr``: Guanzheng/LongRLVR-Data, prompts of at most --max-length
+  tokens; training records from the Qwen2.5-7B train file, eval records from
+  the 64k test files (no shared questions). Reward as in the paper: answer
+  reward (here: unigram F1 against the reference answer) plus F_beta of the
+  cited chunks; eval logs both parts.
 
 Run one arm per invocation (see docs/rl/RUNNING_RL.md, section 8):
 
@@ -78,10 +83,13 @@ from keys_values.rl.longctx_tasks import (
     LENGTHS,
     NO_THINK_SUFFIX,
     TASKS,
+    THINK_PREFIX,
     is_overlong,
     load_longreason,
+    load_longrlvr,
     load_ruler_qa,
     longreason_reward,
+    longrlvr_scores,
     overlong_reward,
     parse_choice,
     qa_em_f1,
@@ -107,6 +115,8 @@ def score(task: str, text: str, rec: dict) -> float:
     """Training reward / eval score of one completion."""
     if task == "longreason":
         return longreason_reward(text, rec["answer"])
+    if task == "longrlvr":
+        return longrlvr_scores(text, rec)["reward"]
     return ruler_qa_reward(text, rec["outputs"])
 
 
@@ -131,6 +141,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Qwen3: append an empty <think></think> block to the prompt "
         "(non-thinking mode), in training and evaluation.",
     )
+    p.add_argument(
+        "--think-prefix",
+        action="store_true",
+        help="Qwen3 *-Thinking-2507 checkpoints: end the prompt with an "
+        "opened <think> block, as their chat template does. Completions "
+        "are scored as starting inside it, so one without </think> has no "
+        "answer. Training and evaluation.",
+    )
+    p.add_argument(
+        "--eval-temperature",
+        type=float,
+        default=0.0,
+        help="0 (default): greedy evaluation. > 0: sample evaluation "
+        "completions at this temperature with --eval-top-p, from the same "
+        "random seed in every evaluation (Qwen3 thinking mode: 0.6 / 0.95; "
+        "greedy decoding can loop there).",
+    )
+    p.add_argument("--eval-top-p", type=float, default=0.95)
     p.add_argument("--kv-cache-name", default="h2o-default")
     p.add_argument(
         "--cache-length",
@@ -186,7 +214,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Training records (default: 512 for RULER, generated from the "
-        "train split; the whole 649-question train split for LongReason).",
+        "train split, and for LongRLVR; the whole 649-question train split "
+        "for LongReason).",
     )
     p.add_argument(
         "--seed",
@@ -300,7 +329,11 @@ def main() -> None:
         p.error(f"--max-new-tokens must be >= 1, got {args.max_new_tokens}")
     if args.prompts_per_update < 1:
         p.error(f"--prompts-per-update must be >= 1, got {args.prompts_per_update}")
+    if args.no_think and args.think_prefix:
+        p.error("--no-think and --think-prefix are mutually exclusive")
     prompt_suffix = NO_THINK_SUFFIX if args.no_think else ""
+    if args.think_prefix:
+        prompt_suffix = THINK_PREFIX
 
     torch.manual_seed(args.seed)
     out_dir = Path(args.out_dir)
@@ -333,6 +366,21 @@ def main() -> None:
         train_all, eval_all = split_longreason(load_longreason(args.max_length))
         train_records = [] if args.eval_only else train_all[: args.n_train]
         eval_records = eval_all[: args.n_eval]
+    elif args.task == "longrlvr":
+        if args.n_train is None:
+            args.n_train = 512
+        eval_records = load_longrlvr("eval", args.max_length, count_tokens, args.n_eval)
+        train_records = (
+            []
+            if args.eval_only
+            else load_longrlvr(
+                "train",
+                args.max_length,
+                count_tokens,
+                args.n_train,
+                exclude_questions=[r["question"] for r in eval_records],
+            )
+        )
     else:
         if args.n_train is None:
             args.n_train = 512
@@ -443,18 +491,31 @@ def main() -> None:
 
     def decode(row: torch.Tensor) -> str:
         toks = row[row != pad_id]
-        return tokenizer.decode(toks) if toks.numel() else ""
+        text = tokenizer.decode(toks) if toks.numel() else ""
+        # --think-prefix: the completion starts inside the thinking block
+        return "<think>" + text if args.think_prefix else text
 
     @torch.no_grad()
     def eval_model(tag: str) -> dict:
-        """Greedy decoding over the held-out records."""
+        """Greedy decoding over the held-out records (sampled from a fixed
+        seed with --eval-temperature > 0)."""
         nonlocal eval_inference_stale
         gpt_model.eval()
+        sampled = args.eval_temperature > 0
+        if sampled:
+            # Same samples for the same weights in every evaluation; the
+            # training RNG stream continues where it was afterwards.
+            rng_state = torch.random.get_rng_state()
+            cuda_rng_state = (
+                torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            )
+            torch.manual_seed(args.seed)
         if eval_inference_stale:
             eval_inference.reset()
             eval_inference_stale = False
         t_start = time.perf_counter()
         scores, lengths, overlong, ems, f1s, parsed = [], [], [], [], [], []
+        answer_f1s, chunk_fs = [], []
         for rec, ids in zip(eval_records, eval_enc):
             prompt = ids.unsqueeze(0).to(fabric.device)
             gpt_model.set_max_seq_length(int(prompt.shape[1]) + args.max_new_tokens)
@@ -462,9 +523,9 @@ def main() -> None:
                 inference=eval_inference,
                 prompt_ids=prompt,
                 max_new_tokens=args.max_new_tokens,
-                temperature=1.0,
-                top_k=1,
-                top_p=1.0,
+                temperature=args.eval_temperature if sampled else 1.0,
+                top_k=None if sampled else 1,
+                top_p=args.eval_top_p if sampled else 1.0,
                 eos_token_id=eos_id,
                 pad_token_id=pad_id,
                 # The cache buffers are shared with the training rollout /
@@ -481,10 +542,19 @@ def main() -> None:
             )
             if args.task == "longreason":
                 parsed.append(1.0 if parse_choice(text) is not None else 0.0)
+            elif args.task == "longrlvr":
+                parts = longrlvr_scores(text, rec)
+                parsed.append(parts["parsed"])
+                answer_f1s.append(parts["answer_f1"])
+                chunk_fs.append(parts["chunk_f"])
             else:
                 em, f1 = qa_em_f1(text, rec["outputs"])
                 ems.append(em)
                 f1s.append(f1)
+        if sampled:
+            torch.random.set_rng_state(rng_state)
+            if cuda_rng_state is not None:
+                torch.cuda.set_rng_state_all(cuda_rng_state)
         n = len(scores)
         res = {
             "score": sum(scores) / n,
@@ -495,6 +565,14 @@ def main() -> None:
         if args.task == "longreason":
             res["parsed_frac"] = sum(parsed) / n
             extra = f" | parsed {res['parsed_frac']:.2f}"
+        elif args.task == "longrlvr":
+            res["parsed_frac"] = sum(parsed) / n
+            res["answer_f1"] = sum(answer_f1s) / n
+            res["chunk_f"] = sum(chunk_fs) / n
+            extra = (
+                f" | answer_f1 {res['answer_f1']:.3f} chunk_f {res['chunk_f']:.3f}"
+                f" parsed {res['parsed_frac']:.2f}"
+            )
         else:
             res["em"] = sum(ems) / n
             res["f1"] = sum(f1s) / n
@@ -560,7 +638,9 @@ def main() -> None:
                     step_raw.append(float(r))
                     vals.append(overlong_reward(r, over, args.overlong_penalty))
                 step_spread.append(1.0 if max(vals) - min(vals) > 1e-9 else 0.0)
-                gold = rec["answer"] if args.task == "longreason" else rec["outputs"]
+                gold = (
+                    rec["outputs"] if args.task.startswith("ruler") else rec["answer"]
+                )
                 dumper.add(texts, vals, gold=gold, micro=k, problem=rec["id"])
                 return torch.tensor(vals, dtype=torch.float32)
 

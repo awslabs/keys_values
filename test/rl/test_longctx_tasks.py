@@ -31,16 +31,21 @@ import torch
 from keys_values.evaluation.metrics import string_match_all, string_match_part
 from keys_values.rl.longctx_tasks import (
     LONGREASON_EVAL_PERCENT,
+    LONGRLVR_SKIP_CHARS_PER_TOKEN,
     RULER_QA_TOKENS_TO_GENERATE,
+    f_beta,
     generate_ruler_qa,
     is_overlong,
     longreason_reward,
     longreason_split,
+    longrlvr_scores,
     parse_choice,
+    parse_longrlvr,
     qa_em_f1,
     read_hotpotqa_rows,
     read_squad_rows,
     ruler_qa_reward,
+    select_longrlvr,
     split_longreason,
 )
 
@@ -301,6 +306,127 @@ def test_ruler_split_order():
     assert all(r["split"] == "train" for r in tr)
 
 
+# -------------------------------------------------------------- LongRLVR ---
+
+
+@pytest.mark.parametrize(
+    "text, chunks, answer",
+    [
+        (
+            "<think>see <CHUNK_9></think><useful_chunks><CHUNK_2> <CHUNK_5>"
+            "</useful_chunks>\n<answer> In the pocket. </answer>",
+            {2, 5},
+            "In the pocket.",
+        ),
+        # Thinking block not closed (budget exhausted): nothing is read
+        ("<think>the answer is <answer>x</answer>", None, None),
+        # Last occurrence of each tag wins; chunk ids without brackets count
+        (
+            "<useful_chunks>CHUNK_1</useful_chunks><answer>a</answer>"
+            "<useful_chunks>chunk_3, CHUNK_4</useful_chunks><answer>b</answer>",
+            {3, 4},
+            "b",
+        ),
+        # Tags present but empty: no chunks cited, no answer
+        ("<useful_chunks></useful_chunks><answer>  </answer>", set(), None),
+        # Tag not closed
+        ("<useful_chunks><CHUNK_1><answer>a", None, None),
+        ("plain text", None, None),
+    ],
+)
+def test_parse_longrlvr(text, chunks, answer):
+    assert parse_longrlvr(text) == (chunks, answer)
+
+
+def test_f_beta():
+    assert f_beta({1, 2}, {1, 2}) == 1.0
+    assert f_beta(set(), {1}) == 0.0
+    assert f_beta({3}, {1, 2}) == 0.0
+    # precision 1/2, recall 1/1, beta 2: 5 * 0.5 / (4 * 0.5 + 1)
+    assert f_beta({1, 9}, {1}) == pytest.approx(5 * 0.5 / 3)
+    # precision 1, recall 1/2: recall weighs more, so this scores lower
+    assert f_beta({1}, {1, 2}) == pytest.approx(5 * 0.5 / (4 + 0.5))
+    assert f_beta({1}, {1, 2}) < f_beta({1, 9}, {1})
+    assert f_beta({1}, {1, 2}, beta=1.0) == pytest.approx(2 / 3)
+
+
+def test_longrlvr_scores():
+    rec = {"answer": "In the bell frame pocket", "ref_chunks": [41, 42]}
+    full = (
+        "</think><useful_chunks><CHUNK_41> <CHUNK_42></useful_chunks>"
+        "<answer>In the bell frame pocket</answer>"
+    )
+    s = longrlvr_scores("<think>" + full, rec)
+    assert s == {"reward": 2.0, "answer_f1": 1.0, "chunk_f": 1.0, "parsed": 1.0}
+    # Right chunks, wrong answer: only the unconditional grounding term
+    s = longrlvr_scores(
+        "<useful_chunks><CHUNK_41><CHUNK_42></useful_chunks><answer>zzz</answer>",
+        rec,
+    )
+    assert s["answer_f1"] == 0.0 and s["chunk_f"] == 1.0
+    assert s["reward"] == pytest.approx(0.1)
+    # Right answer, no chunks cited: the answer reward alone
+    s = longrlvr_scores("<answer>in the bell frame pocket.</answer>", rec)
+    assert s["answer_f1"] == 1.0 and s["chunk_f"] == 0.0 and s["parsed"] == 0.0
+    assert s["reward"] == pytest.approx(1.0)
+    # Partial answer and partial chunks: r_ans + eta F + (1 - eta) r_ans F
+    s = longrlvr_scores(
+        "<useful_chunks><CHUNK_41></useful_chunks><answer>the bell</answer>", rec
+    )
+    f = f_beta({41}, {41, 42})
+    assert 0 < s["answer_f1"] < 1 and s["chunk_f"] == pytest.approx(f)
+    assert s["reward"] == pytest.approx(
+        s["answer_f1"] + 0.1 * f + 0.9 * s["answer_f1"] * f
+    )
+    # Unterminated thinking: nothing
+    assert longrlvr_scores("<think>" + full.replace("</think>", ""), rec)["reward"] == 0
+
+
+def _longrlvr_row(question: str, num_words: int) -> dict:
+    return {
+        "prompt": [{"role": "user", "content": " ".join(["w"] * num_words)}],
+        "reward_model": {"ground_truth": "answer to " + question, "style": "rule"},
+        "extra_info": {"question": question, "ref_chunks": [1, 2]},
+    }
+
+
+def test_select_longrlvr():
+    rows = [
+        ("r0", _longrlvr_row("q0", 5)),
+        ("r1", _longrlvr_row("q1", 12)),  # too long (12 > 10 tokens)
+        ("r2", _longrlvr_row("q0", 5)),  # question seen before
+        ("r3", _longrlvr_row("q2", 5)),  # excluded (an eval question)
+        ("r4", _longrlvr_row("q3", 10)),
+        ("r5", _longrlvr_row("q4", 5)),  # not needed: n reached
+    ]
+    counted = []
+
+    def count(s):
+        counted.append(s)
+        return count_words(s)
+
+    recs = select_longrlvr(
+        iter(rows), count, max_tokens=10, n=2, exclude_questions=["q2"]
+    )
+    assert [r["id"] for r in recs] == ["r0", "r4"]
+    assert recs[0] == {
+        "id": "r0",
+        "input": "w w w w w",
+        "answer": "answer to q0",
+        "ref_chunks": [1, 2],
+        "question": "q0",
+    }
+    # Only the two selected prompts and the too long one were tokenized
+    assert len(counted) == 3
+    # A prompt with more than LONGRLVR_SKIP_CHARS_PER_TOKEN characters per
+    # token of budget is skipped without tokenizing
+    counted.clear()
+    long_row = _longrlvr_row("q9", 1)
+    long_row["prompt"][0]["content"] = "x" * (LONGRLVR_SKIP_CHARS_PER_TOKEN * 10 + 1)
+    assert select_longrlvr([("r", long_row)], count, max_tokens=10, n=1) == []
+    assert counted == []
+
+
 # ---------------------------------------------------------------- driver ---
 
 
@@ -320,6 +446,7 @@ def _load_driver():
         (["--task", "longreason", "--max-length", "256k"], 2),
         (["--max-length", "32k"], 2),
         (["--task", "ruler_qa1", "--max-new-tokens", "0", "--device", "cpu"], 2),
+        (["--task", "longrlvr", "--no-think", "--think-prefix"], 2),
     ],
 )
 def test_driver_args(monkeypatch, argv, code):
