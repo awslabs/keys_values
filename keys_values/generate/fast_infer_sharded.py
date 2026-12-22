@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import partial
-from typing import Optional, Tuple, List, Dict
+from typing import Optional, Tuple, List, Dict, Iterable
 
 import torch
 import torch.nn.functional as F
@@ -26,6 +26,7 @@ from keys_values.distributed.model_factory import (
     GPTShardOfBlocks,
     GPTShardCellBlock,
 )
+from keys_values.distributed.module_wrapper import FlatVectors
 from keys_values.generate.fast_infer import (
     SingleTokenInferenceKVCache,
     update_keys_values,
@@ -53,7 +54,7 @@ def single_token_forward_for_shard(
     next_positions: torch.Tensor,
     input_pos: torch.Tensor,
     max_seq_length: torch.Tensor,
-    model_shard: GPTShardCellBlock,
+    weights_as_flat_vectors: Iterable[Tuple[str, FlatVectors]],
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Expression to be compiled in :class:`ShardedSingleTokenFastInferenceDriver`.
