@@ -637,9 +637,12 @@ def main() -> None:
                 # taint them.
                 no_inference_mode=True,
             )
-            row = {"id": rec["id"], "score": [], "len": [], "overlong": []}
+            row = {"id": rec["id"], "score": [], "len": [], "overlong": [], "text": []}
             for crow in comp:
                 text = decode(crow)
+                # Kept so that evaluations can be rescored later (e.g. by a
+                # judge model) without generating again
+                row["text"].append(text)
                 row["score"].append(float(score(args.task, text, rec)))
                 row["len"].append(int((crow != pad_id).sum().item()))
                 row["overlong"].append(
