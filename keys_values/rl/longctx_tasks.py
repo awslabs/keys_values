@@ -68,8 +68,10 @@ reference answer, a rule-based stand-in for a judge model.
 from __future__ import annotations
 
 import hashlib
+import os
 import random
 import re
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
@@ -690,11 +692,18 @@ def longrlvr_record(row: dict, rec_id: str) -> dict:
 
 
 def _longrlvr_rows(split: str) -> Iterator[Tuple[str, dict]]:
-    """Rows of the files of `split` in file and row order, streamed."""
+    """Rows of the files of `split` in file and row order, streamed. If the
+    environment variable ``KV_LONGRLVR_DIR`` is set, files are read from
+    there (same relative paths as in the repo at :const:`LONGRLVR_REVISION`,
+    e.g. a copy of the dataset in S3), otherwise from the Hugging Face Hub."""
     from datasets import load_dataset
 
+    local_dir = os.environ.get("KV_LONGRLVR_DIR")
     for file_idx, name in enumerate(LONGRLVR_FILES[split]):
-        path = f"hf://datasets/{LONGRLVR_REPO}@{LONGRLVR_REVISION}/{name}"
+        if local_dir:
+            path = str(Path(local_dir) / name)
+        else:
+            path = f"hf://datasets/{LONGRLVR_REPO}@{LONGRLVR_REVISION}/{name}"
         ds = load_dataset(
             "parquet", data_files={split: path}, split=split, streaming=True
         )

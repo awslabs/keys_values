@@ -223,6 +223,12 @@ def build_parser() -> argparse.ArgumentParser:
         "states) after every N steps; 0 = off. Continue with --resume.",
     )
     p.add_argument(
+        "--skip-initial-eval",
+        action="store_true",
+        help="No evaluation before the first step (evaluate the base model "
+        "in a separate --eval-only run instead).",
+    )
+    p.add_argument(
         "--save-weights-every",
         type=int,
         default=0,
@@ -736,6 +742,8 @@ def main() -> None:
     if args.resume and ckpt_path.exists():
         start_step, history = load_training_state(ckpt_path, gpt_model, optimizer, rng)
         print(f"resumed from {ckpt_path} at step {start_step}", flush=True)
+    elif args.skip_initial_eval:
+        history = []
     else:
         history = [{"step": 0, "eval": eval_model("step 0")}]
     write_history()
