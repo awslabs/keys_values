@@ -99,6 +99,7 @@ def get_flat_vectors_from_model(
     model: GPTFull,
     shard_type: Optional[str],
     lm_head: bool = True,
+    device: Optional[torch.device] = None,
 ) -> Tuple[Iterable[Tuple[str, FlatVectors]], Tuple[Optional[int], Optional[int]]]:
     """
     Helper for :func:`clone_model_shard_via_flat_vectors`.
@@ -134,6 +135,8 @@ def get_flat_vectors_from_model(
             model.clear_kv_caches()
             for comp_name, src_module in names_and_modules:
                 flat_vecs = AccessWeightsGradients(src_module).get_weights()
+                if device is not None:
+                    flat_vecs = {k: v.to(device) for k, v in flat_vecs.items()}
                 yield comp_name, flat_vecs
         finally:
             model.assign_kv_caches(kv_caches)

@@ -24,7 +24,10 @@ from keys_values.attention.sdpa_compile import (
 )
 from keys_values.attention.flex_attention import transform_len
 from keys_values.config import Config
-from keys_values.distributed.clone_model import create_model_shard_from_flat_vectors
+from keys_values.distributed.clone_model import (
+    create_model_shard_from_flat_vectors,
+    get_flat_vectors_from_model,
+)
 from keys_values.distributed.model_factory import GPTShardCellBlock
 from keys_values.distributed.module_wrapper import FlatVectors
 from keys_values.generate.fast_infer import (
@@ -38,6 +41,7 @@ from keys_values.generate.single_token import (
 from keys_values.kvcache.base import DefaultKVCache
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.long_context import LongContextInferenceModel
+from keys_values.lora import GPT as GPTLoRA
 from keys_values.model import GPT
 from keys_values.utils import index_to_3d, check_model_is_on_device
 
@@ -341,6 +345,7 @@ class ShardedSingleTokenFastInferenceDriver:
                 sdpa_for_eager_attention,
                 tmp_array_limit_gb=tmp_array_limit_gb,
             )
+        # These KV caches are re-used for each shard
         max_n_blocks = self._shard_sizes[0]
         max_batch_size = self._orig_kv_caches[0].max_batch_size
         self._kv_caches[kv_len] = [
@@ -382,21 +387,23 @@ class ShardedSingleTokenFastInferenceDriver:
             # Note: The real compilation takes place when the graph is used for
             # the first time, since only then the shapes of input arguments are
             # determined. This is why we don't have to create buffers here.
-            n_blocks = list({self._shard_sizes[0], self._shard_sizes[-1]})
+            n_blocks_lst = list({self._shard_sizes[0], self._shard_sizes[-1]})
             self.batch_size = batch_size
             self._create_sdpa_and_caches(dtype=dtype, device=device)
-            # Note: This assignment of caches to `model` is not sufficient,
-            # since the graph is really only compiled upon first usage. See
-            # :meth:`forward`.
-            self.model.assign_kv_caches(self._kv_caches[kv_len])
             torch._dynamo.reset()
             torch.compiler.reset()
-            self._inference_graph[kv_len] = torch.compile(
-                partial(single_token_forward, model=self.model),
-                fullgraph=True,
-                dynamic=False,
-            )
-            self.model.assign_kv_caches(self._orig_kv_caches)  # Restore
+            for n_blocks in n_blocks_lst:
+                self._inference_graph[(kv_len, n_blocks)] = torch.compile(
+                    partial(
+                        single_token_forward_for_shard,
+                        config=self.model.config,
+                        is_lora=isinstance(self.model, GPTLoRA),
+                        kv_caches=self._kv_caches[kv_len][:n_blocks],
+                        mha=self.model.mha,
+                    ),
+                    fullgraph=True,
+                    dynamic=False,
+                )
 
     def _copy_from_caches(self):
         kv_len = self._current_kv_len
@@ -519,6 +526,67 @@ class ShardedSingleTokenFastInferenceDriver:
         self._copy_from_caches()
         self._set_next_positions()
         self._pos_in_chunk = 0
+
+    def _forward_single_shard(
+        self,
+        first_layer_idx: int,
+        n_blocks: int,
+        inputs: torch.Tensor,
+        token_idx: torch.Tensor,
+        next_positions: torch.Tensor,
+        keys_buffers: torch.Tensor,
+        values_buffers: torch.Tensor,
+        token_positions: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Core of :meth:`forward` for shard spanning `n_blocks` layers starting
+        from `first_layer_idx`. `keys_buffers, values_buffers, token_positions`
+        are on device. The weights for the shard are transported from CPU.
+        After `outputs` embeddings are computed from `inputs`, we also update
+        `keys_buffers, values_buffers`. The updated buffers and
+        `token_positions` are returned.
+
+        """
+        # Transport weights of blocks in shard to `gpu_device` as flat vectors
+        kv_len = self._current_kv_len
+        end_layer_idx = first_layer_idx + n_blocks - 1
+        weights_as_flat_vectors = get_flat_vectors_from_model(
+            model=self.model,
+            shard_type=f"h{first_layer_idx}:{end_layer_idx}",
+            lm_head=False,
+            device=self.gpu_device,
+        )
+
+        # Forward on this shard
+        with torch.no_grad():
+            outputs, new_key, new_value, token_positions = self._inference_graph[
+                (kv_len, n_blocks)
+            ](
+                inputs=inputs,
+                token_idx=token_idx,
+                keys=keys_buffers,
+                values=values_buffers,
+                token_positions=token_positions,
+                next_positions=next_positions,
+                input_pos=self._input_pos,
+                max_seq_length=self._max_seq_length,
+                weights_as_flat_vectors=weights_as_flat_vectors,
+            )
+        self.num_hits[(kv_len, n_blocks)] = self.num_hits.get((kv_len, n_blocks), 0) + 1
+
+        # Update buffers in-place.
+        # This could probably be done with a single call for all layers.
+        for block_idx in range(next_positions.shape[0]):
+            update_keys_values(
+                keys=keys_buffers[block_idx],
+                values=values_buffers[block_idx],
+                next_positions=next_positions[block_idx],
+                new_key=new_key[block_idx],
+                new_value=new_value[block_idx],
+                in_place=True,
+            )
+
+        return outputs, keys_buffers, values_buffers, token_positions
 
     def forward(self, token_idx: torch.Tensor) -> torch.Tensor:
         """
