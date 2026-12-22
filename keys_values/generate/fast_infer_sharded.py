@@ -17,15 +17,15 @@ from typing import Optional, Tuple, List, Dict, Iterable
 import torch
 import torch.nn.functional as F
 
+from keys_values.attention.base import MultiHeadSelfAttention
 from keys_values.attention.sdpa_compile import (
     sdpa_for_flex_attention,
     sdpa_for_eager_attention,
 )
 from keys_values.attention.flex_attention import transform_len
-from keys_values.distributed.model_factory import (
-    GPTShardOfBlocks,
-    GPTShardCellBlock,
-)
+from keys_values.config import Config
+from keys_values.distributed.clone_model import create_model_shard_from_flat_vectors
+from keys_values.distributed.model_factory import GPTShardCellBlock
 from keys_values.distributed.module_wrapper import FlatVectors
 from keys_values.generate.fast_infer import (
     SingleTokenInferenceKVCache,
@@ -55,6 +55,10 @@ def single_token_forward_for_shard(
     input_pos: torch.Tensor,
     max_seq_length: torch.Tensor,
     weights_as_flat_vectors: Iterable[Tuple[str, FlatVectors]],
+    config: Config,
+    is_lora: bool,
+    kv_caches: List[SingleTokenInferenceKVCache],
+    mha: MultiHeadSelfAttention,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Expression to be compiled in :class:`ShardedSingleTokenFastInferenceDriver`.
@@ -77,8 +81,14 @@ def single_token_forward_for_shard(
             `(n_blocks, batch_size, n_query_groups, num)`
         input_pos: Current input position as tensor, `(1,)`
         max_seq_length: Max sequence length as tensor, `(1,)`
-        model_shard: Model shard, whose KV caches are all
-            :class:`SingleTokenInferenceKVCache` objects
+        weights_as_flat_vectors: Weights for components of model shard as
+            flat vectors, see also :func:`get_flat_vectors_from_model`. These
+            are inputs to the compiled graph
+        config: Config for the model shard
+        is_lora: Whether model is LoRA or not
+        kv_caches: KV caches to be used in blocks of model shard
+        mha: Needed to create model shard. However, `kv_caches` use their own
+            SDPA, so `mha` is not really used.
 
     Returns:
          `outputs, new_key, new_value, new_token_positions`
@@ -93,13 +103,29 @@ def single_token_forward_for_shard(
         and token_idx.ndim == 2
     )
     n_blocks = keys.shape[0]
+    assert len(kv_caches) == n_blocks
+
+    # Create model shard from flat vector weights
+    model_shard = create_model_shard_from_flat_vectors(
+        config=config,
+        is_lora=is_lora,
+        flat_vectors=weights_as_flat_vectors,
+        device=keys.device,
+        mha=mha,
+        whole_model=False,
+    )
+    model_shard.assign_kv_caches(kv_caches)
+    model_shard = GPTShardCellBlock(model_shard)
     assert model_shard.num_layers == n_blocks
     model_shard.set_max_seq_length(max_seq_length)
+
     # Ensure that `scale_factor` is a vector of the same dtype as the arguments.
     # Otherwise, this leads to bugs downstream
     scale_factor = torch.zeros((1,), dtype=keys.dtype, device=keys.device)
     scale_factor[:] = model_shard.mha.pos_encoding.sdpa_scale_factor()
-    # Initialize KV caches
+    # Initialize KV caches. Each cache appends its results to `outputs` in
+    # its `forward`, so entries are in the order of layers
+    new_kvtps: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
     kv_caches = [c for _, c in model_shard.get_kv_caches()]
     for block_idx, cache in enumerate(kv_caches):
         assert isinstance(cache, SingleTokenInferenceKVCache), f"{type(cache)}"
@@ -110,22 +136,21 @@ def single_token_forward_for_shard(
             next_positions=next_positions[block_idx],
             input_pos=input_pos,
             scale_factor=scale_factor,
+            outputs=new_kvtps,
         )
+
     # Run forward pass
     outputs = model_shard.forward(inputs, token_idx)
-    # Collect return arguments
-    new_key = torch.cat(
-        [cache.new_key().unsqueeze(0) for cache in kv_caches],
-        dim=0,
-    )
-    new_value = torch.cat(
-        [cache.new_value().unsqueeze(0) for cache in kv_caches],
-        dim=0,
-    )
-    new_token_positions = torch.cat(
-        [cache.token_positions().unsqueeze(0) for cache in kv_caches],
-        dim=0,
-    )
+
+    # Collect return arguments: One entry per layer
+    if len(new_kvtps) != n_blocks:
+        raise IndexError(
+            f"KV caches returned {len(new_kvtps)} results, must be {n_blocks} "
+            "(one 'forward' call per layer)"
+        )
+    new_key = torch.stack([out[0] for out in new_kvtps], dim=0)
+    new_value = torch.stack([out[1] for out in new_kvtps], dim=0)
+    new_token_positions = torch.stack([out[2] for out in new_kvtps], dim=0)
     return outputs, new_key, new_value, new_token_positions
 
 
