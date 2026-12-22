@@ -355,6 +355,30 @@ def single_token_forward(
     return logits, new_key, new_value, new_token_positions
 
 
+def check_and_modify_kv_lens(
+    kv_lens: Optional[List[int]],
+    cache_length: int,
+) -> List[int]:
+    if kv_lens is None:
+        result = [cache_length]
+    else:
+        if not all(x < y for x, y in zip(kv_lens[:-1], kv_lens[1:])):
+            raise ValueError(f"kv_lens = {kv_lens}, must be increasing")
+        if not all(0 < x <= cache_length for x in kv_lens):
+            raise ValueError(
+                f"kv_lens = {kv_lens}, entries must be in (0, {cache_length}]"
+            )
+        if kv_lens[-1] < cache_length:
+            result = kv_lens + [cache_length]
+            print(
+                f"kv_lens must contain cache_length = "
+                f"{cache_length}. Appending this value."
+            )
+        else:
+            result = kv_lens.copy()
+    return result
+
+
 class SingleTokenFastInferenceDriver:
     """
     Driver for fast inference in a single new token. This is needed during
@@ -462,23 +486,7 @@ class SingleTokenFastInferenceDriver:
         self._current_length = None
         self._current_kv_len = None
         self._check_init_args()
-        if kv_lens is None:
-            self._kv_lens = [self.cache_length]
-        else:
-            if not all(x < y for x, y in zip(kv_lens[:-1], kv_lens[1:])):
-                raise ValueError(f"kv_lens = {kv_lens}, must be increasing")
-            if not all(0 < x <= self.cache_length for x in kv_lens):
-                raise ValueError(
-                    f"kv_lens = {kv_lens}, entries must be in (0, {self.cache_length}]"
-                )
-            if kv_lens[-1] < self.cache_length:
-                self._kv_lens = kv_lens + [self.cache_length]
-                print(
-                    f"kv_lens = {self._kv_lens} must contain cache_length = "
-                    f"{self.cache_length}. Appending this value."
-                )
-            else:
-                self._kv_lens = kv_lens.copy()
+        self._kv_lens = check_and_modify_kv_lens(kv_lens, self.cache_length)
         self._orig_kv_caches = model.get_kv_caches()
         # `_sdpa`, `_kv_caches`, `_inference_graph` are created with the first
         # :meth:`initialize` call. They are dictionaries, mapping `kv_len` to
