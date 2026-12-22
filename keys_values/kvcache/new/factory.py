@@ -461,6 +461,7 @@ class KVCacheFactory:
             allocate_buffers=allocate_buffers,
             verbose=verbose,
         )
+        cache_kwargs["max_batch_size"] = max_batch_size
         policy_kwargs = _extract_policy_kwargs(cname, cache_kwargs)
         kv_caches = [
             GenericKVCache(
