@@ -85,7 +85,9 @@ from keys_values.evaluation.metrics import (
 )
 
 TASKS = ("ruler_qa1", "ruler_qa2", "longreason", "longrlvr")
-LENGTHS = ("8k", "16k", "32k", "64k", "128k")
+LENGTHS = ("8k", "16k", "24k", "32k", "64k", "128k")
+# "24k" (LongRLVR only: RULER and LongReason have no such length)
+LONGRLVR_EXTRA_LENGTHS = {"24k": 24576}
 
 # Qwen3 chat template with an empty thinking block (non-thinking mode).
 NO_THINK_SUFFIX = "<think>\n\n</think>\n\n"
@@ -756,7 +758,9 @@ def load_longrlvr(
     return select_longrlvr(
         _longrlvr_rows(split),
         count_tokens=count_tokens,
-        max_tokens=MAX_LENGTH_TO_NUM_TOKENS[max_length],
+        max_tokens=MAX_LENGTH_TO_NUM_TOKENS.get(
+            max_length, LONGRLVR_EXTRA_LENGTHS.get(max_length)
+        ),
         n=n,
         exclude_questions=exclude_questions,
     )
