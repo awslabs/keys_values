@@ -707,7 +707,9 @@ class ShardedSingleTokenFastInferenceDriver:
         return result
 
     # TODO!
-    # Needs to run on the device as well!
+    # - Needs to run on the device as well!
+    # - Same decomposition into shards
+    # - KV caches need to be moved to the device as well
     def update(self, token_idx: torch.Tensor):
         """
         Runs forward pass `model.forward` with tokens `token_idx`. Afterwards,
