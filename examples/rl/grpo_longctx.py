@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import time
 from pathlib import Path
@@ -120,6 +121,52 @@ def score(task: str, text: str, rec: dict) -> float:
     return ruler_qa_reward(text, rec["outputs"])
 
 
+def save_training_state(
+    path: Path,
+    gpt_model: GPT,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    history: list,
+    rng: random.Random,
+) -> None:
+    """Everything needed to continue a run after `step`: weights, optimizer
+    state, `history`, and the states of the record-sampling and torch RNGs.
+    Written to a temporary file first, so a kill during the write leaves the
+    previous checkpoint intact."""
+    state = {
+        "step": step,
+        "model": gpt_model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "history": history,
+        "py_rng": rng.getstate(),
+        "torch_rng": torch.random.get_rng_state(),
+        "cuda_rng": (
+            torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        ),
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, path)
+
+
+def load_training_state(
+    path: Path,
+    gpt_model: GPT,
+    optimizer: torch.optim.Optimizer,
+    rng: random.Random,
+) -> tuple:
+    """Inverse of :func:`save_training_state`; returns ``(step, history)``."""
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    gpt_model.load_state_dict(state["model"], strict=True)
+    optimizer.load_state_dict(state["optimizer"])
+    py_rng = state["py_rng"]
+    rng.setstate((py_rng[0], tuple(py_rng[1]), py_rng[2]))
+    torch.random.set_rng_state(state["torch_rng"])
+    if state["cuda_rng"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda_rng"])
+    return state["step"], state["history"]
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -159,6 +206,38 @@ def build_parser() -> argparse.ArgumentParser:
         "greedy decoding can loop there).",
     )
     p.add_argument("--eval-top-p", type=float, default=0.95)
+    p.add_argument(
+        "--eval-samples",
+        type=int,
+        default=1,
+        help="Completions sampled per evaluation question, in one batch (the "
+        "score is their mean). Decoding time per token hardly depends on "
+        "the batch size, so k samples cost about the same time as one. "
+        "Needs --eval-temperature > 0 if > 1.",
+    )
+    p.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=0,
+        help="Save <out-dir>/ckpt.pt (weights, optimizer state, history, RNG "
+        "states) after every N steps; 0 = off. Continue with --resume.",
+    )
+    p.add_argument(
+        "--save-weights-every",
+        type=int,
+        default=0,
+        help="Save the weights alone to <out-dir>/step<N>.pt after every N "
+        "steps (0 = off), for evaluating the policy in a separate process "
+        "with --eval-only --checkpoint.",
+    )
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue from <out-dir>/ckpt.pt if it exists (else start from "
+        "scratch, so the same command works for the first start and for "
+        "restarts). Also reuses the per-question results of an interrupted "
+        "evaluation (<out-dir>/eval_<tag>.jsonl).",
+    )
     p.add_argument("--kv-cache-name", default="h2o-default")
     p.add_argument(
         "--cache-length",
@@ -329,6 +408,14 @@ def main() -> None:
         p.error(f"--max-new-tokens must be >= 1, got {args.max_new_tokens}")
     if args.prompts_per_update < 1:
         p.error(f"--prompts-per-update must be >= 1, got {args.prompts_per_update}")
+    if args.eval_samples < 1:
+        p.error(f"--eval-samples must be >= 1, got {args.eval_samples}")
+    if args.eval_samples > 1 and not args.eval_temperature > 0:
+        p.error("--eval-samples > 1 needs --eval-temperature > 0")
+    if args.save_weights_every < 0:
+        p.error(f"--save-weights-every must be >= 0, got {args.save_weights_every}")
+    if args.checkpoint_every < 0:
+        p.error(f"--checkpoint-every must be >= 0, got {args.checkpoint_every}")
     if args.no_think and args.think_prefix:
         p.error("--no-think and --think-prefix are mutually exclusive")
     prompt_suffix = NO_THINK_SUFFIX if args.no_think else ""
@@ -469,7 +556,7 @@ def main() -> None:
         KVCacheFactory.create(
             gpt_model=gpt_model,
             name=args.kv_cache_name,
-            max_batch_size=args.group_size,
+            max_batch_size=max(args.group_size, args.eval_samples),
             cache_length=cache_length,
             dtype=dtype,
             cache_kwargs=cache_kwargs,
@@ -496,28 +583,45 @@ def main() -> None:
         return "<think>" + text if args.think_prefix else text
 
     @torch.no_grad()
-    def eval_model(tag: str) -> dict:
-        """Greedy decoding over the held-out records (sampled from a fixed
-        seed with --eval-temperature > 0)."""
+    def eval_model(tag: str, file_tag: str | None = None) -> dict:
+        """Evaluation over the held-out records: greedy, or with
+        --eval-temperature > 0, --eval-samples completions per record,
+        sampled from a seed fixed per record. The result of every record is
+        appended to ``<out-dir>/eval_<file_tag>.jsonl`` when it is done
+        (`file_tag` defaults to `tag`; name it by the training step, so that
+        a file always belongs to one set of weights); with --resume,
+        records found there are not evaluated again."""
         nonlocal eval_inference_stale
         gpt_model.eval()
         sampled = args.eval_temperature > 0
+        k = args.eval_samples
+        path = out_dir / f"eval_{(file_tag or tag).replace(' ', '')}.jsonl"
+        rows = {}
+        if args.resume and path.exists():
+            with open(path) as f:
+                for line in f:
+                    row = json.loads(line)
+                    rows[row["id"]] = row
+        else:
+            path.write_text("")
         if sampled:
-            # Same samples for the same weights in every evaluation; the
-            # training RNG stream continues where it was afterwards.
+            # The training RNG stream continues where it was afterwards
             rng_state = torch.random.get_rng_state()
             cuda_rng_state = (
                 torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
             )
-            torch.manual_seed(args.seed)
         if eval_inference_stale:
             eval_inference.reset()
             eval_inference_stale = False
         t_start = time.perf_counter()
-        scores, lengths, overlong, ems, f1s, parsed = [], [], [], [], [], []
-        answer_f1s, chunk_fs = [], []
-        for rec, ids in zip(eval_records, eval_enc):
-            prompt = ids.unsqueeze(0).to(fabric.device)
+        for idx, (rec, ids) in enumerate(zip(eval_records, eval_enc)):
+            if rec["id"] in rows:
+                continue
+            if sampled:
+                # Per record, so a record's samples do not depend on which
+                # other records were evaluated before it
+                torch.manual_seed(args.seed * 1000003 + idx)
+            prompt = ids.unsqueeze(0).repeat(k, 1).to(fabric.device)
             gpt_model.set_max_seq_length(int(prompt.shape[1]) + args.max_new_tokens)
             comp = generate_completions(
                 inference=eval_inference,
@@ -533,53 +637,73 @@ def main() -> None:
                 # taint them.
                 no_inference_mode=True,
             )
-            row = comp[0]
-            text = decode(row)
-            scores.append(score(args.task, text, rec))
-            lengths.append(int((row != pad_id).sum().item()))
-            overlong.append(
-                1.0 if is_overlong(row, pad_id, args.max_new_tokens, eos_id) else 0.0
-            )
-            if args.task == "longreason":
-                parsed.append(1.0 if parse_choice(text) is not None else 0.0)
-            elif args.task == "longrlvr":
-                parts = longrlvr_scores(text, rec)
-                parsed.append(parts["parsed"])
-                answer_f1s.append(parts["answer_f1"])
-                chunk_fs.append(parts["chunk_f"])
-            else:
-                em, f1 = qa_em_f1(text, rec["outputs"])
-                ems.append(em)
-                f1s.append(f1)
+            row = {"id": rec["id"], "score": [], "len": [], "overlong": []}
+            for crow in comp:
+                text = decode(crow)
+                row["score"].append(float(score(args.task, text, rec)))
+                row["len"].append(int((crow != pad_id).sum().item()))
+                row["overlong"].append(
+                    1.0
+                    if is_overlong(crow, pad_id, args.max_new_tokens, eos_id)
+                    else 0.0
+                )
+                if args.task == "longreason":
+                    parts = {"parsed": float(parse_choice(text) is not None)}
+                elif args.task == "longrlvr":
+                    parts = longrlvr_scores(text, rec)
+                    parts.pop("reward")
+                else:
+                    em, f1 = qa_em_f1(text, rec["outputs"])
+                    parts = {"em": em, "f1": f1}
+                for key, val in parts.items():
+                    row.setdefault(key, []).append(float(val))
+            rows[rec["id"]] = row
+            with open(path, "a") as f:
+                f.write(json.dumps(row) + "\n")
+            if len(rows) % 8 == 0 and len(rows) < len(eval_records):
+                done = [v for r in rows.values() for v in r["score"]]
+                print(
+                    f"[eval @ {tag}] {len(rows)}/{len(eval_records)} records, "
+                    f"score so far {sum(done) / len(done):.3f} "
+                    f"| {time.perf_counter() - t_start:.0f}s",
+                    flush=True,
+                )
         if sampled:
             torch.random.set_rng_state(rng_state)
             if cuda_rng_state is not None:
                 torch.cuda.set_rng_state_all(cuda_rng_state)
-        n = len(scores)
+
+        def mean(key: str) -> float:
+            vals = [v for rec in eval_records for v in rows[rec["id"]][key]]
+            return sum(vals) / len(vals)
+
+        n = len(eval_records)
         res = {
-            "score": sum(scores) / n,
+            "score": mean("score"),
             "n": n,
-            "mean_len": sum(lengths) / n,
-            "truncated_frac": sum(overlong) / n,
+            "samples": k,
+            "mean_len": mean("len"),
+            "truncated_frac": mean("overlong"),
         }
         if args.task == "longreason":
-            res["parsed_frac"] = sum(parsed) / n
+            res["parsed_frac"] = mean("parsed")
             extra = f" | parsed {res['parsed_frac']:.2f}"
         elif args.task == "longrlvr":
-            res["parsed_frac"] = sum(parsed) / n
-            res["answer_f1"] = sum(answer_f1s) / n
-            res["chunk_f"] = sum(chunk_fs) / n
+            res["parsed_frac"] = mean("parsed")
+            res["answer_f1"] = mean("answer_f1")
+            res["chunk_f"] = mean("chunk_f")
             extra = (
                 f" | answer_f1 {res['answer_f1']:.3f} chunk_f {res['chunk_f']:.3f}"
                 f" parsed {res['parsed_frac']:.2f}"
             )
         else:
-            res["em"] = sum(ems) / n
-            res["f1"] = sum(f1s) / n
+            res["em"] = mean("em")
+            res["f1"] = mean("f1")
             extra = f" | em {res['em']:.3f} f1 {res['f1']:.3f}"
         print(
             f"[eval @ {tag}] {args.task}/{args.max_length} score "
-            f"{res['score']:.3f} (n={n}){extra} | mean len {res['mean_len']:.0f} "
+            f"{res['score']:.3f} (n={n} x {k}){extra} "
+            f"| mean len {res['mean_len']:.0f} "
             f"| truncated {res['truncated_frac']:.2f} "
             f"| {time.perf_counter() - t_start:.0f}s",
             flush=True,
@@ -603,13 +727,19 @@ def main() -> None:
         with open(out_dir / "history.json", "w") as f:
             json.dump(history, f, indent=2)
 
-    history = [{"step": 0, "eval": eval_model("step 0")}]
+    rng = random.Random(args.seed)
+    ckpt_path = out_dir / "ckpt.pt"
+    start_step = 0
+    if args.resume and ckpt_path.exists():
+        start_step, history = load_training_state(ckpt_path, gpt_model, optimizer, rng)
+        print(f"resumed from {ckpt_path} at step {start_step}", flush=True)
+    else:
+        history = [{"step": 0, "eval": eval_model("step 0")}]
     write_history()
     dumper = RolloutDumper(out_dir, args.dump_rollouts)
-    rng = random.Random(args.seed)
     K = args.prompts_per_update
     micros = list(range(K))
-    for step in range(1, args.steps + 1):
+    for step in range(start_step + 1, args.steps + 1):
         t0 = time.perf_counter()
         micro_metrics = []
         problems: list[str] = []
@@ -724,9 +854,22 @@ def main() -> None:
         if step % args.eval_every == 0 and step < args.steps:
             history.append({"step": step, "eval": eval_model(f"step {step}")})
         write_history()
+        if args.save_weights_every and step % args.save_weights_every == 0:
+            weights = out_dir / f"step{step}.pt"
+            torch.save(gpt_model.state_dict(), weights.with_name(weights.name + ".tmp"))
+            os.replace(weights.with_name(weights.name + ".tmp"), weights)
+        if args.checkpoint_every and step % args.checkpoint_every == 0:
+            t_ckpt = time.perf_counter()
+            save_training_state(ckpt_path, gpt_model, optimizer, step, history, rng)
+            print(
+                f"checkpoint at step {step} ({time.perf_counter() - t_ckpt:.0f}s)",
+                flush=True,
+            )
 
     torch.save(gpt_model.state_dict(), out_dir / "final.pt")
-    history.append({"step": args.steps, "eval": eval_model("final")})
+    history.append(
+        {"step": args.steps, "eval": eval_model("final", file_tag=f"step {args.steps}")}
+    )
     write_history()
     print(f"done; artifacts in {out_dir}")
 

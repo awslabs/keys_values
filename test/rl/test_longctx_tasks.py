@@ -447,6 +447,10 @@ def _load_driver():
         (["--max-length", "32k"], 2),
         (["--task", "ruler_qa1", "--max-new-tokens", "0", "--device", "cpu"], 2),
         (["--task", "longrlvr", "--no-think", "--think-prefix"], 2),
+        (["--task", "longrlvr", "--eval-samples", "4"], 2),
+        (["--task", "longrlvr", "--eval-samples", "0", "--eval-temperature", "0.6"], 2),
+        (["--task", "longrlvr", "--checkpoint-every", "-1"], 2),
+        (["--task", "longrlvr", "--save-weights-every", "-1"], 2),
     ],
 )
 def test_driver_args(monkeypatch, argv, code):
