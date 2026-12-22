@@ -391,8 +391,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--checkpoint",
         default=None,
-        help="state_dict (final.pt) to load before evaluating; with "
-        "--eval-only this scores a trained policy.",
+        help="state_dict (final.pt, step<N>.pt) or resume checkpoint "
+        "(ckpt.pt) to load before evaluating; with --eval-only this scores a "
+        "trained policy.",
     )
     p.add_argument(
         "--dump-rollouts",
@@ -554,7 +555,10 @@ def main() -> None:
         gpt_model = GPT(config, **mha_kwargs)
     load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
     if args.checkpoint:
-        sd = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        sd = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        if "model" in sd and "optimizer" in sd:
+            # A resume checkpoint (--checkpoint-every): take its weights
+            sd = sd["model"]
         gpt_model.load_state_dict(sd, strict=True)
         print(f"loaded policy from {args.checkpoint}", flush=True)
     gpt_model.to(fabric.device)
