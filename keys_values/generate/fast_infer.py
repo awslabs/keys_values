@@ -92,9 +92,17 @@ class SingleTokenInferenceKVCache(KVCache):
       reached (the "scatter" case).
     - :meth:`forward` can be called once only, with the chunk size given by
       `next_positions` (for single token inference, this is 1).
-    - After the :meth:`forward` call, the new (extra) keys and values can be
-      obtained via :meth:`new_key`, :meth:`new_value`. KV buffers need to
+    - :meth:`forward` appends `(new_key, new_value, new_token_positions)` to
+      the `outputs` list passed to :meth:`initialize`: the new (extra) keys
+      and values, and the updated token positions. KV buffers need to be
       updated outside (in place).
+
+    Why a list, and not attributes of this object: :meth:`forward` runs
+    inside the compiled graph of :func:`single_token_forward`. With PyTorch
+    2.13, an attribute written on a module after the first `flex_attention`
+    call of the traced function is lost (reading it afterwards gives the
+    old value), so only the cache of the first layer would return its
+    results. A list created in the traced function is not affected.
     """
 
     def __init__(
@@ -120,9 +128,7 @@ class SingleTokenInferenceKVCache(KVCache):
         self._orig_token_positions = None
         self._input_pos = None
         self._scale_factor = None
-        self._new_key = None
-        self._new_value = None
-        self._new_token_positions = None
+        self._outputs = None
 
     def initialize(
         self,
@@ -132,7 +138,24 @@ class SingleTokenInferenceKVCache(KVCache):
         next_positions: torch.Tensor,
         input_pos: torch.Tensor,
         scale_factor: torch.Tensor,
+        outputs: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     ):
+        """
+        Args:
+            keys: Keys buffer,
+                `(batch_size, n_query_groups, cache_length, head_size)`
+            values: Values buffer, same shape as `keys`
+            token_positions: Token positions for the slots of `keys`,
+                `values`, `(batch_size, n_query_groups, cache_length)`
+            next_positions: Slots the new tokens are written to
+            input_pos: Position of the first new token, `(1,)`
+            scale_factor: Scale factor for SDPA, `(1,)`
+            outputs: :meth:`forward` appends its results
+                `(new_key, new_value, new_token_positions)` to this list.
+                The caller creates a new list for every forward pass over
+                the model (see class docstring).
+
+        """
         assert keys.ndim == 4
         batch_size, _, cache_length, _ = keys.shape
         # The cache length can be changed here
@@ -159,9 +182,7 @@ class SingleTokenInferenceKVCache(KVCache):
         self._orig_token_positions = token_positions
         self._input_pos = input_pos
         self._scale_factor = scale_factor
-        self._new_key = None
-        self._new_value = None
-        self._new_token_positions = None
+        self._outputs = outputs
 
     @property
     def device(self) -> Optional[torch.device]:
@@ -182,21 +203,14 @@ class SingleTokenInferenceKVCache(KVCache):
         return self._input_pos, False
 
     def token_positions(self) -> torch.Tensor:
+        """
+        Returns:
+            Token positions passed to :meth:`initialize`. The positions
+            updated by :meth:`forward` are appended to `outputs`.
+
+        """
         self._check_is_initialized()
-        if self._new_token_positions is None:
-            return self._orig_token_positions
-        else:
-            return self._new_token_positions
-
-    def new_key(self) -> torch.Tensor:
-        if self._new_key is None:
-            raise IndexError("Call 'forward' first")
-        return self._new_key
-
-    def new_value(self) -> torch.Tensor:
-        if self._new_value is None:
-            raise IndexError("Call 'forward' first")
-        return self._new_value
+        return self._orig_token_positions
 
     def forward(
         self,
@@ -206,12 +220,7 @@ class SingleTokenInferenceKVCache(KVCache):
         token_idx: torch.Tensor,
     ) -> torch.Tensor:
         self._check_is_initialized()
-        if self._new_key is not None:
-            raise IndexError("'forward' can be called only once")
         num = token_idx.shape[-1]
-        self._new_key = key
-        self._new_value = value
-
         # Update of KV cache buffers
         updated_keys, updated_values, index, positions = update_keys_values(
             self._orig_keys,
@@ -241,17 +250,19 @@ class SingleTokenInferenceKVCache(KVCache):
                 dim=-1,
             )
             index = self._next_positions
-        self._new_token_positions = self._orig_token_positions.scatter(
+        new_token_positions = self._orig_token_positions.scatter(
             -1,
             index,
             new_tps,
         )
-
+        # Results go to the caller's list, not to attributes of this object
+        # (see class docstring)
+        self._outputs.append((key, value, new_token_positions))
         attn_outputs = self._sdpa(
             query,
             updated_keys,
             updated_values,
-            self._new_token_positions,
+            new_token_positions,
             self._input_pos,
             self._scale_factor,
         )
@@ -315,7 +326,9 @@ def single_token_forward(
     # Otherwise, this leads to bugs downstream
     scale_factor = torch.zeros((1,), dtype=keys.dtype, device=keys.device)
     scale_factor[:] = model.mha.pos_encoding.sdpa_scale_factor()
-    # Initialize KV caches
+    # Initialize KV caches. Each cache appends its results to `outputs` in
+    # its `forward`, so entries are in the order of layers
+    outputs: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
     kv_caches = model.get_kv_caches()
     for layer_idx, cache in enumerate(kv_caches):
         assert isinstance(cache, SingleTokenInferenceKVCache), f"{type(cache)}"
@@ -326,22 +339,19 @@ def single_token_forward(
             next_positions=next_positions[layer_idx],
             input_pos=input_pos,
             scale_factor=scale_factor,
+            outputs=outputs,
         )
     # Run forward pass
     logits = model(token_idx)
-    # Collect return arguments
-    new_key = torch.cat(
-        [cache.new_key().unsqueeze(0) for cache in kv_caches],
-        dim=0,
-    )
-    new_value = torch.cat(
-        [cache.new_value().unsqueeze(0) for cache in kv_caches],
-        dim=0,
-    )
-    new_token_positions = torch.cat(
-        [cache.token_positions().unsqueeze(0) for cache in kv_caches],
-        dim=0,
-    )
+    # Collect return arguments: One entry per layer
+    if len(outputs) != n_layer:
+        raise IndexError(
+            f"KV caches returned {len(outputs)} results, must be {n_layer} "
+            "(one 'forward' call per layer)"
+        )
+    new_key = torch.stack([out[0] for out in outputs], dim=0)
+    new_value = torch.stack([out[1] for out in outputs], dim=0)
+    new_token_positions = torch.stack([out[2] for out in outputs], dim=0)
     return logits, new_key, new_value, new_token_positions
 
 
