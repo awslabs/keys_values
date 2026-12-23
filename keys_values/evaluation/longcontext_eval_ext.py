@@ -80,7 +80,7 @@ from keys_values.fused import (
     set_fused_swiglu_enabled,
     set_fused_rmsnorm_enabled,
 )
-from keys_values.generate.fast_infer import create_single_token_inference
+from keys_values.generate.fast_infer_sharded import create_single_token_inference
 from keys_values.generate.single_token import SingleTokenLongContextInference
 from keys_values.head_model_factory import HeadModelFactory
 from keys_values.long_context import LongContextInferenceModel
@@ -151,6 +151,7 @@ def setup(
     fast_generate_num_kv_lens: Optional[int] = None,
     fast_generate_min_kv_len: Optional[int] = None,
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
+    fast_generate_num_shards: Optional[int] = None,
     time_generate_only: bool = False,
 ) -> None:
     """Evaluate a range of checkpoints for several models on a test set
@@ -215,6 +216,8 @@ def setup(
             what comes with the checkpoint or the setup.
         fast_generate_eager_sdpa_tmp_array_limit_gb: Parameter for token
             generation. Overrides what comes with the checkpoint or the setup.
+        fast_generate_num_shards: Parameter for token generation. Overrides
+            what comes with the checkpoint or the setup.
         time_generate_only: If `True`, we also log the time used for token
             generation inference alone (not including prompt processing)
 
@@ -261,6 +264,7 @@ def setup(
         fast_generate_num_kv_lens,
         fast_generate_min_kv_len,
         fast_generate_eager_sdpa_tmp_array_limit_gb,
+        fast_generate_num_shards,
         time_generate_only,
     )
 
@@ -285,6 +289,7 @@ def setup_internal(
     fast_generate_num_kv_lens: Optional[int],
     fast_generate_min_kv_len: Optional[int],
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
+    fast_generate_num_shards: Optional[int],
     time_generate_only: bool,
 ) -> None:
     if num_store_generated_samples is None and skip_eval:
@@ -348,6 +353,7 @@ def setup_internal(
         fast_generate_num_kv_lens=fast_generate_num_kv_lens,
         fast_generate_min_kv_len=fast_generate_min_kv_len,
         fast_generate_eager_sdpa_tmp_array_limit_gb=fast_generate_eager_sdpa_tmp_array_limit_gb,
+        fast_generate_num_shards=fast_generate_num_shards,
         time_generate_only=time_generate_only,
     )
 
@@ -382,6 +388,7 @@ def main(
     fast_generate_num_kv_lens: Optional[int],
     fast_generate_min_kv_len: Optional[int],
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
+    fast_generate_num_shards: Optional[int],
     time_generate_only: bool,
 ) -> None:
     seed_everything(seed)
@@ -397,6 +404,7 @@ def main(
     _fast_generate_eager_sdpa_tmp_array_limit_gb = (
         fast_generate_eager_sdpa_tmp_array_limit_gb
     )
+    _fast_generate_num_shards = fast_generate_num_shards
     for setup_no, _setup in enumerate(setups):
         prefix = f"Setup {setup_no}: "
         out_dir = Path(_setup["out_dir"])
@@ -555,6 +563,12 @@ def main(
             fast_generate_eager_sdpa_tmp_array_limit_gb = (
                 eval_args.fast_generate_eager_sdpa_tmp_array_limit_gb
             )
+        fast_generate_num_shards = _fast_generate_num_shards
+        if (
+            fast_generate_num_shards is None
+            and eval_args.fast_generate_mnum_shards is not None
+        ):
+            fast_generate_num_shards = eval_args.fast_generate_num_shards
         print(
             "Token generation parameters:\n"
             f"temperature: {sample_metric_kwargs['temperature']}\n"
@@ -571,6 +585,8 @@ def main(
             print(
                 f"eval.fast_generate_eager_sdpa_tmp_array_limit_gb: {fast_generate_eager_sdpa_tmp_array_limit_gb}"
             )
+        if fast_generate_num_shards is not None:
+            print(f"eval.fast_generate_num_shards: {fast_generate_num_shards}")
         if kv_cache.cpu_offload:
             print("Using CPU offloading of KV cache buffers")
 
@@ -716,6 +732,7 @@ def main(
             fast_generate_num_kv_lens,
             fast_generate_min_kv_len,
             fast_generate_eager_sdpa_tmp_array_limit_gb,
+            fast_generate_num_shards,
             time_generate_only,
         )
 
@@ -743,6 +760,7 @@ def eval_for_setup(
     fast_generate_num_kv_lens: Optional[int],
     fast_generate_min_kv_len: Optional[int],
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
+    fast_generate_num_shards: Optional[int],
     time_generate_only: bool,
 ) -> None:
     # Test dataloader is over cross product of test dataset batches and
@@ -780,6 +798,8 @@ def eval_for_setup(
         single_token_inference = create_single_token_inference(
             model=model,
             chunk_size=fast_generate_chunk_size,
+            num_shards=fast_generate_num_shards,
+            gpu_device=Fabric.device(),
             kv_lens=kv_lens,
             eager_sdpa_tmp_array_limit_gb=fast_generate_eager_sdpa_tmp_array_limit_gb,
         )

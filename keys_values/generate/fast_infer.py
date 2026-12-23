@@ -937,22 +937,3 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
             )
             self._driver.update(token_idx_since_last_update)
             self._token_idx_since_last_update = []
-
-
-def create_single_token_inference(
-    model: LongContextInferenceModel,
-    chunk_size: Optional[int] = None,
-    kv_lens: Optional[List[int]] = None,
-    recreate_graph: bool = False,
-    eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
-) -> SingleTokenLongContextInference:
-    if chunk_size is not None and chunk_size > 0:
-        return FastSingleTokenInference(
-            model=model,
-            chunk_size=chunk_size,
-            kv_lens=kv_lens,
-            recreate_graph=recreate_graph,
-            eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
-        )
-    else:
-        return DefaultSingleTokenInference(model)

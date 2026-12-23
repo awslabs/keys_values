@@ -644,6 +644,7 @@ class EvalArgs(_EvalArgs):
     fast_generate_num_kv_lens: Optional[int] = None
     fast_generate_min_kv_len: Optional[int] = None
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float] = None
+    fast_generate_num_shards: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.micro_batch_size is not None:
@@ -673,6 +674,16 @@ class EvalArgs(_EvalArgs):
                     "eval.fast_generate_num_kv_lens"
                 )
             assert self.fast_generate_min_kv_len >= 1
+        if self.fast_generate_num_shards is not None:
+            if self.fast_generate_chunk_size is None:
+                raise ValueError(
+                    "eval.fast_generate_chunk_size must be given if "
+                    "eval.fast_generate_num_shards is given"
+                )
+            if self.fast_generate_num_shards == 1:
+                self.fast_generate_num_shards = None
+            elif self.fast_generate_num_shards < 2:
+                raise ValueError("eval.fast_generate_num_shards must be >= 2")
 
     def update_sample_metric_kwargs(self) -> "EvalArgs":
         """

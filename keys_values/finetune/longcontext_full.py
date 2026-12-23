@@ -109,7 +109,7 @@ from keys_values.fused import (
     set_fused_rmsnorm_enabled,
 )
 from keys_values.generate.base import generate
-from keys_values.generate.fast_infer import create_single_token_inference
+from keys_values.generate.fast_infer_sharded import create_single_token_inference
 from keys_values.generate.single_token import SingleTokenLongContextInference
 from keys_values.gpu_memory import RecordGPUMemory
 from keys_values.head_model import (
@@ -859,6 +859,8 @@ def main(
         single_token_inference = create_single_token_inference(
             model=model,
             chunk_size=eval.fast_generate_chunk_size,
+            num_shards=eval.fast_generate_num_shards,
+            gpu_device=Fabric.device(),
             kv_lens=kv_lens,
             eager_sdpa_tmp_array_limit_gb=eval.fast_generate_eager_sdpa_tmp_array_limit_gb,
         )
