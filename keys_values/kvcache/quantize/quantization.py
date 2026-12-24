@@ -300,6 +300,9 @@ class Quantizer(torch.nn.Module):
     ) -> "Quantizer":
         raise NotImplementedError
 
+    def restore_from(self, other: "Quantizer") -> None:
+        raise NotImplementedError
+
 
 class QuantizerState:
     """

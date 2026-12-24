@@ -396,6 +396,16 @@ class KVCache(torch.nn.Module):
         """
         raise NotImplementedError()
 
+    def restore_from(self, other: "KVCache") -> None:
+        """
+        Restores this object from another KVCache object of the same type.
+
+        Args:
+            other: Other KVCache object
+
+        """
+        raise NotImplementedError()
+
     def _base_kwargs_for_clone(
         self,
         device: Optional[torch.device],

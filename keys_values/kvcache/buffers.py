@@ -421,6 +421,9 @@ class KVCacheBuffers(torch.nn.Module):
         """
         raise NotImplementedError()
 
+    def restore_from(self, other: "KVCacheBuffers") -> None:
+        raise NotImplementedError()
+
 
 class DefaultKVCacheBuffers(KVCacheBuffers):
     """
@@ -657,7 +660,17 @@ class DefaultKVCacheBuffers(KVCacheBuffers):
             debug_device_warning=self._debug_device_warning,
         )
         if self.buffers_are_allocated:
-            result.k[:] = self.k
-            result.v[:] = self.v
+            result.k.copy_(self.k)
+            result.v.copy_(self.v)
         result.current_length = self.current_length
         return result
+
+    def restore_from(self, other: KVCacheBuffers) -> None:
+        assert isinstance(other, DefaultKVCacheBuffers)
+        if not other.buffers_are_allocated:
+            raise ValueError("other must have allocated buffers")
+        if not self.buffers_are_allocated:
+            self._allocate_buffers(device=other.device, dtype=other.dtype)
+        self.k.copy_(other.k)
+        self.v.copy_(other.v)
+        self.current_length = other.current_length

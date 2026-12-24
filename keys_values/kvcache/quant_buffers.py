@@ -362,6 +362,16 @@ class QuantizedKVCacheBuffers(KVCacheBuffers):
         result.current_length = self.current_length
         return result
 
+    def restore_from(self, other: KVCacheBuffers) -> None:
+        assert isinstance(other, QuantizedKVCacheBuffers)
+        if not other.buffers_are_allocated:
+            raise ValueError("other must have allocated buffers")
+        if not self.buffers_are_allocated:
+            self._allocate_buffers(device=other.device)
+        self.quantizer_k.restore_from(other.quantizer_k)
+        self.quantizer_v.restore_from(other.quantizer_v)
+        self.current_length = other.current_length
+
 
 class TestingKVCacheBuffers(DefaultKVCacheBuffers):
     """
@@ -515,6 +525,9 @@ class TestingKVCacheBuffers(DefaultKVCacheBuffers):
         device: Optional[torch.device] = None,
         **kwargs,
     ) -> KVCacheBuffers:
+        raise NotImplementedError
+
+    def restore_from(self, other: KVCacheBuffers) -> None:
         raise NotImplementedError
 
 

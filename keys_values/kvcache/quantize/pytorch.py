@@ -570,6 +570,41 @@ class TorchBasicQuantizer(Quantizer):
     def minimum_blocksize() -> int:
         return MIN_BLOCKSIZE
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> Quantizer:
+        if device is None:
+            device = self.device
+        result = TorchBasicQuantizer(
+            shape=self.shape,
+            source_dtype=self.source_dtype,
+            num_bits=4 if self._is_4bit else 8,
+            blocks_over_heads=self.blocks_over_heads,
+            allocate_buffers=True,
+            device=device,
+            tmp_array_limit_gb=self.tmp_array_limit_gb,
+        )
+        if self.buffers_are_allocated:
+            result.quant_buffer.copy_(self.quant_buffer)
+            result.quant_scales.copy_(self.quant_scales)
+            result.quant_zero_points.copy_(self.quant_zero_points)
+        return result
+
+    def restore_from(self, other: Quantizer) -> None:
+        assert isinstance(other, TorchBasicQuantizer)
+        if not other.buffers_are_allocated:
+            raise ValueError("other must have allocated buffers")
+        if not self.buffers_are_allocated:
+            self.allocate_buffers(
+                batch_size=other.batch_size,
+                device=other.device,
+            )
+        self.quant_buffer.copy_(other.quant_buffer)
+        self.quant_scales.copy_(other.quant_scales)
+        self.quant_zero_points.copy_(other.quant_zero_points)
+
 
 class TorchBasicQuantizerState(QuantizerState):
     def __init__(

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import partial
-from typing import Optional, Tuple, List, Dict, Iterable
+from typing import Optional, Tuple, List, Dict, Iterable, Any
 
 import torch
 import torch.nn.functional as F
@@ -44,16 +44,15 @@ from keys_values.generate.single_token import (
     DefaultSingleTokenInference,
 )
 from keys_values.kvcache.base import DefaultKVCache
+from keys_values.kvcache.basics import KVCacheWithBuffers
 from keys_values.kvcache.next_positions import NextPositionsMixin
+from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.lora import GPT as GPTLoRA
 from keys_values.model import GPT
 from keys_values.utils import index_to_3d, check_model_is_on_device
 
 
-# TODO:
-# This does not work. Need to make weights of model shard explicit, say as
-# flat vectors. Have code for this already, just need to split it up a bit!
 def single_token_forward_for_shard(
     inputs: torch.Tensor,
     token_idx: torch.Tensor,
@@ -726,6 +725,7 @@ class ShardedSingleTokenFastInferenceDriver:
         n_blocks: int,
         inputs: torch.Tensor,
         token_idx: torch.Tensor,
+        clone_kwargs: Dict[str, Any],
     ) -> torch.Tensor:
         """
         Core of :meth:`update` for shard spanning `n_blocks` layers starting
@@ -747,10 +747,16 @@ class ShardedSingleTokenFastInferenceDriver:
             device=self.gpu_device,
             mha=self.model.mha,
         )
-        # TODO: Transport KV caches to GPU (from self._orig_kv_caches) and
-        # assign to blocks of model_shard
+        # Clone relevant KV caches on the device, assign to model shard
+        kv_caches_on_device = [
+            cache.clone(device=self.gpu_device, **clone_kwargs)
+            for cache in self._orig_kv_caches[start:end]
+        ]
+        model_shard.assign_kv_caches(kv_caches_on_device)
         outputs = GPTShardCellBlock(model_shard).forward(inputs, token_idx)
-        # TODO: Transport KV caches back to CPU, writing to self._orig_kv_caches
+        # Restore original caches from caches on device
+        for cpu_cache, gpu_cache in zip(self._orig_kv_caches, kv_caches_on_device):
+            cpu_cache.restore_from(gpu_cache)
         return outputs
 
     def update(self, token_idx: torch.Tensor):
@@ -791,6 +797,24 @@ class ShardedSingleTokenFastInferenceDriver:
         embeddings = model_wte.transformer.wte(token_idx)
         del model_wte
 
+        # Special case: If all caches use quantized KV buffers, which share
+        # the same de-quantizer, we do the same on device. To this end, we
+        # clone the shared de-quantizer here and pass it to :meth:`clone` via
+        # `clone_kwargs`.
+        clone_kwargs = dict()
+        fst_cache = self._orig_kv_caches[0]
+        if isinstance(fst_cache, KVCacheWithBuffers) and isinstance(fst_cache.kv_buffers, QuantizedKVCacheBuffers):
+            dequant_buffers = fst_cache.kv_buffers.dequant_buffers
+            if all(
+                isinstance(c, KVCacheWithBuffers) and
+                isinstance(c.kv_buffers, QuantizedKVCacheBuffers) and
+                c.kv_buffers.dequant_buffers is dequant_buffers
+                for c in self._orig_kv_caches[1:]
+            ):
+                clone_kwargs = dict(
+                    dequant_buffers=dequant_buffers.clone(device=self.gpu_device),
+                )
+
         # Loop over shards
         first_layer_idx = 0
         for n_blocks in self._shard_sizes:
@@ -799,6 +823,7 @@ class ShardedSingleTokenFastInferenceDriver:
                 n_blocks=n_blocks,
                 inputs=embeddings,
                 token_idx=token_idx,
+                clone_kwargs=clone_kwargs,
             )
             first_layer_idx += n_blocks
         assert first_layer_idx == self.config.n_layer  # Sanity check

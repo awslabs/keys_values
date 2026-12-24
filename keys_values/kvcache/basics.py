@@ -432,6 +432,13 @@ class KVCacheWithBuffers(DefaultKVCache):
         result["buffers"] = self.kv_buffers.clone(device, **kwargs)
         return result
 
+    def restore_from(self, other: KVCache) -> None:
+        assert type(self) == type(other), f"type(self) = {type(self)}, type(other) = {type(other)}"
+        self.kv_buffers.restore_from(other.kv_buffers)
+        other_state = other.get_state()
+        other_state.device = self.kv_buffers.device
+        self.switch_buffers(self.kv_buffers, other_state)
+
     def _post_process_clone(
         self,
         new_cache: "KVCacheWithBuffers",

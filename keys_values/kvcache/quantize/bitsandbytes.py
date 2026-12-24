@@ -484,6 +484,39 @@ class BitsAndBytesQuantizer(Quantizer):
     def supported_blocksizes() -> Tuple[int, ...]:
         return ALLOWED_BLOCK_SIZE
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> Quantizer:
+        if device is None:
+            device = self.device
+        result = BitsAndBytesQuantizer(
+            shape=self.shape,
+            source_dtype=self.source_dtype,
+            num_bits=4 if self._is_4bit else 8,
+            blocks_over_heads=self.blocks_over_heads,
+            allocate_buffers=True,
+            device=device,
+            tmp_array_limit_gb=self.tmp_array_limit_gb,
+        )
+        if self.buffers_are_allocated:
+            result.quant_buffer.copy_(self.quant_buffer)
+            result.quant_absmax.copy_(self.quant_absmax)
+        return result
+
+    def restore_from(self, other: Quantizer) -> None:
+        assert isinstance(other, BitsAndBytesQuantizer)
+        if not other.buffers_are_allocated:
+            raise ValueError("other must have allocated buffers")
+        if not self.buffers_are_allocated:
+            self.allocate_buffers(
+                batch_size=other.batch_size,
+                device=other.device,
+            )
+        self.quant_buffer.copy_(other.quant_buffer)
+        self.quant_absmax.copy_(other.quant_absmax)
+
 
 class BitsAndBytesQuantizerState(QuantizerState):
     def __init__(
