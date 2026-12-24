@@ -293,6 +293,13 @@ class Quantizer(torch.nn.Module):
     def batch_size(self) -> Optional[int]:
         raise NotImplementedError
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> "Quantizer":
+        raise NotImplementedError
+
 
 class QuantizerState:
     """

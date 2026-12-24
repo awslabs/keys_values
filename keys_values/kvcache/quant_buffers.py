@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 from typing import Tuple, Optional, Dict, List, Any, Union
 from inspect import isclass
 from dataclasses import dataclass, replace
@@ -332,6 +333,35 @@ class QuantizedKVCacheBuffers(KVCacheBuffers):
             self.quantizer_v.quantization_error(values),
         )
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCacheBuffers:
+        """
+        Note: Sometimes, several :class:`QuantizedKVCacheBuffers` objects share
+        the same :class:`DequantizedKVCacheBuffers`. If the cloned setup should
+        have the same shared setup, pass `dequant_buffers` in `**kwargs`.
+
+        If `dequant_buffers` is passed via `**kwargs`, this is used. Otherwise,
+        it is copied as well.
+
+        """
+        dequant_buffers = kwargs.get("dequant_buffers")
+        if dequant_buffers is None:
+            dequant_buffers = self.dequant_buffers.clone(device, **kwargs)
+        quantizer_k = self.quantizer_k.clone(device, **kwargs)
+        quantizer_v = self.quantizer_v.clone(device, **kwargs)
+        result = QuantizedKVCacheBuffers(
+            quantizer_k=quantizer_k,
+            quantizer_v=quantizer_v,
+            dequant_buffers=dequant_buffers,
+            debug_label=self._debug_label,
+            block_idx=self.block_idx,
+        )
+        result.current_length = self.current_length
+        return result
+
 
 class TestingKVCacheBuffers(DefaultKVCacheBuffers):
     """
@@ -480,6 +510,13 @@ class TestingKVCacheBuffers(DefaultKVCacheBuffers):
     ) -> Tuple[int, Dict[str, int]]:
         raise NotImplementedError
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCacheBuffers:
+        raise NotImplementedError
+
 
 @dataclass(frozen=True)
 class DebugDequantBuffEvent:
@@ -570,6 +607,7 @@ class DequantizedKVCacheBuffers:
         if allocate_buffers:
             self._allocate_buffers(params.device, params.dtype)
         self.debug_events = None
+        self._params = copy.copy(params)
 
     @property
     def device(self) -> torch.device:
@@ -866,20 +904,31 @@ class DequantizedKVCacheBuffers:
             dtype=self.dtype,
         )
 
-    def _check_positions(self, positions: PositionsType) -> PositionsType:
-        if not isinstance(positions, torch.Tensor):
-            assert isinstance(positions, tuple) and len(positions) == 2
-            start, end = positions
-            assert 0 <= start < end <= self.eff_cache_length
-        else:
-            assert (
-                positions.ndim == 3
-                and positions.shape[0] in (1, self.batch_size)
-                and positions.shape[1] in (1, self.n_query_groups)
-            ), f"positions.shape = {positions.shape} not compatible with batch_size = {self.batch_size}, n_query_groups = {self.n_query_groups}"
-            if positions.dtype != torch.int64:
-                positions = positions.to(dtype=torch.int64)
-        return positions
+    def clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> "DequantizedKVCacheBuffers":
+        dtype = None
+        if self.buffers_are_allocated:
+            if device is None:
+                device = self.k_buff.device
+            dtype = self.v_buff.dtype
+        params = self._params
+        if device is not None:
+            params = replace(self._params, device=device)
+        if dtype is not None:
+            params = replace(self._params, dtype=dtype)
+        result = DequantizedKVCacheBuffers(
+            params=params,
+            cache_length=self.cache_length,
+            max_num_ranges=self._max_num_ranges,
+            allocate_buffers=True,
+        )
+        if self.buffers_are_allocated:
+            result.k_buff[:] = self.k_buff
+            result.v_buff[:] = self.v_buff
+        return result
 
     def _quantize(self) -> None:
         cache = self._quantized_cache

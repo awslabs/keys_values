@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
+from dataclasses import dataclass, replace
 from typing import Optional, Tuple, Union, Dict
-from dataclasses import dataclass
 
 import torch
 
@@ -174,6 +175,7 @@ class KVCacheBuffers(torch.nn.Module):
         # Number of slots which are occupied. Grows until `cache_length`, then
         # stays there. Initialized by :meth:`prefill` or :meth:`reset`.
         self.current_length = None
+        self._params = copy.copy(params)
 
     @property
     def device(self) -> Optional[torch.device]:
@@ -400,6 +402,25 @@ class KVCacheBuffers(torch.nn.Module):
             dtype=self.dtype,
         )
 
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> "KVCacheBuffers":
+        """
+        Creates and returns deep copy of this object.
+
+        Args:
+            device: Copy is created on this device. If not given, the copy is
+                on the same device as this object.
+            kwargs: Extra arguments (optional)
+
+        Returns:
+            Deep copy
+
+        """
+        raise NotImplementedError()
+
 
 class DefaultKVCacheBuffers(KVCacheBuffers):
     """
@@ -617,3 +638,26 @@ class DefaultKVCacheBuffers(KVCacheBuffers):
             if positions.dtype != torch.int64:
                 positions = positions.to(dtype=torch.int64)
         return positions
+
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCacheBuffers:
+        if device is None and self.buffers_are_allocated:
+            device = self.k.device
+        if device is not None:
+            params = replace(self._params, device=device)
+        else:
+            params = self._params
+        result = DefaultKVCacheBuffers(
+            params=params,
+            cache_length=self.cache_length,
+            allocate_buffers=True,
+            debug_device_warning=self._debug_device_warning,
+        )
+        if self.buffers_are_allocated:
+            result.k[:] = self.k
+            result.v[:] = self.v
+        result.current_length = self.current_length
+        return result

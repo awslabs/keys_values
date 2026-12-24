@@ -372,22 +372,35 @@ class KVCache(torch.nn.Module):
         """
         raise NotImplementedError()
 
-    def clone(self) -> "KVCache":
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> "KVCache":
         """
-        Creates and returns a shallow copy of this object. If the cache has
-        buffers (see :class:`KVCacheBuffers`), these are not copied. In general,
-        cloning works only once such buffers have been deallocated.
+        Creates and returns a deep copy of this object. If the cache has
+        buffers (see :class:`KVCacheBuffers`), these are cloned as well,
+        as is the state of the cache.
 
         Use this method to transport a cache to a different device (do not
         use :meth:`to`).
 
+        Args:
+            device: Device for the clone. If not given, the copy has the same
+                device as this object
+            kwargs: Extra arguments passed to clone methods of components
+
         Returns:
-            Shallow copy of this object
+            Deep copy of this object
 
         """
         raise NotImplementedError()
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
         """
         Supports :meth:`clone` implementations in subclasses.
 
@@ -693,7 +706,11 @@ class DefaultKVCache(KVCache):
         """
         return False
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
         """
         Supports :meth:`clone` implementations in subclasses.
         Note that the copy created by :meth:`clone` uses the same `self.mha`
@@ -703,7 +720,7 @@ class DefaultKVCache(KVCache):
             Keyword arguments for calling the constructor in :meth:`clone`
 
         """
-        result = super()._base_kwargs_for_clone()
+        result = super()._base_kwargs_for_clone(device, **kwargs)
         result["mha"] = self.mha  # Use the same `mha`
         return result
 

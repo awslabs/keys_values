@@ -763,17 +763,27 @@ class SmartInitialLastRecentlyInsertedKVCache(
     def get_replay_log(self) -> Optional[KVCacheReplayLog]:
         return copy.copy(self._replay_log)
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
         return dict(
-            super()._base_kwargs_for_clone(),
+            super()._base_kwargs_for_clone(device, **kwargs),
             tokenizer=self.tokenizer,
             end_initial_regex=self.end_initial_regex,
             max_initial_fraction=self.max_initial_fraction,
             include_end_string=self.include_end_string,
         )
 
-    def clone(self) -> KVCache:
-        return SmartInitialLastRecentlyInsertedKVCache(**self._base_kwargs_for_clone())
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCache:
+        result = SmartInitialLastRecentlyInsertedKVCache(**self._base_kwargs_for_clone(device, **kwargs))
+        self._post_process_clone(result, device)
+        return result
 
     def next_positions_ext(self, num: int) -> torch.Tensor:
         """

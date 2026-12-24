@@ -1084,8 +1084,12 @@ class AttnWeightsKVCache(KVCacheWithBuffers, NextPositionsMixin):
                 self.n_query_groups,
             )
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
-        base_kwargs = super()._base_kwargs_for_clone()
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
+        base_kwargs = super()._base_kwargs_for_clone(device, **kwargs)
         base_kwargs.update(
             dict(
                 grace_period=self.grace_period,

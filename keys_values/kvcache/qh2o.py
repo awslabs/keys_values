@@ -280,12 +280,22 @@ class QuantizedH2OKVCache(H2OKVCache):
         _scores = (_scores - _min) / _denom
         return _scores.view(*scores.shape)
 
-    def clone(self) -> KVCache:
-        return QuantizedH2OKVCache(**self._base_kwargs_for_clone())
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCache:
+        result = QuantizedH2OKVCache(**self._base_kwargs_for_clone(device, **kwargs))
+        self._post_process_clone(result, device)
+        return result
 
-    def _base_kwargs_for_clone(self) -> Dict[str, Any]:
+    def _base_kwargs_for_clone(
+        self,
+        device: Optional[torch.device],
+        **kwargs,
+    ) -> Dict[str, Any]:
         return dict(
-            super()._base_kwargs_for_clone(),
+            super()._base_kwargs_for_clone(device, **kwargs),
             combination_constant=self.combination_constant,
             scratch_blocksize=self._scratch_blocksize,
         )
@@ -467,8 +477,14 @@ class QuantizedVLengthH2OKVCache(QuantizedH2OKVCache, VLengthInstantScoreMixin):
     def get_kv_buffers(self) -> KVCacheBuffers:
         return self.kv_buffers
 
-    def clone(self) -> KVCache:
-        return QuantizedVLengthH2OKVCache(**self._base_kwargs_for_clone())
+    def clone(
+        self,
+        device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> KVCache:
+        result = QuantizedVLengthH2OKVCache(**self._base_kwargs_for_clone(device, **kwargs))
+        self._post_process_clone(result, device)
+        return result
 
     def get_state(self) -> KVCacheWithBuffersState:
         return QuantizedVLengthH2OKVCacheState(
