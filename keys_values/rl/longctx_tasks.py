@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Long-context RL tasks with verifiable rewards: RULER QA and LongReason.
+Long-context RL tasks with verifiable rewards: RULER QA, LongReason and
+LongRLVR.
 
 Used by `examples/rl/grpo_longctx.py`.
 
@@ -54,15 +55,25 @@ LONGREASON_EVAL_PERCENT`, so every length of a question lands on the same
 side (145 eval / 649 train). The `prompt` field is used verbatim; the
 `analysis` field (gold CoT, contains the answer) is never read. The reward
 follows the paper's extraction: the option letter after "the answer is".
+
+**LongRLVR** (arXiv 2603.02146, HF :const:`LONGRLVR_REPO` at
+:const:`LONGRLVR_REVISION`): questions on documents of up to 64k tokens,
+split into ``<CHUNK_i>`` blocks, with the reference answer and the chunks
+that support it. Prompts are used verbatim (one user message in VeRL
+format). The reward is the paper's: answer reward plus F_beta of the cited
+chunks (Eq. 7 and 8). The answer reward here is the unigram F1 against the
+reference answer, a rule-based stand-in for a judge model.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import random
 import re
+from pathlib import Path
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import torch
 
@@ -73,11 +84,17 @@ from keys_values.evaluation.metrics import (
     sub_exact_match,
 )
 
-TASKS = ("ruler_qa1", "ruler_qa2", "longreason")
-LENGTHS = ("8k", "16k", "32k", "64k", "128k")
+TASKS = ("ruler_qa1", "ruler_qa2", "longreason", "longrlvr")
+LENGTHS = ("8k", "16k", "24k", "32k", "64k", "128k")
+# "24k" (LongRLVR only: RULER and LongReason have no such length)
+LONGRLVR_EXTRA_LENGTHS = {"24k": 24576}
 
 # Qwen3 chat template with an empty thinking block (non-thinking mode).
 NO_THINK_SUFFIX = "<think>\n\n</think>\n\n"
+# Qwen3 "*-Thinking-2507" checkpoints: their chat template ends the generation
+# prompt with an opened thinking block, so the completion starts inside it
+# (and contains `</think>` without `<think>`).
+THINK_PREFIX = "<think>\n"
 
 # RULER `scripts/data/synthetic/constants.py`, TASKS['qa'] (verbatim).
 RULER_QA_TEMPLATE = (
@@ -104,7 +121,12 @@ LONGREASON_REPO = "lz1bytedance/LongReason"
 LONGREASON_REVISION = "2b080b67248d3faa575a143c2d300e6fa1bb21c9"
 LONGREASON_EVAL_PERCENT = 20
 
-DEFAULT_MAX_NEW_TOKENS = {"ruler_qa1": 32, "ruler_qa2": 32, "longreason": 1024}
+DEFAULT_MAX_NEW_TOKENS = {
+    "ruler_qa1": 32,
+    "ruler_qa2": 32,
+    "longreason": 1024,
+    "longrlvr": 4096,
+}
 
 
 # --------------------------------------------------------------- rewards ---
@@ -560,4 +582,185 @@ def load_ruler_qa(
         count_tokens=count_tokens,
         n=n,
         seed=seed,
+    )
+
+
+# -------------------------------------------------------------- LongRLVR ---
+
+LONGRLVR_REPO = "Guanzheng/LongRLVR-Data"
+LONGRLVR_REVISION = "282447325bc6034eeb39107598fe025ecc2474cd"
+# The repo has one folder per model trained in the paper (each train file
+# excludes the questions that model already answers). Train: the Qwen2.5-7B
+# file. Eval: the two test files with prompts of up to 64k tokens (601
+# questions, one shared; the third test file has 64k-128k token prompts).
+LONGRLVR_FILES = {
+    "train": ("qwen2.5-7b/train_data_64k.parquet",),
+    "eval": (
+        "qwen2.5-14b/test_data_64k_final.parquet",
+        "llama/test_all_data_64k_final.parquet",
+    ),
+}
+# Paper, Eq. 7: blending factor and F-score parameter
+LONGRLVR_ETA = 0.1
+LONGRLVR_BETA = 2.0
+# A prompt with more characters per token budget than this is skipped
+# without tokenizing it (prompts average 3.5 to 3.8 characters per token)
+LONGRLVR_SKIP_CHARS_PER_TOKEN = 6
+
+_USEFUL_CHUNKS = re.compile(r"<useful_chunks>(.*?)</useful_chunks>", re.S | re.I)
+_ANSWER_TAG = re.compile(r"<answer>(.*?)</answer>", re.S | re.I)
+_CHUNK_ID = re.compile(r"CHUNK_(\d+)", re.I)
+
+
+def parse_longrlvr(text: str) -> Tuple[Optional[Set[int]], Optional[str]]:
+    """Cited chunks and answer of a LongRLVR completion.
+
+    The prompt asks for reasoning in ``<think>...</think>``, then the chunks
+    used in ``<useful_chunks>...</useful_chunks>`` (e.g. ``<CHUNK_2>
+    <CHUNK_5>``), then the answer in ``<answer>...</answer>``. Both are read
+    after the last ``</think>`` (:func:`strip_think`), from the last
+    occurrence of their tag. Each is None if its tag is missing or not
+    closed; the answer is also None if it is empty.
+    """
+    body = strip_think(text)
+    chunks = None
+    blocks = _USEFUL_CHUNKS.findall(body)
+    if blocks:
+        chunks = {int(c) for c in _CHUNK_ID.findall(blocks[-1])}
+    answer = None
+    answers = _ANSWER_TAG.findall(body)
+    if answers and answers[-1].strip():
+        answer = answers[-1].strip()
+    return chunks, answer
+
+
+def f_beta(pred: Set[int], gold: Set[int], beta: float = LONGRLVR_BETA) -> float:
+    """F_beta score of the predicted against the gold set (0 if either is
+    empty); ``beta > 1`` weighs recall more than precision."""
+    hits = len(pred & gold)
+    if hits == 0:
+        return 0.0
+    precision = hits / len(pred)
+    recall = hits / len(gold)
+    b2 = beta * beta
+    return (1 + b2) * precision * recall / (b2 * precision + recall)
+
+
+def longrlvr_scores(
+    text: str,
+    rec: dict,
+    eta: float = LONGRLVR_ETA,
+    beta: float = LONGRLVR_BETA,
+) -> Dict[str, float]:
+    """Scores of one completion for a LongRLVR record.
+
+    ``reward`` is the LongRLVR objective (arXiv 2603.02146, Eq. 7 and 8)::
+
+        r = r_ans + eta * F + (1 - eta) * r_ans * F
+
+    with ``F`` the F_beta score of the cited chunks against
+    ``rec["ref_chunks"]`` (``chunk_f``) and ``r_ans`` the answer reward.
+    Here ``r_ans`` is rule-based: the unigram F1 of the answer against the
+    reference answer (``answer_f1``), in [0, 1]. ``parsed`` is 1.0 iff both
+    tags were found.
+    """
+    chunks, answer = parse_longrlvr(text)
+    chunk_f = 0.0 if chunks is None else f_beta(chunks, set(rec["ref_chunks"]), beta)
+    answer_f1 = 0.0 if answer is None else rouge_n_f1(answer, rec["answer"], n=1)
+    return {
+        "reward": answer_f1 + eta * chunk_f + (1 - eta) * answer_f1 * chunk_f,
+        "answer_f1": answer_f1,
+        "chunk_f": chunk_f,
+        "parsed": 1.0 if chunks is not None and answer is not None else 0.0,
+    }
+
+
+def longrlvr_reward(text: str, rec: dict) -> float:
+    """Training reward of one completion, see :func:`longrlvr_scores`."""
+    return longrlvr_scores(text, rec)["reward"]
+
+
+def longrlvr_record(row: dict, rec_id: str) -> dict:
+    """Record of one dataset row (VeRL format: ``prompt`` messages,
+    ``reward_model.ground_truth``, ``extra_info``). The user prompt is kept
+    verbatim: instructions, document in ``<CHUNK_i>`` blocks, question."""
+    return {
+        "id": rec_id,
+        "input": row["prompt"][-1]["content"],
+        "answer": row["reward_model"]["ground_truth"],
+        "ref_chunks": [int(c) for c in row["extra_info"]["ref_chunks"]],
+        "question": row["extra_info"]["question"],
+    }
+
+
+def _longrlvr_rows(split: str) -> Iterator[Tuple[str, dict]]:
+    """Rows of the files of `split` in file and row order, streamed. If the
+    environment variable ``KV_LONGRLVR_DIR`` is set, files are read from
+    there (same relative paths as in the repo at :const:`LONGRLVR_REVISION`,
+    e.g. a copy of the dataset in S3), otherwise from the Hugging Face Hub."""
+    from datasets import load_dataset
+
+    local_dir = os.environ.get("KV_LONGRLVR_DIR")
+    for file_idx, name in enumerate(LONGRLVR_FILES[split]):
+        if local_dir:
+            path = str(Path(local_dir) / name)
+        else:
+            path = f"hf://datasets/{LONGRLVR_REPO}@{LONGRLVR_REVISION}/{name}"
+        ds = load_dataset(
+            "parquet", data_files={split: path}, split=split, streaming=True
+        )
+        for row_idx, row in enumerate(ds):
+            yield f"longrlvr:{split}:{file_idx}:{row_idx}", row
+
+
+def select_longrlvr(
+    rows: Iterable[Tuple[str, dict]],
+    count_tokens: Callable[[str], int],
+    max_tokens: int,
+    n: int,
+    exclude_questions: Iterable[str] = (),
+) -> List[dict]:
+    """The first `n` records of `rows` (pairs of record id and dataset row)
+    whose prompt has at most `max_tokens` tokens, skipping questions seen
+    before or listed in `exclude_questions`."""
+    seen = set(exclude_questions)
+    records = []
+    for rec_id, row in rows:
+        if len(records) >= n:
+            break
+        rec = longrlvr_record(row, rec_id)
+        if rec["question"] in seen:
+            continue
+        seen.add(rec["question"])
+        if len(rec["input"]) > LONGRLVR_SKIP_CHARS_PER_TOKEN * max_tokens:
+            continue
+        if count_tokens(rec["input"]) > max_tokens:
+            continue
+        records.append(rec)
+    return records
+
+
+def load_longrlvr(
+    split: str,
+    max_length: str,
+    count_tokens: Callable[[str], int],
+    n: int,
+    exclude_questions: Iterable[str] = (),
+) -> List[dict]:
+    """`n` LongRLVR records of `split` (`train` / `eval`) with prompts of at
+    most `max_length` (e.g. ``"32k"``) tokens, counted with `count_tokens`
+    (the model tokenizer). Pass the eval questions as `exclude_questions`
+    when loading training records."""
+    if split not in LONGRLVR_FILES:
+        raise ValueError(f"split must be 'train' or 'eval', got {split}")
+    if max_length not in LENGTHS:
+        raise ValueError(f"max_length must be one of {LENGTHS}, got {max_length}")
+    return select_longrlvr(
+        _longrlvr_rows(split),
+        count_tokens=count_tokens,
+        max_tokens=MAX_LENGTH_TO_NUM_TOKENS.get(
+            max_length, LONGRLVR_EXTRA_LENGTHS.get(max_length)
+        ),
+        n=n,
+        exclude_questions=exclude_questions,
     )
