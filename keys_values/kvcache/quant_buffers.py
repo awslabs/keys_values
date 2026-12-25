@@ -943,6 +943,21 @@ class DequantizedKVCacheBuffers:
             result.v_buff[:] = self.v_buff
         return result
 
+    def _check_positions(self, positions: PositionsType) -> PositionsType:
+        if not isinstance(positions, torch.Tensor):
+            assert isinstance(positions, tuple) and len(positions) == 2
+            start, end = positions
+            assert 0 <= start < end <= self.eff_cache_length
+        else:
+            assert (
+                positions.ndim == 3
+                and positions.shape[0] in (1, self.batch_size)
+                and positions.shape[1] in (1, self.n_query_groups)
+            ), f"positions.shape = {positions.shape} not compatible with batch_size = {self.batch_size}, n_query_groups = {self.n_query_groups}"
+            if positions.dtype != torch.int64:
+                positions = positions.to(dtype=torch.int64)
+        return positions
+
     def _quantize(self) -> None:
         cache = self._quantized_cache
         assert cache is not None

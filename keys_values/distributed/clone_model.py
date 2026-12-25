@@ -63,7 +63,7 @@ def create_model_shard_from_flat_vectors(
         if creator is not None:
             components[comp_name] = creator(
                 config=config,
-                weights_vecs=flat_vectors,
+                weights_vecs=flat_vecs,
                 device=device,
             )
         else:

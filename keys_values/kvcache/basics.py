@@ -105,6 +105,7 @@ class KVCacheWithBuffersState:
                 names += extra_names
         for name in names:
             if getattr(self, name) != getattr(state_or_buffers, name):
+                print(f"{name}: self = {getattr(self, name)}, state_or_buffers = {getattr(state_or_buffers, name)}")
                 return name
         return None
 
@@ -455,6 +456,8 @@ class KVCacheWithBuffers(DefaultKVCache):
         self_state = self.get_state()
         if device is not None:
             self_state.device = device
+        if self_state.device is None:
+            self_state.device = new_cache.kv_buffers.device
         new_cache.switch_buffers(new_cache.kv_buffers, self_state)
 
 
