@@ -1,0 +1,229 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License").
+# You may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+Tests for rollouts of a GRPO group split over processes and sub-batches
+(`keys_values/rl/grpo/multi_gpu.py`). CPU, tiny model: the worker processes
+run on the CPU as well, which exercises everything but the GPU assignment.
+"""
+
+import pytest
+import torch
+
+from keys_values.config import Config
+from keys_values.kvcache.factory import KVCacheFactory
+from keys_values.model import GPT
+from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step
+from keys_values.rl.grpo.multi_gpu import (
+    RolloutWorkers,
+    generate_rollouts,
+    merge_rollouts,
+    parse_rollout_split,
+    split_rollout_fn,
+    worker_seed,
+)
+
+VOCAB = 64
+# Near-greedy sampling: the tokens do not depend on the random state, so
+# rollouts generated in different batches or processes can be compared
+GREEDY = dict(temperature=1e-4, max_new_tokens=6)
+
+
+def build_tiny_policy(init_seed: int = 0, max_batch_size: int = 4):
+    """Tiny policy with KV caches and its inference object. Module-level:
+    the rollout workers call it (spawn)."""
+    config = Config(
+        block_size=512,
+        vocab_size=VOCAB,
+        padded_vocab_size=VOCAB,
+        n_layer=2,
+        n_head=4,
+        n_embd=32,
+        n_query_groups=2,
+        intermediate_size=64,
+        rotary_percentage=1,
+    )
+    torch.manual_seed(init_seed)
+    with torch.device("cpu"):
+        gpt_model = GPT(config)
+        gpt_model.apply(gpt_model._init_weights)
+    gpt_model.assign_kv_caches(
+        KVCacheFactory.create(
+            gpt_model=gpt_model,
+            name="lastrec-default",
+            max_batch_size=max_batch_size,
+            cache_length=32,
+            dtype=torch.float32,
+        )
+    )
+    return gpt_model, create_rollout_inference(gpt_model, chunk_size=16)
+
+
+def failing_build():
+    raise RuntimeError("no policy today")
+
+
+def test_parse_rollout_split():
+    assert parse_rollout_split("4,4", 8) == [4, 4]
+    assert parse_rollout_split("0,3,5", 8) == [0, 3, 5]
+    assert parse_rollout_split("8", 8) == [8]
+    for bad in ("4,3", "4,0,4", "-1,9", "4;4", "a,b"):
+        with pytest.raises(ValueError):
+            parse_rollout_split(bad, 8)
+
+
+def test_worker_seeds_differ():
+    seeds = {worker_seed(s, w) for s in range(20) for w in range(4)}
+    assert len(seeds) == 80
+
+
+def test_merge_rollouts_pads_shorter_batches():
+    a = (torch.full((2, 3), 7), torch.full((2, 3), -1.0), torch.ones(2, 3))
+    b = (torch.full((1, 5), 9), torch.full((1, 5), -2.0), torch.ones(1, 5))
+    comp, logp, mask = merge_rollouts([a, b], pad_token_id=0)
+    assert comp.shape == logp.shape == mask.shape == (3, 5)
+    assert comp[:2].tolist() == [[7, 7, 7, 0, 0]] * 2 and comp[2].tolist() == [9] * 5
+    assert logp[:2, 3:].abs().sum() == 0 and mask[:2, 3:].sum() == 0
+    assert mask.sum() == 2 * 3 + 5
+
+
+@pytest.mark.parametrize("micro_batch", [1, 2, 3])
+def test_micro_batches_generate_the_same_rollouts(micro_batch):
+    gpt_model, inference = build_tiny_policy()
+    prompts = torch.randint(0, VOCAB, (4, 8))
+    full = generate_rollouts(gpt_model, inference, prompts, **GREEDY)
+    parts = generate_rollouts(
+        gpt_model, inference, prompts, micro_batch=micro_batch, **GREEDY
+    )
+    assert torch.equal(full[0], parts[0])
+    torch.testing.assert_close(full[1], parts[1], atol=1e-5, rtol=1e-4)
+    assert torch.equal(full[2], parts[2])
+
+
+def _step(rollout_fn_factory):
+    """One grpo_step from a fixed state; returns metrics and the weights."""
+    torch.manual_seed(0)
+    gpt_model, inference = build_tiny_policy()
+    prompts = torch.randint(0, VOCAB, (2, 8))
+    optimizer = torch.optim.SGD(gpt_model.parameters(), lr=0.01)
+    torch.manual_seed(1)
+    metrics = grpo_step(
+        gpt_model=gpt_model,
+        prompt_ids=prompts,
+        reward_fn=lambda p, c: c.float().mean(dim=1),
+        optimizer=optimizer,
+        group_size=2,
+        max_new_tokens=6,
+        chunk_size=16,
+        inference=inference,
+        rollout_fn=(
+            None
+            if rollout_fn_factory is None
+            else rollout_fn_factory(gpt_model, inference)
+        ),
+    )
+    return metrics, [p.detach().clone() for p in gpt_model.parameters()]
+
+
+def test_unsplit_rollout_fn_reproduces_the_default_step():
+    """A group that is neither split over processes nor into sub-batches is
+    generated by the same call with the same random state, so the step is
+    the same to the bit."""
+    ref_metrics, ref_params = _step(None)
+    metrics, params = _step(
+        lambda m, inf: split_rollout_fn(
+            m, inf, split=[4], workers=None, seed=5, max_new_tokens=6
+        )
+    )
+    assert metrics == ref_metrics
+    assert all(torch.equal(a, b) for a, b in zip(ref_params, params))
+
+
+def test_workers_generate_with_the_trainers_weights(tmp_path):
+    """A worker starts with other weights. After `sync_weights` it generates
+    what the trainer generates, and again after the weights change."""
+    gpt_model, inference = build_tiny_policy(init_seed=0)
+    workers = RolloutWorkers(
+        build_fn=build_tiny_policy,
+        build_kwargs=[dict(init_seed=123, max_batch_size=4)],
+        visible_gpus=[None],
+        weights_path=tmp_path / "weights.pt",
+    )
+    try:
+        prompts = torch.randint(0, VOCAB, (4, 8))
+        for change in (False, True):
+            if change:
+                with torch.no_grad():
+                    for p in gpt_model.parameters():
+                        p.add_(0.05 * torch.randn_like(p))
+            before = generate_rollouts(gpt_model, inference, prompts, **GREEDY)
+            if change:
+                # Not synced yet: the worker still has the old weights
+                _, (stale,) = workers.generate([prompts], seed=0, **GREEDY)
+                assert not torch.equal(stale[0], before[0])
+            workers.sync_weights(gpt_model)
+            # Split 1 + 3: row 0 here, rows 1..3 in the worker, in two batches
+            fn = split_rollout_fn(
+                gpt_model, inference, split=[1, 3], workers=workers, seed=0,
+                micro_batch=2, **GREEDY,
+            )  # fmt: skip
+            comp, logp, mask = fn(prompts)
+            assert torch.equal(comp, before[0])
+            torch.testing.assert_close(logp, before[1], atol=1e-5, rtol=1e-4)
+            assert torch.equal(mask, before[2])
+            # Split 0 + 4: the trainer generates nothing
+            fn = split_rollout_fn(
+                gpt_model, inference, split=[0, 4], workers=workers, seed=0, **GREEDY
+            )
+            assert torch.equal(fn(prompts)[0], before[0])
+        with pytest.raises(ValueError, match="rollouts requested"):
+            fn(prompts[:3])
+    finally:
+        workers.close()
+    assert not (tmp_path / "weights.pt").exists()
+
+
+def test_two_workers_sample_different_completions(tmp_path):
+    """Workers hold the same weights and get the same prompt: only their
+    seeds keep them from sampling the same completion."""
+    gpt_model, inference = build_tiny_policy()
+    workers = RolloutWorkers(
+        build_fn=build_tiny_policy,
+        build_kwargs=[dict(max_batch_size=2)] * 2,
+        visible_gpus=[None, None],
+        weights_path=tmp_path / "weights.pt",
+    )
+    try:
+        workers.sync_weights(gpt_model)
+        prompt = torch.randint(0, VOCAB, (1, 8)).expand(4, -1)
+        fn = split_rollout_fn(
+            gpt_model, inference, split=[0, 2, 2], workers=workers, seed=3,
+            max_new_tokens=12, temperature=1.0,
+        )  # fmt: skip
+        comp, _, _ = fn(prompt)
+        assert comp.shape == (4, 12)
+        assert not torch.equal(comp[:2], comp[2:])
+        # Same seed, same weights: the same rollouts again
+        assert torch.equal(fn(prompt)[0], comp)
+    finally:
+        workers.close()
+
+
+def test_worker_failure_is_reported(tmp_path):
+    with pytest.raises(RuntimeError, match="no policy today"):
+        RolloutWorkers(
+            build_fn=failing_build,
+            build_kwargs=[{}],
+            visible_gpus=[None],
+            weights_path=tmp_path / "weights.pt",
+        )
