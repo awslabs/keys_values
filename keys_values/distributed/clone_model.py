@@ -182,7 +182,7 @@ def clone_model_shard_via_flat_vectors(
         assert len(model_copy.transformer.h) == end - start
         kv_caches = model.get_kv_caches()
         model_copy.assign_kv_caches(
-            [None if c is None else c.clone() for c in kv_caches[start:end]]
+            [None if c is None else c.clone(device) for c in kv_caches[start:end]]
         )
 
     return model_copy
