@@ -87,7 +87,9 @@ from keys_values.long_context import LongContextInferenceModel
 from keys_values.lora import Config as ConfigLoRA
 from keys_values.rope_utils import set_fused_rope_enabled
 from keys_values.tools.simple_timer import SimpleTimer
+from keys_values.dashboard import dashboard
 from keys_values.utils import (
+    log_memory_all_devices,
     flush_io_streams,
     VerbosityLevels,
     fabric_precision_to_dtype,
@@ -717,6 +719,7 @@ def main(
             fast_generate_min_kv_len,
             fast_generate_eager_sdpa_tmp_array_limit_gb,
             time_generate_only,
+            setup_no=setup_no,
         )
 
 
@@ -744,6 +747,7 @@ def eval_for_setup(
     fast_generate_min_kv_len: Optional[int],
     fast_generate_eager_sdpa_tmp_array_limit_gb: Optional[float],
     time_generate_only: bool,
+    setup_no: int = 0,
 ) -> None:
     # Test dataloader is over cross product of test dataset batches and
     # evaluation tasks
@@ -788,24 +792,26 @@ def eval_for_setup(
         single_token_inference = None
 
     # Loop over test set batches
-    eval_for_setup_internal(
-        model,
-        data,
-        test_dataloader,
-        evaluator,
-        single_token_inference,
-        eval_dir,
-        tokenizer,
-        out_dir,
-        model_type,
-        model_config,
-        devices,
-        checkpoint_dir,
-        num_store_generated_batches=num_store_generated_batches,
-        skip_eval=skip_eval,
-        ignore_index=ignore_index,
-        time_generate_only=time_generate_only,
-    )
+    with dashboard(f"eval-{setup_no}", Fabric.rank()) as events:
+        eval_for_setup_internal(
+            model,
+            data,
+            test_dataloader,
+            evaluator,
+            single_token_inference,
+            eval_dir,
+            tokenizer,
+            out_dir,
+            model_type,
+            model_config,
+            devices,
+            checkpoint_dir,
+            num_store_generated_batches=num_store_generated_batches,
+            skip_eval=skip_eval,
+            ignore_index=ignore_index,
+            time_generate_only=time_generate_only,
+            events=events,
+        )
 
 
 def eval_for_setup_internal(
@@ -825,6 +831,7 @@ def eval_for_setup_internal(
     skip_eval: bool,
     ignore_index: int,
     time_generate_only: bool,
+    events=None,
 ) -> None:
     multiple_tasks = checkpoint_dir is None
     # Loop over test set batches
@@ -862,7 +869,7 @@ def eval_for_setup_internal(
         time.sleep(0.05 * Fabric.rank())
     batch_idx = 0  # Batch counter per task
     skip_until_next_task = False
-    for batch in test_dataiter:
+    for step, batch in enumerate(test_dataiter):
         if not batch:
             print("Empty batch: Continue")
             continue
@@ -942,7 +949,18 @@ def eval_for_setup_internal(
                 )
                 metric_values = metric_values[metric_name]
             eval_time = time.perf_counter() - t0
-            msg = f"Batch {batch_name}: {metric_name} = {metric_values.mean().item():.3f}, eval_time = {eval_time:.3f} s"
+            mean_value = metric_values.mean().item()
+            if events is not None and not skip_eval:
+                prefix = f"{task}/" if multiple_tasks else ""
+                events.log_metrics(
+                    {
+                        prefix + metric_name: mean_value,
+                        prefix + "eval_time": eval_time,
+                        **log_memory_all_devices(),
+                    },
+                    step=step,
+                )
+            msg = f"Batch {batch_name}: {metric_name} = {mean_value:.3f}, eval_time = {eval_time:.3f} s"
             if time_generate_only:
                 msg += f" (gen_only_time = {generate_timer.cum_seconds():.3f} s)"
             print_with_rank_and_timestamp(msg, Fabric.rank())

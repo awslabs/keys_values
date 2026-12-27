@@ -1731,3 +1731,40 @@ Learning how to Forget: Fine-tuning for Long-Context Sparse Attention<br>
   year        = {2026}
 }
 ```
+
+### Live long-context metrics with TensorBoard
+
+For a single training dashboard, use the existing `logger_name=tensorboard`
+setting. For separate worker traces alongside your usual logger, install
+TensorBoard on each host and set this variable before running your existing
+`finetune_long_full` or `eval_long_ext` command:
+
+```bash
+python -m pip install tensorboard
+export KV_TENSORBOARD_DIR="/shared/runs/experiment-01/$(hostname)"
+```
+
+Use a fresh experiment name for each run. For distributed data parallel (DDP)
+jobs, mount the same storage on each host and set the variable on each host
+before launching its workers. Host subdirectories separate machines even when
+rank numbers restart at zero. This records metrics for an existing job and
+does not configure distributed launch. On the machine reading the shared path:
+
+```bash
+tensorboard --logdir /shared/runs/experiment-01 --host 127.0.0.1
+```
+
+Open http://127.0.0.1:6006 on that machine. Select a host and `train/rank-N`.
+At the training log interval, compare `loss` and `iter_time` (seconds).
+Validation writes its actual metric (typically `val_loss`) and `val_time` in
+seconds only when evaluated. Reduced validation values may repeat across ranks.
+`memory_cudaN` measures used GiB on each visible GPU, including other processes.
+
+For evaluation, `eval-0/rank-N` is the first setup. Each worker logs the batch
+mean and `eval_time` in seconds for batches it evaluates. Gaps in batch indices
+are expected when workers divide the work. These are batch values, not a
+dataset average. Writers flush every ten seconds and close on exit.
+
+Unset `KV_TENSORBOARD_DIR` to disable the additional output. To check the
+event files on CPU without training, install TensorBoard and run
+`python -m pytest test/test_dashboard.py` from the repository root.

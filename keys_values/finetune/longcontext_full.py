@@ -156,6 +156,7 @@ from keys_values.tools.size_log import (
     StoreWeightsRule,
     get_match_for_store_rule,
 )
+from keys_values.dashboard import dashboard
 from keys_values.utils import (
     flush_io_streams,
     VerbosityLevels,
@@ -616,12 +617,20 @@ def setup_internal(
 
     if Fabric.cuda_is_available():
         Fabric.launch(
-            main,
+            _run_worker,
             nprocs=devices,
             **kwargs,
         )
     else:
-        main(**kwargs)
+        _run_worker(**kwargs)
+
+
+def _run_worker(loggers, **kwargs):
+    # Construct the writer after process launch so workers never share a file.
+    with dashboard("train", Fabric.rank()) as events:
+        if events is not None:
+            loggers = [*loggers, events]
+        main(loggers=loggers, **kwargs)
 
 
 def main(
