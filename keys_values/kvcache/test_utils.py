@@ -14,7 +14,7 @@
 from itertools import product
 import math
 import os
-from typing import Tuple, Optional, List, Dict, Callable
+from typing import Tuple, Optional, List, Dict, Callable, Any
 
 import torch
 
@@ -32,6 +32,40 @@ from keys_values.kvcache.factory import KVCacheFactory
 RUN_TESTS_FOR_MPS = False
 
 ENV_VAR_SKIP_CUDA_TESTS = "KEYSVALS_SKIP_CUDA_TESTS"
+
+CACHE_CASES = [
+    ("dense-default", 0),
+    ("lastrec-default", 0),
+    ("h2o-default", 0),
+    ("h2o-vlen-default", 0),
+    ("h2o-orig-default", 0),
+    ("smart-lastrec-default", 0),
+    ("dense-torch-quantized8", 0),
+    ("lastrec-torch-quantized8", 0),
+    ("h2o-torch-quantized8", 0),
+    ("qh2o-torch-quantized8", 0),
+    ("h2o-orig-torch-quantized8", 0),
+    ("qh2o-vlen-torch-quantized8", 0),
+    ("smart-lastrec-torch-quantized8", 0),
+    ("h2o-default", 4),
+    ("h2o-vlen-default", 4),
+    ("qh2o-torch-quantized8", 4),
+]
+
+STATE_ATTRS = (
+    "input_pos",
+    "current_length",
+    "next_position",
+    "next_grace_pos",
+    "prefill_length",
+    "token_pos",
+    "_next_positions",
+    "scores",
+    "q_errors",
+    "v_norm",
+    "protected_start",
+    "protected_end",
+)
 
 
 def create_kv_cache(
@@ -317,3 +351,43 @@ def debug_print_gradients(model: torch.nn.Module):
                 row = f"{name}: None"
             rows.append(row)
     print("\n".join(rows))
+
+
+def get_snapshot_of_cache(cache):
+    result = {}
+    for attr in STATE_ATTRS:
+        if hasattr(cache, attr):
+            value = getattr(cache, attr)
+            result[attr] = value.clone() if isinstance(value, torch.Tensor) else value
+    kv = cache.get_keys_values()
+    n = cache.current_length
+    result["keys"] = kv.keys()[:, :, :n].clone()
+    result["values"] = kv.values()[:, :, :n].clone()
+    return result
+
+
+def assert_snapshots_are_the_same(
+    actual: Dict[str, Any],
+    expected: Dict[str, Any],
+    skip_names: Optional[List[str]] = None,
+):
+    if skip_names is None:
+        skip_names = []
+    assert actual.keys() == expected.keys()
+    for attr, a in actual.items():
+        if attr in skip_names:
+            continue
+        b = expected[attr]
+        if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+            assert isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor), attr
+            try:
+                torch.testing.assert_close(a, b)
+            except AssertionError as ex:
+                print(
+                    f"{attr}: a.shape = {tuple(a.shape)}, b.shape = {tuple(b.shape)}\n"
+                    f"a = {a.flatten()[:min(16, a.numel())].tolist()}...\n"
+                    f"b = {b.flatten()[:min(16, b.numel())].tolist()}..."
+                )
+                raise ex
+        else:
+            assert a == b, attr

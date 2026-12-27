@@ -811,6 +811,7 @@ class ShardedSingleTokenFastInferenceDriver:
                 c.kv_buffers.dequant_buffers is dequant_buffers
                 for c in self._orig_kv_caches[1:]
             ):
+                dequant_buffers.write_back()
                 clone_kwargs = dict(
                     dequant_buffers=dequant_buffers.clone(device=self.gpu_device),
                 )

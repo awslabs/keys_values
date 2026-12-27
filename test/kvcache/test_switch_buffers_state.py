@@ -16,7 +16,6 @@
 This exercises the state classes reintroduced from #89, including eviction
 scores and grace-period metadata.
 """
-
 import copy
 from itertools import product
 
@@ -29,59 +28,10 @@ from keys_values.kvcache.test_utils import (
     create_kv_cache,
     random_args_cache_forward,
     range_from_args,
+    CACHE_CASES,
+    get_snapshot_of_cache,
+    assert_snapshots_are_the_same,
 )
-
-CACHE_CASES = [
-    ("dense-default", 0),
-    ("lastrec-default", 0),
-    ("h2o-default", 0),
-    ("h2o-vlen-default", 0),
-    ("h2o-orig-default", 0),
-    ("qh2o-vlen-torch-quantized8", 0),
-    ("dense-torch-quantized8", 0),
-    ("lastrec-torch-quantized8", 0),
-    ("h2o-torch-quantized8", 0),
-    ("qh2o-torch-quantized8", 0),
-    ("h2o-orig-torch-quantized8", 0),
-    ("h2o-default", 4),
-    ("h2o-vlen-default", 4),
-    ("qh2o-torch-quantized8", 4),
-]
-
-STATE_ATTRS = (
-    "input_pos",
-    "current_length",
-    "next_position",
-    "next_grace_pos",
-    "prefill_length",
-    "token_pos",
-    "_next_positions",
-    "scores",
-)
-
-
-def _snapshot(cache):
-    result = {}
-    for attr in STATE_ATTRS:
-        if hasattr(cache, attr):
-            value = getattr(cache, attr)
-            result[attr] = value.clone() if isinstance(value, torch.Tensor) else value
-    kv = cache.get_keys_values()
-    n = cache.current_length
-    result["keys"] = kv.keys()[:, :, :n].clone()
-    result["values"] = kv.values()[:, :, :n].clone()
-    return result
-
-
-def _assert_same(actual, expected):
-    assert actual.keys() == expected.keys()
-    for attr in actual:
-        a, b = actual[attr], expected[attr]
-        if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
-            assert isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor), attr
-            torch.testing.assert_close(a, b, atol=0, rtol=0, msg=attr)
-        else:
-            assert a == b, attr
 
 
 def _forward(cache, data, sizes):
@@ -135,24 +85,24 @@ def test_switch_buffers_restores_state_and_outputs(device, case, sizes_after_sav
         pos += size
 
     reference = copy.deepcopy(cache)
-    original = _snapshot(reference)
+    original = get_snapshot_of_cache(reference)
     saved_state = cache.get_state()
     saved_buffers = copy.deepcopy(cache.kv_buffers)
     second_buffers = copy.deepcopy(cache.kv_buffers)
 
     _forward(cache, after_save, sizes_after_save)
-    assert _snapshot(cache)["input_pos"] > original["input_pos"]
+    assert get_snapshot_of_cache(cache)["input_pos"] > original["input_pos"]
     cache.switch_buffers(saved_buffers, cache_state=saved_state)
-    _assert_same(_snapshot(cache), original)
+    assert_snapshots_are_the_same(get_snapshot_of_cache(cache), original)
 
     # Reusing the same state object must work; restoring must not mutate it.
     second_cache = copy.deepcopy(cache)
     _forward(second_cache, after_save, (2, 2))
     second_cache.switch_buffers(second_buffers, cache_state=saved_state)
-    _assert_same(_snapshot(second_cache), original)
+    assert_snapshots_are_the_same(get_snapshot_of_cache(second_cache), original)
 
     expected_outputs = _forward(reference, further, (1, 2, 1, 4))
     actual_outputs = _forward(cache, further, (1, 2, 1, 4))
     for actual, expected in zip(actual_outputs, expected_outputs):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    _assert_same(_snapshot(cache), _snapshot(reference))
+    assert_snapshots_are_the_same(get_snapshot_of_cache(cache), get_snapshot_of_cache(reference))

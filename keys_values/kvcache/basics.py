@@ -424,8 +424,6 @@ class KVCacheWithBuffers(DefaultKVCache):
             Keyword arguments for calling the constructor in :meth:`clone`
 
         """
-        if self.kv_buffers.buffers_are_allocated:
-            raise ValueError(f"Buffers must be deallocated, use `deallocate_buffers`")
         result = super()._base_kwargs_for_clone(device, **kwargs)
         for name in NOT_NEEDED_ARGS:
             del result[name]

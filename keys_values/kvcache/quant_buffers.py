@@ -349,6 +349,8 @@ class QuantizedKVCacheBuffers(KVCacheBuffers):
         """
         dequant_buffers = kwargs.get("dequant_buffers")
         if dequant_buffers is None:
+            # Ensure everything is reset before cloning
+            self.dequant_buffers.write_back()
             dequant_buffers = self.dequant_buffers.clone(device, **kwargs)
         quantizer_k = self.quantizer_k.clone(device, **kwargs)
         quantizer_v = self.quantizer_v.clone(device, **kwargs)
