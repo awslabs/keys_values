@@ -78,11 +78,7 @@ def test_clone_restore(device, case):
     # Compare contents
     assert cache_on_device.device == clone_device
     assert restored_cache.device == orig_device
-    # TODO: Must work without skipping keys, values
-    # ==> Try to call write_back of de-quantizer before clone
-    # If this works: Refactor sharded fast inference accordingly
     assert_snapshots_are_the_same(
         original,
         restored,
-        # skip_names=["keys", "values"],
     )

@@ -359,6 +359,15 @@ def get_snapshot_of_cache(cache):
         if hasattr(cache, attr):
             value = getattr(cache, attr)
             result[attr] = value.clone() if isinstance(value, torch.Tensor) else value
+    # For quantized caches, write back any pending changes then drop the
+    # dequant-buffer association so get_keys_values() returns the
+    # dequantized-from-int8 representation. Without this, a cache whose
+    # dequant buffer hasn't been invalidated yet would return pre-quantization
+    # float32, making comparisons fail by quantization error.
+    kv_buffers = getattr(cache, "kv_buffers", None)
+    if kv_buffers is not None and hasattr(kv_buffers, "drop_association"):
+        kv_buffers.write_back()
+        kv_buffers.drop_association()
     kv = cache.get_keys_values()
     n = cache.current_length
     result["keys"] = kv.keys()[:, :, :n].clone()

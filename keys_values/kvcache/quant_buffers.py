@@ -373,6 +373,11 @@ class QuantizedKVCacheBuffers(KVCacheBuffers):
         self.quantizer_k.restore_from(other.quantizer_k)
         self.quantizer_v.restore_from(other.quantizer_v)
         self.current_length = other.current_length
+        # Quantizers were modified outside dequant_buffers; prevent stale
+        # dequant data from overwriting them on the next association change,
+        # and force re-dequantization on the next access.
+        self.dequant_buffers.reset()
+        self.drop_association()
 
 
 class TestingKVCacheBuffers(DefaultKVCacheBuffers):
