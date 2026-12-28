@@ -465,6 +465,9 @@ def grpo_step(
     chunk_size: int = 64,
     fast_generate_chunk_size: int = 0,
     inference: SingleTokenLongContextInference | None = None,
+    rollout_fn: (
+        Callable[[torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None
+    ) = None,
     layers_per_cell: int = 1,
     temperature: float = 1.0,
     top_k: int | None = None,
@@ -541,6 +544,15 @@ def grpo_step(
         object (``fast_infer`` has no way to release it yet). If ``None``
         (default), an object is created from `fast_generate_chunk_size` and
         deleted before the gradient pass, which frees that replica.
+    rollout_fn : callable | None
+        Replaces the generation of this function: maps the expanded prompts,
+        shape ``(num_prompts * group_size, prompt_len)``, to ``(completions,
+        sampling log-probs, mask)`` on the model's device, as
+        :func:`generate_completions_with_logprobs` returns them. For groups
+        that are generated on several GPUs or in several batches, see
+        :func:`keys_values.rl.grpo.multi_gpu.split_rollout_fn`. `inference`
+        and `fast_generate_chunk_size` are not used then. ``None`` (default):
+        one batch on the model's device.
     rescore_old_logps : bool
         If ``True``, recompute old log-probs with a separate scoring pass and
         use them in the PPO ratio (default: the gradient pass's own detached
@@ -617,7 +629,7 @@ def grpo_step(
     # 1. Generation (chunked KV-cache decode) + old log-prob capture.
     gpt_model.eval()
     gpt_model.set_max_seq_length(prompt_len + max_new_tokens)
-    own_inference = inference is None
+    own_inference = inference is None and rollout_fn is None
     if own_inference:
         inference = create_rollout_inference(
             gpt_model=gpt_model,
@@ -626,16 +638,19 @@ def grpo_step(
             verbose=verbose,
         )
     with _phase_timer(times, "gen_time_ms", device):
-        completions, gen_logps, mask = generate_completions_with_logprobs(
-            inference=inference,
-            prompt_ids=expanded_prompts,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            eos_token_id=eos_token_id,
-            pad_token_id=pad_token_id,
-        )
+        if rollout_fn is not None:
+            completions, gen_logps, mask = rollout_fn(expanded_prompts)
+        else:
+            completions, gen_logps, mask = generate_completions_with_logprobs(
+                inference=inference,
+                prompt_ids=expanded_prompts,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                eos_token_id=eos_token_id,
+                pad_token_id=pad_token_id,
+            )
     if own_inference:
         # Frees the replica of the KV caches a FastSingleTokenInference holds
         # before the gradient pass (a caller-owned object keeps it)

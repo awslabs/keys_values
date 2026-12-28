@@ -53,6 +53,7 @@ Run one arm per invocation (see docs/rl/RUNNING_RL.md, section 8):
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import random
@@ -74,8 +75,13 @@ from keys_values.finetune.utils import load_checkpoint
 from keys_values.kvcache.factory import KVCacheFactory
 from keys_values.model import GPT
 from keys_values.rl.grpo.attention import gradient_train_cache_kwargs
-from keys_values.rl.grpo.data_parallel import aggregate_step_metrics
+from keys_values.rl.grpo.data_parallel import aggregate_step_metrics, rollout_seed
 from keys_values.rl.grpo.loop import create_rollout_inference, grpo_step, has_signal
+from keys_values.rl.grpo.multi_gpu import (
+    RolloutWorkers,
+    parse_rollout_split,
+    split_rollout_fn,
+)
 from keys_values.rl.grpo.rollout import generate_completions
 from keys_values.rl.grpo.rollout_dump import RolloutDumper
 from keys_values.rl.grpo.rope import rl_mha_and_cache_kwargs
@@ -165,6 +171,81 @@ def load_training_state(
     if state["cuda_rng"] is not None and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(state["cuda_rng"])
     return state["step"], state["history"]
+
+
+def build_policy(
+    checkpoint_dir: str,
+    device: str,
+    kv_cache_name: str,
+    cache_length: int,
+    chunk_size: int,
+    max_batch_size: int,
+    disable_flashinfer: bool = False,
+    fast_generate_chunk_size: int = 0,
+    load_weights: bool = True,
+    policy_checkpoint: str | None = None,
+):
+    """The policy on `device` ("cpu" or "cuda") with its KV caches, and the
+    single-token inference object for its rollouts. `load_weights=False`
+    leaves the weights uninitialized: the rollout workers of --rollout-split
+    get theirs from the trainer."""
+    checkpoint_dir = Path(checkpoint_dir)
+    dtype = torch.float32 if device == "cpu" else torch.bfloat16
+    fabric = SingleDevice.create(device)
+    config = Config.from_file(checkpoint_dir / "model_config.yaml")
+    check_valid_checkpoint_dir(checkpoint_dir)
+    # H2O-family caches: protect the recently read tail (question at the end).
+    cache_kwargs = {}
+    if kv_cache_name.startswith(("h2o", "qh2o")) and "orig" not in kv_cache_name:
+        cache_kwargs["grace_period"] = cache_length // 16
+    # Attention as finetune and eval configure it: _sdpa_mode picks PyTorch
+    # SDPA for prefill, FlashInfer for chunks that need attention weights and
+    # FlexAttention otherwise; the fast single-token graph runs FlexAttention
+    # with these kv_lens. Also updates `cache_kwargs`: the caches build
+    # their own MHA.
+    # Standard RoPE at every width (rl_position_encoding, #204), one
+    # encoding object for the model and the caches.
+    mha_kwargs = rl_mha_and_cache_kwargs(
+        attention_forward_temp_size_gb=None,
+        config=config,
+        kv_cache=KVCacheArgs(
+            name=kv_cache_name,
+            cache_length=cache_length,
+            chunk_size=chunk_size,
+            cache_kwargs=cache_kwargs,
+        ),
+        sdpa=SDPAArgs(
+            flex_attention=fabric.device.type == "cuda",  # Flex needs CUDA
+            flex_extend_kv=False,
+            flashinfer_attention=not disable_flashinfer,
+        ),
+        devices=1,
+    )
+    with fabric.init_module(empty_init=True):
+        gpt_model = GPT(config, **mha_kwargs)
+    if load_weights:
+        load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
+        if policy_checkpoint:
+            sd = torch.load(policy_checkpoint, map_location="cpu", weights_only=False)
+            if "model" in sd and "optimizer" in sd:
+                # A resume checkpoint (--checkpoint-every): take its weights
+                sd = sd["model"]
+            gpt_model.load_state_dict(sd, strict=True)
+            print(f"loaded policy from {policy_checkpoint}", flush=True)
+    gpt_model.to(fabric.device)
+    gpt_model.assign_kv_caches(
+        KVCacheFactory.create(
+            gpt_model=gpt_model,
+            name=kv_cache_name,
+            max_batch_size=max_batch_size,
+            cache_length=cache_length,
+            dtype=dtype,
+            cache_kwargs=cache_kwargs,
+        )
+    )
+    return gpt_model, create_rollout_inference(
+        gpt_model, chunk_size, fast_generate_chunk_size
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -350,6 +431,35 @@ def build_parser() -> argparse.ArgumentParser:
         "G/2. Exact: gradients and loss equal the single-pass ones.",
     )
     p.add_argument(
+        "--rollout-split",
+        default=None,
+        help="Rollouts of a group per GPU, e.g. '4,4' or '0,4,4' for "
+        "--group-size 8: the first number is the training GPU's share (0: it "
+        "only runs the gradient pass), every further number starts a rollout "
+        "worker process on the next visible GPU (CUDA_VISIBLE_DEVICES order), "
+        "which holds a copy of the policy and generates that many rollouts in "
+        "parallel. For exact attention at lengths where the KV caches of a "
+        "whole group do not fit on one GPU. Weights are passed to the workers "
+        "through a file after every optimizer step (--rollout-weights-dir). "
+        "Default: all rollouts on the training GPU.",
+    )
+    p.add_argument(
+        "--rollout-micro-batch",
+        type=int,
+        default=0,
+        help="N > 0: every GPU generates its rollouts in batches of at most "
+        "N, one after the other (less memory, more time). 0 (default): one "
+        "batch.",
+    )
+    p.add_argument(
+        "--rollout-weights-dir",
+        default=None,
+        help="With --rollout-split: directory of the file that passes the "
+        "weights to the rollout workers (as large as the model, rewritten "
+        "after every optimizer step). Default: /dev/shm if it exists, else "
+        "--out-dir.",
+    )
+    p.add_argument(
         "--rollout-is-cap",
         type=float,
         default=None,
@@ -425,6 +535,17 @@ def main() -> None:
         p.error(f"--checkpoint-every must be >= 0, got {args.checkpoint_every}")
     if args.no_think and args.think_prefix:
         p.error("--no-think and --think-prefix are mutually exclusive")
+    if args.rollout_micro_batch < 0:
+        p.error(f"--rollout-micro-batch must be >= 0, got {args.rollout_micro_batch}")
+    rollout_split = [args.group_size]
+    if args.rollout_split:
+        try:
+            rollout_split = parse_rollout_split(args.rollout_split, args.group_size)
+        except ValueError as ex:
+            p.error(f"--rollout-split: {ex}")
+    # Largest batch a GPU generates in one go
+    rollout_micro = args.rollout_micro_batch or args.group_size
+    split_rollouts = len(rollout_split) > 1 or args.rollout_micro_batch > 0
     prompt_suffix = NO_THINK_SUFFIX if args.no_think else ""
     if args.think_prefix:
         prompt_suffix = THINK_PREFIX
@@ -432,7 +553,6 @@ def main() -> None:
     torch.manual_seed(args.seed)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    dtype = torch.float32 if args.device == "cpu" else torch.bfloat16
     fabric = SingleDevice.create(args.device)
 
     checkpoint_dir = auto_download_checkpoint(
@@ -514,70 +634,32 @@ def main() -> None:
     )
 
     # Model + caches.
-    check_valid_checkpoint_dir(checkpoint_dir)
-    # H2O-family caches: protect the recently read tail (question at the end).
-    cache_kwargs = {}
-    if (
-        args.kv_cache_name.startswith(("h2o", "qh2o"))
-        and "orig" not in args.kv_cache_name
-    ):
-        cache_kwargs["grace_period"] = cache_length // 16
-    # Attention as finetune and eval configure it: _sdpa_mode picks PyTorch
-    # SDPA for prefill, FlashInfer for chunks that need attention weights and
-    # FlexAttention otherwise; the fast single-token graph runs FlexAttention
-    # with these kv_lens. Also updates `cache_kwargs`: the caches build
-    # their own MHA.
-    # Standard RoPE at every width (rl_position_encoding, #204), one
-    # encoding object for the model and the caches.
-    mha_kwargs = rl_mha_and_cache_kwargs(
-        attention_forward_temp_size_gb=None,
-        config=config,
-        kv_cache=KVCacheArgs(
-            name=args.kv_cache_name,
-            cache_length=cache_length,
-            chunk_size=args.chunk_size,
-            cache_kwargs=cache_kwargs,
-        ),
-        sdpa=SDPAArgs(
-            flex_attention=fabric.device.type == "cuda",  # Flex needs CUDA
-            flex_extend_kv=False,
-            flashinfer_attention=not args.disable_flashinfer,
-        ),
-        devices=1,
-    )
     # Gradient cells only: FlexAttention on CUDA with their own kv_lens=None
     # args (they must not inherit the MHA's kv_lens); reaches the training
     # replay cache via grpo_step.
     train_cache_kwargs = gradient_train_cache_kwargs(
         chunk_size=args.chunk_size, device=fabric.device
     )
-    with fabric.init_module(empty_init=True):
-        gpt_model = GPT(config, **mha_kwargs)
-    load_checkpoint(gpt_model, checkpoint_dir / LIT_MODEL_FNAME)
-    if args.checkpoint:
-        sd = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-        if "model" in sd and "optimizer" in sd:
-            # A resume checkpoint (--checkpoint-every): take its weights
-            sd = sd["model"]
-        gpt_model.load_state_dict(sd, strict=True)
-        print(f"loaded policy from {args.checkpoint}", flush=True)
-    gpt_model.to(fabric.device)
-    gpt_model.assign_kv_caches(
-        KVCacheFactory.create(
-            gpt_model=gpt_model,
-            name=args.kv_cache_name,
-            max_batch_size=max(args.group_size, args.eval_samples),
-            cache_length=cache_length,
-            dtype=dtype,
-            cache_kwargs=cache_kwargs,
-        )
+    policy_kwargs = dict(
+        checkpoint_dir=str(checkpoint_dir),
+        device=args.device,
+        kv_cache_name=args.kv_cache_name,
+        cache_length=cache_length,
+        chunk_size=args.chunk_size,
+        disable_flashinfer=args.disable_flashinfer,
+        fast_generate_chunk_size=args.fast_generate_chunk_size,
     )
     # One single-token inference object for training rollouts (batch
     # group_size) and one for eval (batch 1), reused for the whole run: with
     # --fast-generate-chunk-size > 0 each compiles its graph once (and after
     # a reset), not once per step or record.
-    rollout_inference = create_rollout_inference(
-        gpt_model, args.chunk_size, args.fast_generate_chunk_size
+    gpt_model, rollout_inference = build_policy(
+        **policy_kwargs,
+        max_batch_size=max(
+            min(rollout_split[0], rollout_micro) if split_rollouts else args.group_size,
+            args.eval_samples,
+        ),
+        policy_checkpoint=args.checkpoint,
     )
     eval_inference = create_rollout_inference(
         gpt_model, args.chunk_size, args.fast_generate_chunk_size
@@ -752,6 +834,51 @@ def main() -> None:
         history = [{"step": 0, "eval": eval_model("step 0")}]
     write_history()
     dumper = RolloutDumper(out_dir, args.dump_rollouts)
+    workers = None
+    if len(rollout_split) > 1:
+        # --rollout-split: one rollout worker process per further GPU
+        num_workers = len(rollout_split) - 1
+        worker_gpus = [None] * num_workers
+        if args.device == "cuda":
+            visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+            gpus = (
+                [g.strip() for g in visible.split(",") if g.strip()]
+                if visible
+                else [str(i) for i in range(torch.cuda.device_count())]
+            )
+            if len(gpus) < len(rollout_split):
+                raise ValueError(
+                    f"--rollout-split {args.rollout_split} needs "
+                    f"{len(rollout_split)} GPUs, {len(gpus)} are visible"
+                )
+            worker_gpus = gpus[1 : 1 + num_workers]
+        weights_dir = args.rollout_weights_dir or (
+            "/dev/shm" if Path("/dev/shm").is_dir() else out_dir
+        )
+        t_workers = time.perf_counter()
+        workers = RolloutWorkers(
+            build_fn=build_policy,
+            build_kwargs=[
+                dict(
+                    policy_kwargs,
+                    max_batch_size=min(share, rollout_micro),
+                    load_weights=False,
+                )
+                for share in rollout_split[1:]
+            ],
+            visible_gpus=worker_gpus,
+            weights_path=Path(weights_dir) / f"kv_rollout_weights_{out_dir.name}.pt",
+        )
+        atexit.register(workers.close)
+        workers.sync_weights(gpt_model)
+        print(
+            f"rollouts per GPU {rollout_split} (training GPU first); workers on "
+            f"{'; '.join(workers.devices)}; weights via {workers.weights_path} "
+            f"({time.perf_counter() - t_workers:.0f}s)",
+            flush=True,
+        )
+    if args.rollout_micro_batch:
+        print(f"rollouts in batches of at most {args.rollout_micro_batch}", flush=True)
     K = args.prompts_per_update
     micros = list(range(K))
     for step in range(start_step + 1, args.steps + 1):
@@ -789,6 +916,20 @@ def main() -> None:
                 dumper.add(texts, vals, gold=gold, micro=k, problem=rec["id"])
                 return torch.tensor(vals, dtype=torch.float32)
 
+            rollout_fn = None
+            if split_rollouts:
+                rollout_fn = split_rollout_fn(
+                    gpt_model,
+                    rollout_inference,
+                    split=rollout_split,
+                    workers=workers,
+                    seed=rollout_seed(args.seed, step, k),
+                    max_new_tokens=args.max_new_tokens,
+                    micro_batch=args.rollout_micro_batch or None,
+                    pad_token_id=pad_id,
+                    temperature=args.temperature,
+                    eos_token_id=eos_id,
+                )
             micro_metrics.append(
                 grpo_step(
                     gpt_model=gpt_model,
@@ -812,6 +953,9 @@ def main() -> None:
                     rollout_is_cap=args.rollout_is_cap,
                     train_cache_kwargs=train_cache_kwargs,
                     inference=rollout_inference,
+                    rollout_fn=rollout_fn,
+                    # Phase times: what the rollouts cost on how many GPUs
+                    profile=split_rollouts,
                 )
             )
         # No optimizer step without signal: the gradient is zero, but Adam's
@@ -823,6 +967,10 @@ def main() -> None:
                 # New weights: rebuild the compiled single-token graphs
                 rollout_inference.reset()
                 eval_inference_stale = True
+            if workers is not None:
+                workers.sync_weights(
+                    gpt_model, reset_inference=args.fast_reset_after_step
+                )
         dumper.flush(step)
         dt = time.perf_counter() - t0
         agg = aggregate_step_metrics(
@@ -846,6 +994,10 @@ def main() -> None:
             **agg,
             "optimizer_step": int(stepped),
         }
+        if split_rollouts:
+            entry["rollout_gpus"] = len(rollout_split)
+            entry["gen_sec"] = sum(m["gen_time_ms"] for m in micro_metrics) / 1000
+            entry["grad_sec"] = sum(m["grad_time_ms"] for m in micro_metrics) / 1000
         msg = (
             f" | len {entry['mean_len']:.0f} spread {entry['spread']:.2f}"
             f" overlong_frac {entry['overlong_frac']:.2f}"
@@ -861,6 +1013,11 @@ def main() -> None:
         if "grad_sdpa_mode" in entry:
             # SDPA mode of the gradient cells (flexattention / qpadded-pytorch)
             msg += f" | grad {entry['grad_sdpa_mode']}"
+        if "gen_sec" in entry:
+            msg += (
+                f" | rollouts {entry['gen_sec']:.0f}s on {entry['rollout_gpus']} "
+                f"GPU(s), gradient {entry['grad_sec']:.0f}s"
+            )
         print(
             f"step {step:4d} | reward {entry['reward']:.3f} | {dt:.1f}s{msg}",
             flush=True,

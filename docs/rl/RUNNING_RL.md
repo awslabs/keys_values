@@ -689,3 +689,36 @@ generated) to any of the commands above. Generating RULER prompts tokenizes
 each candidate prompt a few times: about 0.5 s per prompt at 32k and 1 s at
 64k on a laptop CPU, so the default 512 training prompts add about 4 min
 (32k) or 9 min (64k) before the step-0 eval.
+
+### Dense rollouts on several GPUs
+
+With exact attention every rollout of a group holds a KV cache as long as
+prompt plus completion, so at long prompts the group does not fit on one GPU
+even when the gradient pass (one sequence at a time) does. Two options, which
+can be combined:
+
+- `--rollout-split 2,3,3`: rollouts per GPU for `--group-size 8`. The first
+  number is the training GPU's share (0: it only runs the gradient pass).
+  Every further number starts a rollout worker process on the next visible
+  GPU (`CUDA_VISIBLE_DEVICES` order). A worker holds a copy of the policy and
+  generates its share in parallel with the training GPU. The trainer passes
+  it the weights through a file after every optimizer step (in `/dev/shm`,
+  or `--rollout-weights-dir`), which takes some seconds per step.
+- `--rollout-micro-batch N`: every GPU generates its share in batches of at
+  most N, one after the other. Works on one GPU, at the price of rollout
+  time.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2 python examples/rl/grpo_longctx.py $LR \
+  --max-length 32k --kv-cache-name dense-default --cache-length 0 \
+  --dense-baseline --rollout-split 2,3,3 \
+  --seed 0 --out-dir ~/runs/longreason_32k_dense_3gpu_s0
+```
+
+The run then logs per step `rollouts <s>s on <n> GPU(s), gradient <s>s`
+(`gen_sec`, `grad_sec`, `rollout_gpus` in `history.json`). Its cost is its
+wall-clock time times the number of GPUs: the workers idle during the
+gradient pass. The prompts of a run do not depend on the split, so a split
+run still sees the same prompts as a run with the same `--seed` and
+`--n-eval`; its completions differ (the workers have their own random
+seeds). Evaluation is not split.
