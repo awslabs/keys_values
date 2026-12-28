@@ -43,15 +43,17 @@ def _gpt(
     noise: float = 0.0,
     device: torch.device = torch.device("cpu"),
     n_layer: Optional[int] = None,
+    dtype: Optional[torch.dtype] = None,
 ) -> GPT:
     """
-    Random model in double precision, so that greedy decisions do not depend
-    on how tokens are chunked. If `noise > 0`, parameters are perturbed,
+    Random model in `dtype` precision. If `noise > 0`, parameters are perturbed,
     which is used to create draft models agreeing partially with the target.
 
     """
     torch.random.manual_seed(seed)
-    gpt_model = GPT(_config(vocab_size, n_layer)).to(dtype=torch.float64, device=device).eval()
+    if dtype is None:
+        dtype = torch.float32
+    gpt_model = GPT(_config(vocab_size, n_layer)).to(dtype=dtype, device=device).eval()
     if noise > 0:
         gen = torch.Generator().manual_seed(seed + 9999)
         with torch.no_grad():
@@ -69,9 +71,12 @@ def _inference_model(
     batch_size: int = 1,
     chunk_size: int = 4,
     device: torch.device = torch.device("cpu"),
+    dtype: Optional[torch.dtype] = None,
 ) -> LongContextInferenceModel:
     if cache_name is None:
         cache_name = "dense-default"
+    if dtype is None:
+        dtype = torch.float32
     gpt_model.set_max_seq_length(max_seq_length)
     gpt_model.assign_kv_caches(
         KVCacheFactory.create(
@@ -79,7 +84,7 @@ def _inference_model(
             name=cache_name,
             max_batch_size=batch_size,
             cache_length=max_seq_length if cache_length is None else cache_length,
-            dtype=torch.float64,
+            dtype=dtype,
             device=device,
             cache_kwargs=(
                 dict(init_grace_tokens=2) if cache_name.startswith("lastrec") else None

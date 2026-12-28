@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Union, Optional, Dict, Iterable, Tuple
+from typing import Union, Optional, Iterable, Tuple
 
 import torch
 
@@ -124,7 +124,9 @@ def get_flat_vectors_from_model(
     def flat_vectors():
         kv_caches = model.get_kv_caches()
         if any(
-            c is not None and isinstance(c, KVCacheWithBuffers) and c.buffers_are_allocated
+            c is not None
+            and isinstance(c, KVCacheWithBuffers)
+            and c.buffers_are_allocated
             for c in kv_caches
         ):
             raise ValueError(

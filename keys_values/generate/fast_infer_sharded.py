@@ -305,7 +305,9 @@ class ShardedSingleTokenFastInferenceDriver:
     @staticmethod
     def shard_sizes(n_layer: int, num_shards: int) -> List[int]:
         if num_shards > n_layer:
-            raise ValueError(f"num_shards = {num_shards}, must be <= n_layer = {n_layer}")
+            raise ValueError(
+                f"num_shards = {num_shards}, must be <= n_layer = {n_layer}"
+            )
         max_size = n_layer // num_shards + int(n_layer % num_shards != 0)
         fin_size = n_layer - max_size * (num_shards - 1)
         return [max_size] * (num_shards - 1) + [fin_size]
@@ -604,7 +606,8 @@ class ShardedSingleTokenFastInferenceDriver:
         values_buffers = self._values_buffers[start:end].to(device=self.gpu_device)
         token_positions = self._token_positions[start:end].to(device=self.gpu_device)
         weights_as_flat_vectors = move_to_device(
-            self._flat_vectors[start:end], device=self.gpu_device,
+            self._flat_vectors[start:end],
+            device=self.gpu_device,
         )
         # Forward on this shard
         kv_len = self._current_kv_len
@@ -662,7 +665,9 @@ class ShardedSingleTokenFastInferenceDriver:
         kv_len = self._current_kv_len
         assert kv_len is not None  # Sanity check
         cp = self._pos_in_chunk
-        next_positions = self._next_positions[:, :, :, cp : (cp + 1)].to(device=self.gpu_device)
+        next_positions = self._next_positions[:, :, :, cp : (cp + 1)].to(
+            device=self.gpu_device
+        )
 
         # Compute input embeddings
         model_wte = shard_from_flat_vectors(
@@ -803,12 +808,14 @@ class ShardedSingleTokenFastInferenceDriver:
         # `clone_kwargs`.
         clone_kwargs = dict()
         fst_cache = self._orig_kv_caches[0]
-        if isinstance(fst_cache, KVCacheWithBuffers) and isinstance(fst_cache.kv_buffers, QuantizedKVCacheBuffers):
+        if isinstance(fst_cache, KVCacheWithBuffers) and isinstance(
+            fst_cache.kv_buffers, QuantizedKVCacheBuffers
+        ):
             dequant_buffers = fst_cache.kv_buffers.dequant_buffers
             if all(
-                isinstance(c, KVCacheWithBuffers) and
-                isinstance(c.kv_buffers, QuantizedKVCacheBuffers) and
-                c.kv_buffers.dequant_buffers is dequant_buffers
+                isinstance(c, KVCacheWithBuffers)
+                and isinstance(c.kv_buffers, QuantizedKVCacheBuffers)
+                and c.kv_buffers.dequant_buffers is dequant_buffers
                 for c in self._orig_kv_caches[1:]
             ):
                 dequant_buffers.write_back()

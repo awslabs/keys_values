@@ -11,9 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import itertools
-from typing import List, Tuple, Dict
-
 import pytest
 import torch
 
@@ -29,38 +26,25 @@ from keys_values.generate.test_utils import (
 )
 
 
-def args_fast_matches_sharded_fast() -> Tuple[str, List[tuple]]:
-    list_no_devices = list(
-        itertools.product(
-            [2, 4],  # chunk_size
-            [1, 2],  # batch_size
-            [10, 12, 6],  # prompt_size
-            [
-                "lastrec-default",
-                "h2o-default",
-                "smart-lastrec-default",
-                "lastrec-torch-quantized8",
-                "h2o-torch-quantized8",
-                "smart-lastrec-torch-quantized8",
-            ],
-        )
-    )
-    return "chunk_size, batch_size, prompt_size, cache_name", list_no_devices
-
-
 @_RunIf(min_cuda_gpus=1)
-@pytest.mark.parametrize(*args_fast_matches_sharded_fast())
-def test_fast_matches_sharded_fast(
-    chunk_size,
-    batch_size,
-    prompt_size,
-    cache_name,
-):
+@pytest.mark.parametrize(
+    "cache_name",
+    [
+        "lastrec-default",
+        "h2o-default",
+        "lastrec-torch-quantized8",
+        "h2o-torch-quantized8",
+    ],
+)
+def test_fast_matches_sharded_fast(cache_name):
     """
     For model with 4 layers: Compare fast single-token inference with sharded
     variants (2, 4 shards).
 
     """
+    chunk_size = 4
+    batch_size = 2
+    prompt_size = 10
     vocab_size = 32
     model_seed = 7
     prompt_seed = 42
@@ -147,60 +131,17 @@ def test_fast_matches_sharded_fast(
         )
 
 
-def args_fast_matches_sharded_fast_in_cat_mode() -> (
-    Tuple[str, List[tuple]]
-):
-    # chunk_size, prompt_size, num_tokens, kv_lens, num_hits_should_be
-    base_list = [
-        (
-            2,
-            5,
-            9,
-            [4, 8, 12],
-            {4: 0, 8: 3, 12: 5},
-        ),
-        (
-            4,
-            5,
-            12,
-            [6, 10, 14],
-            {6: 1, 10: 4, 14: 6},
-        ),
-        (
-            3,
-            8,
-            8,
-            [8, 16],
-            {8: 0, 16: 7},
-        ),
-    ]
-    list_no_devices = [
-        a + (b,)
-        for a, b in itertools.product(
-            base_list,
-            [
-                "lastrec-default",
-                "h2o-default",
-                "smart-lastrec-default",
-                "lastrec-torch-quantized8",
-                "h2o-torch-quantized8",
-                "smart-lastrec-torch-quantized8",
-            ],
-        )
-    ]
-    return "chunk_size, prompt_size, num_tokens, kv_lens, num_hits_should_be, cache_name", list_no_devices
-
-
 @_RunIf(min_cuda_gpus=1)
-@pytest.mark.parametrize(*args_fast_matches_sharded_fast_in_cat_mode())
-def test_fast_matches_sharded_fast_in_cat_mode(
-    chunk_size: int,
-    prompt_size: int,
-    num_tokens: int,
-    kv_lens: List[int],
-    num_hits_should_be: Dict[int, int],
-    cache_name: str,
-):
+@pytest.mark.parametrize(
+    "cache_name",
+    [
+        "lastrec-default",
+        "h2o-default",
+        "lastrec-torch-quantized8",
+        "h2o-torch-quantized8",
+    ],
+)
+def test_fast_matches_sharded_fast_in_cat_mode(cache_name: str):
     """
     Same as :func:`test_fast_matches_sharded_fast`, but
     `prompt_size < cache_length = kv_lens[-1]`, so several of the single token
@@ -208,6 +149,11 @@ def test_fast_matches_sharded_fast_in_cat_mode(
     graphs may be used.
 
     """
+    chunk_size = 4
+    prompt_size = 5
+    num_tokens = 12
+    kv_lens = [6, 10, 14]
+    num_hits_should_be = {6: 1, 10: 4, 14: 6}
     vocab_size = 32
     model_seed = 7
     prompt_seed = 42

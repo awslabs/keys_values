@@ -16,6 +16,7 @@
 This exercises the state classes reintroduced from #89, including eviction
 scores and grace-period metadata.
 """
+
 import copy
 from itertools import product
 
@@ -108,4 +109,6 @@ def test_switch_buffers_restores_state_and_outputs(device, case, sizes_after_sav
     actual_outputs = _forward(cache, further, (1, 2, 1, 4))
     for actual, expected in zip(actual_outputs, expected_outputs):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert_snapshots_are_the_same(get_snapshot_of_cache(cache), get_snapshot_of_cache(reference))
+    assert_snapshots_are_the_same(
+        get_snapshot_of_cache(cache), get_snapshot_of_cache(reference)
+    )

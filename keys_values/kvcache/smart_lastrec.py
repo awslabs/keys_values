@@ -781,7 +781,9 @@ class SmartInitialLastRecentlyInsertedKVCache(
         device: Optional[torch.device] = None,
         **kwargs,
     ) -> KVCache:
-        result = SmartInitialLastRecentlyInsertedKVCache(**self._base_kwargs_for_clone(device, **kwargs))
+        result = SmartInitialLastRecentlyInsertedKVCache(
+            **self._base_kwargs_for_clone(device, **kwargs)
+        )
         self._post_process_clone(result, device)
         return result
 

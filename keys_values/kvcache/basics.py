@@ -105,7 +105,9 @@ class KVCacheWithBuffersState:
                 names += extra_names
         for name in names:
             if getattr(self, name) != getattr(state_or_buffers, name):
-                print(f"{name}: self = {getattr(self, name)}, state_or_buffers = {getattr(state_or_buffers, name)}")
+                print(
+                    f"{name}: self = {getattr(self, name)}, state_or_buffers = {getattr(state_or_buffers, name)}"
+                )
                 return name
         return None
 
@@ -432,7 +434,9 @@ class KVCacheWithBuffers(DefaultKVCache):
         return result
 
     def restore_from(self, other: KVCache) -> None:
-        assert type(self) == type(other), f"type(self) = {type(self)}, type(other) = {type(other)}"
+        assert type(self) == type(
+            other
+        ), f"type(self) = {type(self)}, type(other) = {type(other)}"
         self.kv_buffers.restore_from(other.kv_buffers)
         other_state = other.get_state()
         other_state.device = self.kv_buffers.device
@@ -952,7 +956,9 @@ class LastRecentlyInsertedKVCache(KVCacheWithBuffers, NextPositionsMixin):
         device: Optional[torch.device] = None,
         **kwargs,
     ) -> KVCache:
-        result = LastRecentlyInsertedKVCache(**self._base_kwargs_for_clone(device, **kwargs))
+        result = LastRecentlyInsertedKVCache(
+            **self._base_kwargs_for_clone(device, **kwargs)
+        )
         self._post_process_clone(result, device)
         return result
 

@@ -482,7 +482,9 @@ class QuantizedVLengthH2OKVCache(QuantizedH2OKVCache, VLengthInstantScoreMixin):
         device: Optional[torch.device] = None,
         **kwargs,
     ) -> KVCache:
-        result = QuantizedVLengthH2OKVCache(**self._base_kwargs_for_clone(device, **kwargs))
+        result = QuantizedVLengthH2OKVCache(
+            **self._base_kwargs_for_clone(device, **kwargs)
+        )
         self._post_process_clone(result, device)
         return result
 

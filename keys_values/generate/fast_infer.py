@@ -29,10 +29,7 @@ from keys_values.attention.sdpa_compile import (
 from keys_values.attention.flex_attention import transform_len
 from keys_values.attention.sdpa_op import scatter_on_buffers
 from keys_values.config import Config
-from keys_values.generate.single_token import (
-    SingleTokenLongContextInference,
-    DefaultSingleTokenInference,
-)
+from keys_values.generate.single_token import SingleTokenLongContextInference
 from keys_values.kvcache.base import KVCache, DefaultKVCache
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.long_context import LongContextInferenceModel
