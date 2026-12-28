@@ -17,6 +17,7 @@ from typing import List, Optional, Tuple, Dict
 import pytest
 import torch
 
+from keys_values.attention.flex_attention import FlexAttentionArgs
 from keys_values.generate.base import batched_generate_fn
 from keys_values.generate.fast_infer import FastSingleTokenInference
 from keys_values.generate.single_token import (
@@ -529,3 +530,92 @@ def test_fast_matches_default_with_frozen_positions_in_cat_mode(
         f"chunk_size={chunk_size}, batch_size={batch_size}, prompt_size={prompt_size}: "
         f"tokens differ:\nfast:    {fast_tokens}\ndefault: {default_tokens}"
     )
+
+
+def _fast_inference_with_flex_args(
+    batch_size: int,
+    chunk_size: int,
+    max_seq_length: int,
+    eager_graph: bool,
+    vocab_size: int,
+) -> FastSingleTokenInference:
+    """
+    Fast inference object for a model whose caches have FlexAttention
+    arguments. If `eager_graph`, the compiled single-token graph uses eager
+    SDPA, otherwise FlexAttention.
+    """
+    gpt_model = _gpt(7, vocab_size)
+    lc_model = _inference_model(
+        gpt_model=gpt_model,
+        max_seq_length=max_seq_length,
+        cache_name="dense-default",
+        batch_size=batch_size,
+        chunk_size=chunk_size,
+        cache_length=max_seq_length,
+    )
+    flexatt_args = FlexAttentionArgs(
+        q_lens=[1, chunk_size, max_seq_length],
+        kv_lens=[max_seq_length // 2, max_seq_length],
+    )
+    for kv_cache in gpt_model.get_kv_caches():
+        kv_cache.mha.flexatt_args = flexatt_args
+    return FastSingleTokenInference(
+        lc_model,
+        chunk_size=chunk_size,
+        eager_sdpa_tmp_array_limit_gb=2.0 if eager_graph else None,
+    )
+
+
+@pytest.mark.parametrize("batch_size, prompt_size", [(1, 10), (2, 6)])
+def test_flex_attention_in_graph_matches_eager_sdpa(
+    monkeypatch, batch_size, prompt_size
+):
+    """
+    The compiled single-token graph with FlexAttention must give the same
+    logits and tokens as the graph with eager SDPA.
+
+    Regression test: With PyTorch 2.13, an attribute written on a module
+    after the first `flex_attention` call of a traced function is lost. When
+    :class:`SingleTokenInferenceKVCache` returned its results via attributes,
+    the FlexAttention graph failed to compile for models with more than one
+    layer (`IndexError("Call 'forward' first")`).
+
+    `torch.compile` is run with `backend="eager"` here. Dynamo traces the
+    graph as usual (this is the step which failed), but Inductor, which does
+    not support `flex_attention` on every CPU platform, is not used.
+    """
+    orig_compile = torch.compile
+
+    def compile_with_eager_backend(model=None, **kwargs):
+        kwargs["backend"] = "eager"
+        return orig_compile(model, **kwargs)
+
+    monkeypatch.setattr(torch, "compile", compile_with_eager_backend)
+    vocab_size = 32
+    chunk_size = 4
+    num_tokens = 3 * chunk_size
+    max_seq_length = prompt_size + num_tokens
+    prompt = _prompt(42, prompt_size, vocab_size)
+    sample_kwargs = dict(temperature=1.0, top_k=1)
+    recorders, tokens = [], []
+    for eager_graph in (False, True):
+        recorder, all_tokens = _run_generation(
+            _fast_inference_with_flex_args(
+                batch_size=batch_size,
+                chunk_size=chunk_size,
+                max_seq_length=max_seq_length,
+                eager_graph=eager_graph,
+                vocab_size=vocab_size,
+            ),
+            prompt,
+            batch_size,
+            num_tokens,
+            sample_kwargs,
+        )
+        recorders.append(recorder)
+        tokens.append(all_tokens)
+    flex_logits, eager_logits = recorders[0].logits, recorders[1].logits
+    assert len(flex_logits) == len(eager_logits) == num_tokens
+    for step, (fl, el) in enumerate(zip(flex_logits, eager_logits)):
+        torch.testing.assert_close(fl, el, msg=f"step={step}")
+    assert tokens[0].equal(tokens[1])
