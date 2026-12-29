@@ -36,6 +36,15 @@ from keys_values.model import GPT as GPTFull, Block as BlockFull
 from keys_values.rope_utils import ContextWidthType
 
 
+def _transport_to(
+    weights_vecs: FlatVectors,
+    device: Optional[torch.device],
+):
+    if device is not None:
+        weights_vecs = {k: v.to(device=device) for k, v in weights_vecs.items()}
+    return weights_vecs
+
+
 class BlockComponentName:
     """
     Represents parameter name prefixes. Must be kept in sync with
@@ -511,23 +520,22 @@ class ModelFromFlatVectorsFactory:
     ) -> BlockFull:
         """
         Create block of full model and set weights from `weights_vecs`. Make
-        sure to dellocate `weights_vecs` afterwards.
+        sure to deallocate `weights_vecs` afterwards.
 
         Args:
             config: See :class:`litgpt.model.GPT`
             block_idx: Index of block in complete model
             weights_vecs: Flat vectors the weights are initialized from
-            device: Device the block is created on. Dwfaults to device of
+            device: Device the block is created on. Defaults to device of
                 `weights_vecs`.
 
         Returns:
             :class:`litgpt.model.Block` object with initialized weights
 
         """
-        if device is None:
-            device = device_of_flat_vectors(weights_vecs)
-        with torch.device(device):
-            block = BlockFull(config, block_idx)
+        if device is not None:
+            weights_vecs = {k: v.to(device=device) for k, v in weights_vecs.items()}
+        block = BlockFull(config, block_idx)
         AccessWeightsGradients(block).set_weights(weights_vecs)
         return block
 
@@ -553,10 +561,8 @@ class ModelFromFlatVectorsFactory:
             :class:`litgpt.lora.Block` object with initialized weights
 
         """
-        if device is None:
-            device = device_of_flat_vectors(weights_vecs)
-        with torch.device(device):
-            block = BlockLoRA(config, block_idx)
+        weights_vecs = _transport_to(weights_vecs, device)
+        block = BlockLoRA(config, block_idx)
         AccessWeightsGradients(block).set_weights(weights_vecs)
         return block
 
@@ -582,11 +588,9 @@ class ModelFromFlatVectorsFactory:
         weights_vecs: FlatVectors,
         device: Optional[torch.device] = None,
     ) -> nn.Embedding:
-        if device is None:
-            device = device_of_flat_vectors(weights_vecs)
+        weights_vecs = _transport_to(weights_vecs, device)
         ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
-        with torch.device(device):
-            wte = nn.Embedding(config.padded_vocab_size, config.n_embd)
+        wte = nn.Embedding(config.padded_vocab_size, config.n_embd)
         AccessWeightsGradients(wte).set_weights(weights_vecs)
         return wte
 
@@ -596,11 +600,9 @@ class ModelFromFlatVectorsFactory:
         weights_vecs: FlatVectors,
         device: Optional[torch.device] = None,
     ) -> nn.Module:
-        if device is None:
-            device = device_of_flat_vectors(weights_vecs)
+        weights_vecs = _transport_to(weights_vecs, device)
         ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
-        with torch.device(device):
-            ln_f = config.norm_class(config.n_embd, eps=config.norm_eps)
+        ln_f = config.norm_class(config.n_embd, eps=config.norm_eps)
         AccessWeightsGradients(ln_f).set_weights(weights_vecs)
         return ln_f
 
@@ -610,15 +612,13 @@ class ModelFromFlatVectorsFactory:
         weights_vecs: FlatVectors,
         device: Optional[torch.device] = None,
     ) -> nn.Linear:
-        if device is None:
-            device = device_of_flat_vectors(weights_vecs)
+        weights_vecs = _transport_to(weights_vecs, device)
         ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
-        with torch.device(device):
-            lm_head = nn.Linear(
-                config.n_embd,
-                config.padded_vocab_size,
-                bias=config.lm_head_bias,
-            )
+        lm_head = nn.Linear(
+            config.n_embd,
+            config.padded_vocab_size,
+            bias=config.lm_head_bias,
+        )
         AccessWeightsGradients(lm_head).set_weights(weights_vecs)
         return lm_head
 
@@ -628,17 +628,15 @@ class ModelFromFlatVectorsFactory:
         weights_vecs: FlatVectors,
         device: Optional[torch.device] = None,
     ) -> LoRALinear:
-        if device is None:
-            device = device_of_flat_vectors(weights_vecs)
+        weights_vecs = _transport_to(weights_vecs, device)
         ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
-        with torch.device(device):
-            lm_head = create_lora_linear(
-                config,
-                config.n_embd,
-                config.padded_vocab_size,
-                bias=config.lm_head_bias,
-                use_r=config.lora_head,
-            )
+        lm_head = create_lora_linear(
+            config,
+            config.n_embd,
+            config.padded_vocab_size,
+            bias=config.lm_head_bias,
+            use_r=config.lora_head,
+        )
         AccessWeightsGradients(lm_head).set_weights(weights_vecs)
         return lm_head
 
