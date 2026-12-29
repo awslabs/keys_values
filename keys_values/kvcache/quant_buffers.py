@@ -1148,6 +1148,8 @@ def create_quantized_kv_buffers(
         raise ValueError(
             f"cache_lengths = {cache_lengths} must all be the same if callback is given"
         )
+    if device is None:
+        device = torch.get_default_device()
     buffer_params = replace(
         KVCacheBuffersParams.from_params(cache_params),
         device=device,

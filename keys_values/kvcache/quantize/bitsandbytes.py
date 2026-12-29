@@ -176,11 +176,7 @@ class BitsAndBytesQuantizer(Quantizer):
             raise ValueError(
                 f"batch_size = {batch_size} must be in (0, {self.max_batch_size}]"
             )
-        if device is None:
-            if self.buffers_are_allocated:
-                device = self.device
-            else:
-                device = torch.get_default_device()
+        device = self._get_device(device)
         # Note: If buffers are allocated with batch size >= `batch_size`, they
         # are not re-allocated
         if (
@@ -466,7 +462,7 @@ class BitsAndBytesQuantizer(Quantizer):
     ) -> "QuantizerState":
         return BitsAndBytesQuantizerState(
             quantizer=self,
-            device=device,
+            device=self._get_device(device),
             storage_path=storage_path,
             cache_length=cache_length,
             **kwargs,
@@ -489,8 +485,7 @@ class BitsAndBytesQuantizer(Quantizer):
         device: Optional[torch.device] = None,
         **kwargs,
     ) -> Quantizer:
-        if device is None:
-            device = self.device
+        device = self._get_device(device)
         result = BitsAndBytesQuantizer(
             shape=self.shape,
             source_dtype=self.source_dtype,
