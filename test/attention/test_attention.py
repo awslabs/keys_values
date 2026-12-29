@@ -876,11 +876,11 @@ def test_mha_is_passed_on(device):
         gpt_model_clone.get_kv_caches(),
         prefix="GPT.clone: ",
     )
-    gpt_model_clone = clone_model_shard_via_flat_vectors(
-        model=gpt_model,
-        device=device,
-        shard_type=None,
-    )
+    with torch.device(device):
+        gpt_model_clone = clone_model_shard_via_flat_vectors(
+            model=gpt_model,
+            shard_type=None,
+        )
     _compare_mhas(
         orig_caches,
         gpt_model_clone.get_kv_caches(),

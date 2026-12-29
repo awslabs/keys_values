@@ -250,57 +250,57 @@ def compute_gradients_on_device(
     input_ids: torch.Tensor,
     targets: torch.Tensor,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-    gpt_model.zero_grad()
-    # Forward pass:
-    # - Store inputs to each layer
-    # - Compute head gradient for last layer
-    cmsod_kwargs = dict(
-        model=gpt_model,
-        device=cpu_offload_device,
-        lm_head=head_model.needs_logits(),
-    )
-    gpt_model_on_device = clone_model_shard_via_flat_vectors(
-        shard_type=None,
-        **cmsod_kwargs,
-    )
-    gpt_model_on_device.train()
     input_ids = input_ids.to(device=cpu_offload_device)
     targets = targets.to(device=cpu_offload_device)
-    with torch.no_grad():
-        x = gpt_model_on_device.transformer.wte(input_ids)
-        layer_inputs = []
-        for block in gpt_model_on_device._get_layer_blocks():
-            layer_inputs.append(x)
-            x = block(x, input_ids, gpt_model_on_device.mha)
-    head_input = copy_requires_grad(x)
-    x = gpt_model_on_device.transformer.ln_f(head_input)
-    if head_model.needs_logits():
-        x = gpt_model_on_device.lm_head(x)
-    loss = head_model(x, targets, input_pos=0).mean()
-    loss.backward()
-    loss_value = loss.detach()
-    del loss
-    head_gradient = head_input.grad
-    # Compute gradients layer per layer. Each layer is one shard
-    for layer_idx, layer_input in reversed(list(enumerate(layer_inputs))):
-        x = copy_requires_grad(layer_input)
-        shard_type = f"h{layer_idx}:{layer_idx + 1}"
-        shard_on_device = clone_model_shard_via_flat_vectors(
-            shard_type=shard_type,
+    with torch.device(cpu_offload_device):
+        gpt_model.zero_grad()
+        # Forward pass:
+        # - Store inputs to each layer
+        # - Compute head gradient for last layer
+        cmsod_kwargs = dict(
+            model=gpt_model,
+            lm_head=head_model.needs_logits(),
+        )
+        gpt_model_on_device = clone_model_shard_via_flat_vectors(
+            shard_type=None,
             **cmsod_kwargs,
         )
-        model_part = GPTShardCellBlock(shard_on_device)
-        output = model_part.forward(x, input_ids)
-        _loss = (output * head_gradient).sum()
-        _loss.backward()
-        module_pairs = [
-            (
-                shard_on_device.transformer.h[0],
-                gpt_model.transformer.h[layer_idx],
-            ),
-        ]
-        accumulate_gradients(module_pairs)
-        head_gradient = x.grad
+        gpt_model_on_device.train()
+        with torch.no_grad():
+            x = gpt_model_on_device.transformer.wte(input_ids)
+            layer_inputs = []
+            for block in gpt_model_on_device._get_layer_blocks():
+                layer_inputs.append(x)
+                x = block(x, input_ids, gpt_model_on_device.mha)
+        head_input = copy_requires_grad(x)
+        x = gpt_model_on_device.transformer.ln_f(head_input)
+        if head_model.needs_logits():
+            x = gpt_model_on_device.lm_head(x)
+        loss = head_model(x, targets, input_pos=0).mean()
+        loss.backward()
+        loss_value = loss.detach()
+        del loss
+        head_gradient = head_input.grad
+        # Compute gradients layer per layer. Each layer is one shard
+        for layer_idx, layer_input in reversed(list(enumerate(layer_inputs))):
+            x = copy_requires_grad(layer_input)
+            shard_type = f"h{layer_idx}:{layer_idx + 1}"
+            shard_on_device = clone_model_shard_via_flat_vectors(
+                shard_type=shard_type,
+                **cmsod_kwargs,
+            )
+            model_part = GPTShardCellBlock(shard_on_device)
+            output = model_part.forward(x, input_ids)
+            _loss = (output * head_gradient).sum()
+            _loss.backward()
+            module_pairs = [
+                (
+                    shard_on_device.transformer.h[0],
+                    gpt_model.transformer.h[layer_idx],
+                ),
+            ]
+            accumulate_gradients(module_pairs)
+            head_gradient = x.grad
 
     return loss_value, copy_gradients(gpt_model, device=torch.device("cpu"))
 

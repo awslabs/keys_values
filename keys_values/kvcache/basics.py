@@ -459,7 +459,7 @@ class KVCacheWithBuffers(DefaultKVCache):
         if device is not None:
             self_state.device = device
         if self_state.device is None:
-            self_state.device = new_cache.kv_buffers.device
+            self_state.device = torch.get_default_device()
         new_cache.switch_buffers(new_cache.kv_buffers, self_state)
 
 

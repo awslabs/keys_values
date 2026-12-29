@@ -30,7 +30,6 @@ from keys_values.distributed.module_wrapper import (
     AccessWeightsGradients,
     FlatVectors,
 )
-from keys_values.kvcache.basics import KVCacheWithBuffers
 from keys_values.lora import GPT as GPTLoRA
 from keys_values.model import GPT as GPTFull
 
@@ -39,7 +38,6 @@ def create_model_shard_from_flat_vectors(
     config: Config,
     is_lora: bool,
     flat_vectors: Iterable[Tuple[str, FlatVectors]],
-    device: torch.device,
     mha: MultiHeadSelfAttention,
     whole_model: bool,
 ) -> Union[GPTFullWrapper, GPTLoRAWrapper, GPTShardOfBlocks]:
@@ -64,7 +62,6 @@ def create_model_shard_from_flat_vectors(
             components[comp_name] = creator(
                 config=config,
                 weights_vecs=flat_vecs,
-                device=device,
             )
         else:
             block_idx = BlockComponentName.is_h(comp_name)
@@ -78,7 +75,6 @@ def create_model_shard_from_flat_vectors(
                 config=config,
                 block_idx=block_idx,
                 weights_vecs=flat_vecs,
-                device=device,
             )
 
     if whole_model:
@@ -139,16 +135,12 @@ def get_flat_vectors_from_model(
 
 def clone_model_shard_via_flat_vectors(
     model: GPTFull,
-    device: torch.device,
     shard_type: Optional[str],
     lm_head: bool = True,
 ) -> Union[GPTFullWrapper, GPTLoRAWrapper, GPTShardOfBlocks]:
     """
-    Creates copy of shard `shard_type` from `model` on device `device`. If
-    `shard_type is None`, the whole model is copied.
-    Different to `model.clone(device)`, this is done by creating flat vectors
-    (on device of `model`), then create weights on `device` from there. We do
-    not create flat vectors on `device`, though.
+    Creates copy of shard `shard_type` from `model`. Use a `device` context
+    to set the target device for the model.
 
     This function loops over submodules, copying flat vectors for each. This
     requires less memory on device for the flat vectors.
@@ -156,18 +148,17 @@ def clone_model_shard_via_flat_vectors(
     """
     # Iterator over weights as flat vectors for blocks of `model`
     flat_vectors, ret2 = get_flat_vectors_from_model(model, shard_type, lm_head)
-    # Create clone on device for these flat vectors
+    # Create clone on default device for these flat vectors
     model_copy = create_model_shard_from_flat_vectors(
         config=model.config,
         is_lora=isinstance(model, GPTLoRA),
         flat_vectors=flat_vectors,
-        device=device,
         mha=model.mha,
         whole_model=shard_type is None,
     )
     start, end = ret2
     _transfer_requires_grad(model, model_copy)
-    # Deal with KV caches. Default device for buffers should be `device`.
+    # Deal with KV caches
     if start is not None:
         # Only if shard contains any layers:
         model_copy.set_max_seq_length(model.max_seq_length)
@@ -175,7 +166,7 @@ def clone_model_shard_via_flat_vectors(
         assert len(model_copy.transformer.h) == end - start
         kv_caches = model.get_kv_caches()
         model_copy.assign_kv_caches(
-            [None if c is None else c.clone(device) for c in kv_caches[start:end]]
+            [None if c is None else c.clone() for c in kv_caches[start:end]]
         )
 
     return model_copy

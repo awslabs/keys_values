@@ -934,9 +934,9 @@ class DequantizedKVCacheBuffers:
             if device is None:
                 device = self.k_buff.device
             dtype = self.v_buff.dtype
-        params = self._params
-        if device is not None:
-            params = replace(self._params, device=device)
+        if device is None:
+            device = torch.get_default_device()
+        params = replace(self._params, device=device)
         if dtype is not None:
             params = replace(self._params, dtype=dtype)
         result = DequantizedKVCacheBuffers(
@@ -1204,6 +1204,8 @@ def create_testing_kv_buffers(
     device: Optional[torch.device] = None,
     first_block_idx: Optional[int] = None,
 ) -> List[TestingKVCacheBuffers]:
+    if device is None:
+        device = torch.get_default_device()
     buffer_params = replace(
         KVCacheBuffersParams.from_params(cache_params),
         device=device,

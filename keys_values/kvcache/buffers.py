@@ -647,12 +647,12 @@ class DefaultKVCacheBuffers(KVCacheBuffers):
         device: Optional[torch.device] = None,
         **kwargs,
     ) -> KVCacheBuffers:
-        if device is None and self.buffers_are_allocated:
-            device = self.k.device
-        if device is not None:
-            params = replace(self._params, device=device)
-        else:
-            params = self._params
+        if device is None:
+            if self.buffers_are_allocated:
+                device = self.device
+            else:
+                device = torch.get_default_device()
+        params = replace(self._params, device=device)
         result = DefaultKVCacheBuffers(
             params=params,
             cache_length=self.cache_length,

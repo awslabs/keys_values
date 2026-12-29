@@ -28,10 +28,7 @@ from keys_values.distributed.clone_model import (
     create_model_shard_from_flat_vectors,
     get_flat_vectors_from_model,
 )
-from keys_values.distributed.model_factory import (
-    GPTShardCellBlock,
-    GPTShardOfBlocks,
-)
+from keys_values.distributed.model_factory import GPTShardCellBlock
 from keys_values.distributed.module_wrapper import FlatVectors
 from keys_values.generate.fast_infer import (
     SingleTokenInferenceKVCache,
@@ -110,7 +107,6 @@ def single_token_forward_for_shard(
         config=config,
         is_lora=is_lora,
         flat_vectors=weights_as_flat_vectors,
-        device=keys.device,
         mha=mha,
         whole_model=False,
     )
@@ -162,24 +158,6 @@ def move_to_device(
         (name, {k: v.to(device) for k, v in flat_vecs.items()})
         for name, flat_vecs in flat_vectors
     ]
-
-
-def shard_from_flat_vectors(
-    flat_vectors: List[Tuple[str, FlatVectors]],
-    config: Config,
-    is_lora: bool,
-    device: torch.device,
-    mha: MultiHeadSelfAttention,
-) -> GPTShardOfBlocks:
-    flat_vectors_on_device = move_to_device(flat_vectors, device=device)
-    return create_model_shard_from_flat_vectors(
-        config=config,
-        is_lora=is_lora,
-        flat_vectors=flat_vectors_on_device,
-        device=device,
-        mha=mha,
-        whole_model=False,
-    )
 
 
 class ShardedSingleTokenFastInferenceDriver:
@@ -597,10 +575,6 @@ class ShardedSingleTokenFastInferenceDriver:
         keys_buffers = self._keys_buffers[start:end].to(device=self.gpu_device)
         values_buffers = self._values_buffers[start:end].to(device=self.gpu_device)
         token_positions = self._token_positions[start:end].to(device=self.gpu_device)
-        weights_as_flat_vectors = move_to_device(
-            self._flat_vectors[start:end],
-            device=self.gpu_device,
-        )
         assert keys_buffers.ndim == 5, keys_buffers.shape
         assert values_buffers.ndim == 5, values_buffers.shape
         assert token_positions.ndim == 4, token_positions.shape
@@ -621,7 +595,7 @@ class ShardedSingleTokenFastInferenceDriver:
                 next_positions=next_positions,
                 input_pos=self._input_pos.to(device=self.gpu_device),
                 max_seq_length=self._max_seq_length.to(device=self.gpu_device),
-                weights_as_flat_vectors=weights_as_flat_vectors,
+                weights_as_flat_vectors=self._flat_vectors[start:end],
             )
         self.num_hits[(kv_len, n_blocks)] = self.num_hits.get((kv_len, n_blocks), 0) + 1
         # Update buffers in-place.
@@ -667,43 +641,44 @@ class ShardedSingleTokenFastInferenceDriver:
             device=self.gpu_device
         )
 
-        # Compute input embeddings
-        model_wte = shard_from_flat_vectors(
-            self._flat_vecs_wte,
-            config=self.config,
-            is_lora=self.is_lora,
-            device=self.gpu_device,
-            mha=self.model.mha,
-        )
         token_idx = token_idx.to(device=self.gpu_device)
-        embeddings = model_wte.transformer.wte(token_idx)
-        del model_wte
-
-        # Loop over shards
-        first_layer_idx = 0
-        for n_blocks in self._shard_sizes:
-            embeddings = self._forward_single_shard(
-                first_layer_idx=first_layer_idx,
-                n_blocks=n_blocks,
-                inputs=embeddings,
-                token_idx=token_idx,
-                next_positions=next_positions,
+        with torch.device(self.gpu_device):
+            # Compute input embeddings
+            model_wte = create_model_shard_from_flat_vectors(
+                config=self.config,
+                is_lora=self.is_lora,
+                flat_vectors=self._flat_vecs_wte,
+                mha=self.model.mha,
+                whole_model=False,
             )
-            first_layer_idx += n_blocks
-        assert first_layer_idx == self.config.n_layer  # Sanity check
+            embeddings = model_wte.transformer.wte(token_idx)
+            del model_wte
 
-        # Head mapping to logits
-        model_lm_head = shard_from_flat_vectors(
-            self._flat_vecs_lm_head,
-            config=self.config,
-            is_lora=self.is_lora,
-            device=self.gpu_device,
-            mha=self.model.mha,
-        )
-        embeddings = model_lm_head.transformer.ln_f(embeddings)
-        logits = model_lm_head.lm_head(embeddings)
-        del embeddings
-        del model_lm_head
+            # Loop over shards
+            first_layer_idx = 0
+            for n_blocks in self._shard_sizes:
+                embeddings = self._forward_single_shard(
+                    first_layer_idx=first_layer_idx,
+                    n_blocks=n_blocks,
+                    inputs=embeddings,
+                    token_idx=token_idx,
+                    next_positions=next_positions,
+                )
+                first_layer_idx += n_blocks
+            assert first_layer_idx == self.config.n_layer  # Sanity check
+
+            # Head mapping to logits
+            model_lm_head = create_model_shard_from_flat_vectors(
+                config=self.config,
+                is_lora=self.is_lora,
+                flat_vectors=self._flat_vecs_lm_head,
+                mha=self.model.mha,
+                whole_model=False,
+            )
+            embeddings = model_lm_head.transformer.ln_f(embeddings)
+            logits = model_lm_head.lm_head(embeddings)
+            del embeddings
+            del model_lm_head
 
         self._input_pos[0] += 1
         self._pos_in_chunk += 1
@@ -744,12 +719,12 @@ class ShardedSingleTokenFastInferenceDriver:
         """
         start = first_layer_idx
         end = first_layer_idx + n_blocks
-        model_shard = shard_from_flat_vectors(
-            self._flat_vectors[start:end],
+        model_shard = create_model_shard_from_flat_vectors(
             config=self.config,
             is_lora=self.is_lora,
-            device=self.gpu_device,
+            flat_vectors=self._flat_vectors[start:end],
             mha=self.model.mha,
+            whole_model=False,
         )
         # Clone relevant KV caches on the device, assign to model shard
         kv_caches_on_device = [
@@ -790,53 +765,54 @@ class ShardedSingleTokenFastInferenceDriver:
             raise ValueError(
                 f"token_idx.shape = {token_idx.shape}: Must be 2D and first axis {self.batch_size}"
             )
-        # Compute input embeddings
-        model_wte = shard_from_flat_vectors(
-            self._flat_vecs_wte,
-            config=self.config,
-            is_lora=self.is_lora,
-            device=self.gpu_device,
-            mha=self.model.mha,
-        )
-        embeddings = model_wte.transformer.wte(token_idx)
-        del model_wte
-
-        # Special case: If all caches use quantized KV buffers, which share
-        # the same de-quantizer, we do the same on device. To this end, we
-        # clone the shared de-quantizer here and pass it to :meth:`clone` via
-        # `clone_kwargs`.
-        clone_kwargs = dict()
-        fst_cache = self._orig_kv_caches[0]
-        if isinstance(fst_cache, KVCacheWithBuffers) and isinstance(
-            fst_cache.kv_buffers, QuantizedKVCacheBuffers
-        ):
-            dequant_buffers = fst_cache.kv_buffers.dequant_buffers
-            if all(
-                isinstance(c, KVCacheWithBuffers)
-                and isinstance(c.kv_buffers, QuantizedKVCacheBuffers)
-                and c.kv_buffers.dequant_buffers is dequant_buffers
-                for c in self._orig_kv_caches[1:]
-            ):
-                dequant_buffers.write_back()
-                clone_kwargs = dict(
-                    dequant_buffers=dequant_buffers.clone(device=self.gpu_device),
-                )
-
-        # Loop over shards
-        first_layer_idx = 0
-        for n_blocks in self._shard_sizes:
-            embeddings = self._update_single_shard(
-                first_layer_idx=first_layer_idx,
-                n_blocks=n_blocks,
-                inputs=embeddings,
-                token_idx=token_idx,
-                clone_kwargs=clone_kwargs,
+        with torch.device(self.gpu_device):
+            # Compute input embeddings
+            model_wte = create_model_shard_from_flat_vectors(
+                config=self.config,
+                is_lora=self.is_lora,
+                flat_vectors=self._flat_vecs_wte,
+                mha=self.model.mha,
+                whole_model=False,
             )
-            first_layer_idx += n_blocks
-        assert first_layer_idx == self.config.n_layer  # Sanity check
-        # Note: The logits are not needed. The purpose of running the forward
-        # pass is to update the KV caches, and they are written back in
-        # :meth:`_update_single_shard` already.
+            embeddings = model_wte.transformer.wte(token_idx)
+            del model_wte
+
+            # Special case: If all caches use quantized KV buffers, which share
+            # the same de-quantizer, we do the same on device. To this end, we
+            # clone the shared de-quantizer here and pass it to :meth:`clone` via
+            # `clone_kwargs`.
+            clone_kwargs = dict()
+            fst_cache = self._orig_kv_caches[0]
+            if isinstance(fst_cache, KVCacheWithBuffers) and isinstance(
+                fst_cache.kv_buffers, QuantizedKVCacheBuffers
+            ):
+                dequant_buffers = fst_cache.kv_buffers.dequant_buffers
+                if all(
+                    isinstance(c, KVCacheWithBuffers)
+                    and isinstance(c.kv_buffers, QuantizedKVCacheBuffers)
+                    and c.kv_buffers.dequant_buffers is dequant_buffers
+                    for c in self._orig_kv_caches[1:]
+                ):
+                    dequant_buffers.write_back()
+                    clone_kwargs = dict(
+                        dequant_buffers=dequant_buffers.clone(device=self.gpu_device),
+                    )
+
+            # Loop over shards
+            first_layer_idx = 0
+            for n_blocks in self._shard_sizes:
+                embeddings = self._update_single_shard(
+                    first_layer_idx=first_layer_idx,
+                    n_blocks=n_blocks,
+                    inputs=embeddings,
+                    token_idx=token_idx,
+                    clone_kwargs=clone_kwargs,
+                )
+                first_layer_idx += n_blocks
+            assert first_layer_idx == self.config.n_layer  # Sanity check
+            # Note: The logits are not needed. The purpose of running the forward
+            # pass is to update the KV caches, and they are written back in
+            # :meth:`_update_single_shard` already.
 
         # Copy new buffer/index contents from caches, set `next_positions`.
         # If `kv_len` changes, a graph may have to be compiled.

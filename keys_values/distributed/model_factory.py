@@ -36,15 +36,6 @@ from keys_values.model import GPT as GPTFull, Block as BlockFull
 from keys_values.rope_utils import ContextWidthType
 
 
-def _transport_to(
-    weights_vecs: FlatVectors,
-    device: Optional[torch.device],
-):
-    if device is not None:
-        weights_vecs = {k: v.to(device=device) for k, v in weights_vecs.items()}
-    return weights_vecs
-
-
 class BlockComponentName:
     """
     Represents parameter name prefixes. Must be kept in sync with
@@ -516,7 +507,6 @@ class ModelFromFlatVectorsFactory:
         config: ConfigFull,
         block_idx: int,
         weights_vecs: FlatVectors,
-        device: Optional[torch.device] = None,
     ) -> BlockFull:
         """
         Create block of full model and set weights from `weights_vecs`. Make
@@ -526,15 +516,11 @@ class ModelFromFlatVectorsFactory:
             config: See :class:`litgpt.model.GPT`
             block_idx: Index of block in complete model
             weights_vecs: Flat vectors the weights are initialized from
-            device: Device the block is created on. Defaults to device of
-                `weights_vecs`.
 
         Returns:
             :class:`litgpt.model.Block` object with initialized weights
 
         """
-        if device is not None:
-            weights_vecs = {k: v.to(device=device) for k, v in weights_vecs.items()}
         block = BlockFull(config, block_idx)
         AccessWeightsGradients(block).set_weights(weights_vecs)
         return block
@@ -544,7 +530,6 @@ class ModelFromFlatVectorsFactory:
         config: ConfigLoRA,
         block_idx: int,
         weights_vecs: FlatVectors,
-        device: Optional[torch.device] = None,
     ) -> BlockLoRA:
         """
         Create block of LoRA model and set weights from `weights_vecs`. Make
@@ -554,14 +539,11 @@ class ModelFromFlatVectorsFactory:
             config: See :class:`litgpt.lora.GPT`
             block_idx: Index of block in complete model
             weights_vecs: Flat vectors the weights are initialized from
-            device: Device the block is created on. Dwfaults to device of
-                `weights_vecs`.
 
         Returns:
             :class:`litgpt.lora.Block` object with initialized weights
 
         """
-        weights_vecs = _transport_to(weights_vecs, device)
         block = BlockLoRA(config, block_idx)
         AccessWeightsGradients(block).set_weights(weights_vecs)
         return block
@@ -586,9 +568,7 @@ class ModelFromFlatVectorsFactory:
     def create_wte(
         config: ConfigFull,
         weights_vecs: FlatVectors,
-        device: Optional[torch.device] = None,
     ) -> nn.Embedding:
-        weights_vecs = _transport_to(weights_vecs, device)
         ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
         wte = nn.Embedding(config.padded_vocab_size, config.n_embd)
         AccessWeightsGradients(wte).set_weights(weights_vecs)
@@ -598,9 +578,7 @@ class ModelFromFlatVectorsFactory:
     def create_ln_f(
         config: ConfigFull,
         weights_vecs: FlatVectors,
-        device: Optional[torch.device] = None,
     ) -> nn.Module:
-        weights_vecs = _transport_to(weights_vecs, device)
         ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
         ln_f = config.norm_class(config.n_embd, eps=config.norm_eps)
         AccessWeightsGradients(ln_f).set_weights(weights_vecs)
@@ -610,9 +588,7 @@ class ModelFromFlatVectorsFactory:
     def create_full_lm_head(
         config: ConfigFull,
         weights_vecs: FlatVectors,
-        device: Optional[torch.device] = None,
     ) -> nn.Linear:
-        weights_vecs = _transport_to(weights_vecs, device)
         ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
         lm_head = nn.Linear(
             config.n_embd,
@@ -626,9 +602,7 @@ class ModelFromFlatVectorsFactory:
     def create_lora_lm_head(
         config: ConfigLoRA,
         weights_vecs: FlatVectors,
-        device: Optional[torch.device] = None,
     ) -> LoRALinear:
-        weights_vecs = _transport_to(weights_vecs, device)
         ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
         lm_head = create_lora_linear(
             config,
@@ -671,7 +645,6 @@ class ModelFromFlatVectorsFactory:
         config: ConfigFull,
         weights_vecs: Dict[str, FlatVectors],
         component_keys: List[str],
-        device: Optional[torch.device] = None,
     ) -> Dict[str, nn.Module]:
         components = dict()
         for comp_name in component_keys:
@@ -681,7 +654,6 @@ class ModelFromFlatVectorsFactory:
                 components[comp_name] = creator(
                     config=config,
                     weights_vecs=_weights_vecs,
-                    device=device,
                 )
             else:
                 block_idx = BlockComponentName.is_h(comp_name)
@@ -693,7 +665,6 @@ class ModelFromFlatVectorsFactory:
                     config=config,
                     block_idx=block_idx,
                     weights_vecs=_weights_vecs,
-                    device=device,
                 )
             # Deallocate
             del weights_vecs[comp_name]
@@ -704,7 +675,6 @@ class ModelFromFlatVectorsFactory:
     def create_full_model(
         config: ConfigFull,
         weights_vecs: Dict[str, FlatVectors],
-        device: Optional[torch.device] = None,
         **mha_kwargs,
     ) -> GPTFullWrapper:
         """
@@ -719,8 +689,6 @@ class ModelFromFlatVectorsFactory:
             config: See :class:`litgpt.model.GPT`
             weights_vecs: Flat vectors the weights are initialized from.
                 Entries are deleted as model is built. Empty on return.
-            device: Device the block is created on. Dwfaults to device of
-                `weights_vecs`.
 
         Returns:
             :class:`litgpt.model.GPT` object with initialized weights
@@ -735,7 +703,6 @@ class ModelFromFlatVectorsFactory:
             config=config,
             weights_vecs=weights_vecs,
             component_keys=component_keys,
-            device=device,
         )
         # Complete model from components
         return GPTFullWrapper(
@@ -749,7 +716,6 @@ class ModelFromFlatVectorsFactory:
         config: ConfigLoRA,
         weights_vecs: Dict[str, FlatVectors],
         component_keys: List[str],
-        device: Optional[torch.device] = None,
     ) -> Dict[str, nn.Module]:
         components = dict()
         for comp_name in component_keys:
@@ -759,7 +725,6 @@ class ModelFromFlatVectorsFactory:
                 components[comp_name] = creator(
                     config=config,
                     weights_vecs=_weights_vecs,
-                    device=device,
                 )
             else:
                 block_idx = BlockComponentName.is_h(comp_name)
@@ -771,7 +736,6 @@ class ModelFromFlatVectorsFactory:
                     config=config,
                     block_idx=block_idx,
                     weights_vecs=_weights_vecs,
-                    device=device,
                 )
             # Deallocate
             del weights_vecs[comp_name]
@@ -782,7 +746,6 @@ class ModelFromFlatVectorsFactory:
     def create_lora_model(
         config: ConfigLoRA,
         weights_vecs: Dict[str, FlatVectors],
-        device: Optional[torch.device] = None,
         **mha_kwargs,
     ) -> GPTLoRAWrapper:
         """
@@ -797,8 +760,6 @@ class ModelFromFlatVectorsFactory:
             config: See :class:`litgpt.model.GPT`
             weights_vecs: Flat vectors the weights are initialized from.
                 Entries are deleted as model is built. Empty on return.
-            device: Device the block is created on. Dwfaults to device of
-                `weights_vecs`.
 
         Returns:
             :class:`litgpt.lora.GPT` object with initialized weights
@@ -813,7 +774,6 @@ class ModelFromFlatVectorsFactory:
             config=config,
             weights_vecs=weights_vecs,
             component_keys=component_keys,
-            device=device,
         )
         # Complete model from components
         return GPTLoRAWrapper(

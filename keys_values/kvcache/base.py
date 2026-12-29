@@ -386,8 +386,8 @@ class KVCache(torch.nn.Module):
         use :meth:`to`).
 
         Args:
-            device: Device for the clone. If not given, the copy has the same
-                device as this object
+            device: Device for the clone. The default is
+                `torch.get_default_device()`.
             kwargs: Extra arguments passed to clone methods of components
 
         Returns:
