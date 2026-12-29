@@ -505,7 +505,7 @@ def test_quantized_caches(cache_name, cache_length):
     prompt = _prompt(4, prompt_len, vocab_size)
 
     def inference_model(seed: int) -> LongContextInferenceModel:
-        gpt_model = _gpt(seed, vocab_size)
+        gpt_model = _gpt_with_dtype(seed, vocab_size, dtype=torch.float32)
         gpt_model.set_max_seq_length(max_returned_tokens)
         gpt_model.assign_kv_caches(
             KVCacheFactory.create(
