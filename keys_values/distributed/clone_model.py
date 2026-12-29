@@ -123,15 +123,6 @@ def get_flat_vectors_from_model(
     # given time.
     def flat_vectors():
         kv_caches = model.get_kv_caches()
-        if any(
-            c is not None
-            and isinstance(c, KVCacheWithBuffers)
-            and c.buffers_are_allocated
-            for c in kv_caches
-        ):
-            raise ValueError(
-                "KV caches must have buffers deallocated. Use `deallocate_kv_cache_buffers_of_model`"
-            )
         try:
             # Remove KV caches before copy is created
             model.clear_kv_caches()
