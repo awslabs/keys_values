@@ -605,7 +605,7 @@ class ShardedSingleTokenFastInferenceDriver:
         assert values_buffers.ndim == 5, values_buffers.shape
         assert token_positions.ndim == 4, token_positions.shape
         assert next_positions.ndim == 4, next_positions.shape
-        assert self._input_pos.ndim == 3, self._input_pos.shape
+        assert self._input_pos.ndim == 1 and self._input_pos.numel() == 1, self._input_pos.shape
         assert token_idx.ndim == 2, token_idx.shape
         # Forward on this shard
         kv_len = self._current_kv_len
