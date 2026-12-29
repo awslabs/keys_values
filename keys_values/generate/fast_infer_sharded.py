@@ -677,6 +677,7 @@ class ShardedSingleTokenFastInferenceDriver:
             device=self.gpu_device,
             mha=self.model.mha,
         )
+        token_idx = token_idx.to(device=self.gpu_device)
         embeddings = model_wte.transformer.wte(token_idx)
         del model_wte
 
@@ -710,7 +711,7 @@ class ShardedSingleTokenFastInferenceDriver:
         self._pos_in_chunk += 1
         if self._current_length < self.cache_length:
             self._current_length += 1
-        return logits
+        return logits.to(device=token_idx.device)
 
     @property
     def num_tokens_left_in_chunk(self) -> int:
