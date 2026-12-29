@@ -102,14 +102,6 @@ def single_token_forward_for_shard(
          `outputs, new_key, new_value, new_token_positions`
 
     """
-    assert (
-        keys.ndim == 5
-        and values.ndim == 5
-        and token_positions.ndim == 4
-        and next_positions.ndim == 4
-        and input_pos.ndim == 3
-        and token_idx.ndim == 2
-    )
     n_blocks = keys.shape[0]
     assert len(kv_caches) == n_blocks
 
@@ -609,6 +601,12 @@ class ShardedSingleTokenFastInferenceDriver:
             self._flat_vectors[start:end],
             device=self.gpu_device,
         )
+        assert keys_buffers.ndim == 5, keys_buffers.shape
+        assert values_buffers.ndim == 5, values_buffers.shape
+        assert token_positions.ndim == 4, token_positions.shape
+        assert next_positions.ndim == 4, next_positions.shape
+        assert self._input_pos.ndim == 3, self._input_pos.shape
+        assert token_idx.ndim == 2, token_idx.shape
         # Forward on this shard
         kv_len = self._current_kv_len
         with torch.no_grad():
