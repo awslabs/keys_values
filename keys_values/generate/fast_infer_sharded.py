@@ -570,6 +570,7 @@ class ShardedSingleTokenFastInferenceDriver:
         keys_buffers = self._keys_buffers[start:end].to(device=self.gpu_device)
         values_buffers = self._values_buffers[start:end].to(device=self.gpu_device)
         token_positions = self._token_positions[start:end].to(device=self.gpu_device)
+        next_positions = next_positions[start:end]
         assert keys_buffers.ndim == 5, keys_buffers.shape
         assert values_buffers.ndim == 5, values_buffers.shape
         assert token_positions.ndim == 4, token_positions.shape
@@ -599,7 +600,7 @@ class ShardedSingleTokenFastInferenceDriver:
         self.num_hits[(kv_len, n_blocks)] = self.num_hits.get((kv_len, n_blocks), 0) + 1
         # Update buffers in-place.
         # This could probably be done with a single call for all layers.
-        for block_idx in range(next_positions.shape[0]):
+        for block_idx in range(n_blocks):
             update_keys_values(
                 keys=keys_buffers[block_idx],
                 values=values_buffers[block_idx],
