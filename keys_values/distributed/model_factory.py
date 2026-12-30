@@ -380,6 +380,9 @@ class GPTShardOfBlocks(GPTFull):
         else:
             self._max_seq_length = None
 
+    def __len__(self) -> int:
+        return self._num_layers()
+
     @property
     def max_seq_length(self) -> torch.Tensor:
         if self._has_layers():

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Union, Optional, Iterable, Tuple
+from typing import Union, Optional, Iterable, Tuple, List
 
 import torch
 
@@ -174,41 +174,31 @@ def clone_model_shard_via_flat_vectors(
 
 def set_model_shard_from_flat_vectors(
     model_shard: GPTShardOfBlocks,
-    flat_vectors: Iterable[Tuple[str, FlatVectors]],
-    idx_offset: int = 0,
+    flat_vectors: List[Tuple[str, FlatVectors]],
 ):
     """
     Assigns weights of `model_shard` from flat vectors in `flat_vectors`.
     Different to :func:`clone_model_shard_via_flat_vectors`, the model shard
     already exists.
 
-    If `idx_offset` is given, component names in `model_shard` and `flat_vectors`
-    are not matched by equality.  Namely, block indexes, obtained by
-    `BlockComponentName.is_h(comp_name)`, are such that index `i` in `shard_type`
-    corresponds to index `i + idx_offset` in `flat_vectors`. This is useful if
-    the same `model_shard` object is to represent different shards in sequence.
-
     Args:
         model_shard: Model shard to assign weights to.
         flat_vectors: Weight values for model shard components. Can be on
-            a different device.
-        idx_offset: See above. Defaults to 0.
+            a different device. Entries are paired with blocks of `model_shard`
+            in order, component names are not used.
 
     """
-    for fv_name, flat_vecs in flat_vectors:
-        fv_idx = BlockComponentName.is_h(fv_name)
-        if fv_idx is not None and idx_offset != 0:
-            ms_name = BlockComponentName.h(fv_idx - idx_offset)
-        else:
-            ms_name = fv_name
-        component = model_shard.components.get(ms_name)
-        if component is None:
-            raise ValueError(
-                f"model_shard does not have component '{ms_name}', "
-                f"corresponding to flat vectors '{fv_name}'. Components:\n"
-                f"{list(model_shard.components.keys())}"
-            )
-        AccessWeightsGradients(component).set_weights(flat_vecs)
+    num_entries = len(flat_vectors)
+    if len(model_shard) < num_entries:
+        raise ValueError(
+            f"len(model_shard) = {len(model_shard)}, must be >= "
+            f"len(flat_vectors) = {num_entries}"
+        )
+    for (_, flat_vecs), block in zip(
+        flat_vectors,
+        model_shard._get_layer_blocks()[:num_entries],
+    ):
+        AccessWeightsGradients(block).set_weights(flat_vecs)
 
 
 def _transfer_requires_grad(model_from: torch.nn.Module, model_to: torch.nn.Module):

@@ -580,7 +580,6 @@ class ShardedSingleTokenFastInferenceDriver:
         set_model_shard_from_flat_vectors(
             model_shard=self._model_shard,
             flat_vectors=self._flat_vectors[start:end],
-            idx_offset=first_layer_idx,
         )
         # Forward on this shard
         kv_len = self._current_kv_len
@@ -732,7 +731,6 @@ class ShardedSingleTokenFastInferenceDriver:
         set_model_shard_from_flat_vectors(
             model_shard=self._model_shard,
             flat_vectors=self._flat_vectors[start:end],
-            idx_offset=first_layer_idx,
         )
         model_shard = GPTShardCellBlock(
             self._model_shard,
