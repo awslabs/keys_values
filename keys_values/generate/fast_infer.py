@@ -15,7 +15,6 @@ from functools import partial
 from typing import Optional, Tuple, List, Dict
 
 import torch
-import torch.nn.functional as F
 
 from keys_values.attention.attention_utils import (
     range_from_input_pos,
@@ -191,6 +190,15 @@ class SingleTokenInferenceKVCache(KVCache):
     def _check_is_initialized(self):
         if self._orig_keys is None:
             raise IndexError("Call 'initialize' first")
+
+    def release_buffers(self):
+        """
+        Drops the references to the keys and values buffers passed to the
+        most recent :meth:`initialize` call. They keep these buffers alive
+        after the forward pass they were passed for.
+        """
+        self._orig_keys = None
+        self._orig_values = None
 
     @property
     def batch_size(self) -> Optional[int]:
@@ -609,20 +617,36 @@ class SingleTokenFastInferenceDriver:
             )
             self.model.assign_kv_caches(self._orig_kv_caches)  # Restore
 
+    def _release_replica(self):
+        """
+        Drops all references to the replica buffers: ours, and those which
+        the caches of the inference graphs keep from their most recent call.
+        """
+        self._keys_buffers = None
+        self._values_buffers = None
+        for caches in self._kv_caches.values():
+            for cache in caches:
+                cache.release_buffers()
+
     def _copy_from_caches(self):
         kv_len = self._current_kv_len
         assert kv_len is not None  # Sanity check
         kv_caches = self._orig_kv_caches
         tp_parts = []
-        k_parts = []
-        v_parts = []
         # `diff > 0`: Needs padding
         input_pos = kv_caches[0].input_pos
         self._current_length = min(input_pos, self.cache_length)
         diff = kv_len - self._current_length
         assert diff >= 0  # Sanity check
         i_kwargs = None
-        for cache in kv_caches:
+        # The replica is as large as the KV cache buffers of all layers, so
+        # there must not be two of them at any time. If the buffers we have
+        # are of the right size (the normal case: `kv_len` did not change),
+        # they are overwritten in place. Otherwise, they are released before
+        # new ones are allocated.
+        keys_buffers = self._keys_buffers
+        values_buffers = self._values_buffers
+        for layer_idx, cache in enumerate(kv_caches):
             _tp = cache.token_positions()
             if i_kwargs is None:
                 i_kwargs = dict(dtype=_tp.dtype, device=_tp.device)
@@ -647,22 +671,42 @@ class SingleTokenFastInferenceDriver:
             k_and_v = cache.get_keys_values()
             _k = k_and_v.keys()
             _v = k_and_v.values()
+            length = _k.shape[2]
+            assert length + diff == kv_len, (_k.shape, diff, kv_len)
+            assert _v.shape[2] == length, (_v.shape, length)
+            if layer_idx == 0:
+                shape = (len(kv_caches),) + _k.shape[:2] + (kv_len,)
+                k_shape = shape + _k.shape[3:]
+                v_shape = shape + _v.shape[3:]
+                reuse = (
+                    keys_buffers is not None
+                    and keys_buffers.shape == k_shape
+                    and values_buffers.shape == v_shape
+                    and keys_buffers.dtype == _k.dtype
+                    and keys_buffers.device == _k.device
+                )
+                if not reuse:
+                    keys_buffers = None
+                    values_buffers = None
+                    self._release_replica()
+                    keys_buffers = torch.empty(
+                        k_shape, dtype=_k.dtype, device=_k.device
+                    )
+                    values_buffers = torch.empty(
+                        v_shape, dtype=_v.dtype, device=_v.device
+                    )
+            # Copying captures the data of this layer now. This matters,
+            # because `DequantizedKVCacheBuffers.k_buff` is shared across
+            # layers: the next iteration overwrites it.
+            keys_buffers[layer_idx, :, :, :length].copy_(_k)
+            values_buffers[layer_idx, :, :, :length].copy_(_v)
             if diff > 0:
-                _k = F.pad(_k, (0, 0, 0, diff), "constant", torch.nan)
-                _v = F.pad(_v, (0, 0, 0, diff), "constant", 0.0)
-            else:
-                # DequantizedKVCacheBuffers.k_buff is shared across layers;
-                # the next iteration will overwrite it. Clone to capture the
-                # current layer's data before that happens.
-                _k = _k.clone()
-                _v = _v.clone()
-            assert _k.shape[2] == kv_len, (_k.shape, kv_len)
-            assert _v.shape[2] == kv_len, (_v.shape, kv_len)
-            k_parts.append(_k.unsqueeze(0))
-            v_parts.append(_v.unsqueeze(0))
+                # Padding: NaN for keys, see :class:`SingleTokenInferenceKVCache`
+                keys_buffers[layer_idx, :, :, length:].fill_(torch.nan)
+                values_buffers[layer_idx, :, :, length:].zero_()
+        self._keys_buffers = keys_buffers
+        self._values_buffers = values_buffers
         self._token_positions = torch.cat(tp_parts, dim=0)
-        self._keys_buffers = torch.cat(k_parts, dim=0)
-        self._values_buffers = torch.cat(v_parts, dim=0)
         if self._input_pos is None:
             self._input_pos = torch.zeros((1,), **i_kwargs)
         self._input_pos[0] = input_pos

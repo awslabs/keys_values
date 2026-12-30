@@ -606,6 +606,62 @@ def test_chunk_ends_when_h2o_cache_with_grace_period_fills(
     assert fast_tokens.equal(default_tokens)
 
 
+def _storage(x: torch.Tensor) -> int:
+    return x.untyped_storage().data_ptr()
+
+
+def test_replica_is_overwritten_in_place_and_released_when_resized():
+    """
+    The replica of the KV cache buffers is as large as the caches, so a
+    second one must not be allocated while the first is alive:
+
+    - Chunk updates which do not change the buffer length overwrite the
+      replica in place.
+    - When the buffer length changes, nothing refers to the old replica
+      anymore. In particular, the caches of the inference graph for the old
+      length do not (they keep the buffers of their most recent call).
+    """
+    vocab_size, chunk_size, prompt_size, batch_size = 32, 2, 5, 2
+    kv_lens = [8, 12]
+    lc_model = _inference_model(
+        gpt_model=_gpt(7, vocab_size),
+        max_seq_length=64,
+        cache_name="h2o-default",
+        batch_size=batch_size,
+        chunk_size=chunk_size,
+        cache_length=kv_lens[-1],
+        cache_kwargs=dict(grace_period=2),
+    )
+    inference = FastSingleTokenInference(lc_model, chunk_size, kv_lens=kv_lens)
+    driver = inference._driver
+    prompt = _prompt(42, prompt_size, vocab_size)
+    prompts = prompt.unsqueeze(0).expand(batch_size, -1).contiguous()
+    with torch.no_grad():
+        logits = inference.process_prompt(prompts)
+        storages = dict()  # kv_len -> storages of the keys replica seen
+        for _ in range(16):
+            tokens = logits[:, -1].argmax(-1, keepdim=True)
+            logits = inference.inference_for_token(tokens)
+            kv_len = driver._current_kv_len
+            assert driver._keys_buffers.shape[3] == kv_len
+            storages.setdefault(kv_len, set()).add(_storage(driver._keys_buffers))
+            for other_len, caches in driver._kv_caches.items():
+                for cache in caches:
+                    if other_len == kv_len:
+                        assert _storage(cache._orig_keys) == _storage(
+                            driver._keys_buffers
+                        )
+                    else:
+                        assert cache._orig_keys is None
+                        assert cache._orig_values is None
+    # Both buffer lengths were used, each with several chunk updates
+    assert sorted(storages.keys()) == kv_lens
+    assert driver.num_hits[kv_lens[0]] > chunk_size
+    assert driver.num_hits[kv_lens[1]] > 2 * chunk_size
+    # One replica per buffer length: overwritten in place by chunk updates
+    assert all(len(v) == 1 for v in storages.values()), storages
+
+
 def _fast_inference_with_flex_args(
     batch_size: int,
     chunk_size: int,
