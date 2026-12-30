@@ -319,6 +319,7 @@ def single_token_forward(
     config = model.config
     assert config.n_layer == n_layer
     model.set_max_seq_length(max_seq_length)
+
     # Ensure that `scale_factor` is a vector of the same dtype as the arguments.
     # Otherwise, this leads to bugs downstream
     scale_factor = torch.zeros((1,), dtype=keys.dtype, device=keys.device)
@@ -338,8 +339,10 @@ def single_token_forward(
             scale_factor=scale_factor,
             outputs=outputs,
         )
+
     # Run forward pass
     logits = model(token_idx)
+
     # Collect return arguments: One entry per layer
     if len(outputs) != n_layer:
         raise IndexError(

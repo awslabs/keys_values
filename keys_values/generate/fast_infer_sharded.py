@@ -12,24 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import partial
-from typing import Optional, Tuple, List, Dict, Iterable, Any
+from typing import Optional, Tuple, List, Dict, Any
 
 import torch
 import torch.nn.functional as F
 
-from keys_values.attention.base import MultiHeadSelfAttention
 from keys_values.attention.sdpa_compile import (
     sdpa_for_flex_attention,
     sdpa_for_eager_attention,
 )
 from keys_values.attention.flex_attention import transform_len
-from keys_values.config import Config
 from keys_values.distributed.clone_model import (
     create_model_shard_from_flat_vectors,
     get_flat_vectors_from_model,
+    set_model_shard_from_flat_vectors,
 )
 from keys_values.distributed.model_factory import GPTShardCellBlock
-from keys_values.distributed.module_wrapper import FlatVectors
 from keys_values.generate.fast_infer import (
     SingleTokenInferenceKVCache,
     update_keys_values,
@@ -59,11 +57,7 @@ def single_token_forward_for_shard(
     next_positions: torch.Tensor,
     input_pos: torch.Tensor,
     max_seq_length: torch.Tensor,
-    weights_as_flat_vectors: Iterable[Tuple[str, FlatVectors]],
-    config: Config,
-    is_lora: bool,
-    kv_caches: List[SingleTokenInferenceKVCache],
-    mha: MultiHeadSelfAttention,
+    model_shard: GPTShardCellBlock,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Expression to be compiled in :class:`ShardedSingleTokenFastInferenceDriver`.
@@ -86,32 +80,20 @@ def single_token_forward_for_shard(
             `(n_blocks, batch_size, n_query_groups, num)`
         input_pos: Current input position as tensor, `(1,)`
         max_seq_length: Max sequence length as tensor, `(1,)`
-        weights_as_flat_vectors: Weights for components of model shard as
-            flat vectors, see also :func:`get_flat_vectors_from_model`. These
-            are inputs to the compiled graph
-        config: Config for the model shard
-        is_lora: Whether model is LoRA or not
-        kv_caches: KV caches to be used in blocks of model shard
-        mha: Needed to create model shard. However, `kv_caches` use their own
-            SDPA, so `mha` is not really used.
+        model_shard: Model shard to be used, whose KV caches are all
+            :class:`SingleTokenInferenceKVCache` objects
 
     Returns:
          `outputs, new_key, new_value, new_token_positions`
 
     """
-    n_blocks = keys.shape[0]
-    assert len(kv_caches) == n_blocks
-
-    # Create model shard from flat vector weights
-    model_shard = create_model_shard_from_flat_vectors(
-        config=config,
-        is_lora=is_lora,
-        flat_vectors=weights_as_flat_vectors,
-        mha=mha,
-        whole_model=False,
+    assert (
+        keys.ndim == 5
+        and values.ndim == 5
+        and token_positions.ndim == 4
+        and next_positions.ndim == 4
     )
-    model_shard.assign_kv_caches(kv_caches)
-    model_shard = GPTShardCellBlock(model_shard)
+    n_blocks = keys.shape[0]
     assert model_shard.num_layers == n_blocks
     model_shard.set_max_seq_length(max_seq_length)
 
@@ -150,16 +132,6 @@ def single_token_forward_for_shard(
     return outputs, new_key, new_value, new_token_positions
 
 
-def move_to_device(
-    flat_vectors: List[Tuple[str, FlatVectors]],
-    device: torch.device,
-) -> List[Tuple[str, FlatVectors]]:
-    return [
-        (name, {k: v.to(device) for k, v in flat_vecs.items()})
-        for name, flat_vecs in flat_vectors
-    ]
-
-
 class ShardedSingleTokenFastInferenceDriver:
     """
     Sharded version of :class:`SingleTokenFastInferenceDriver`. Inference for
@@ -183,9 +155,9 @@ class ShardedSingleTokenFastInferenceDriver:
 
     :meth:`forward` works as follows:
     - Map `token_idx` to input embeddings on GPU -> `embeddings`.
+    - Create model shard with weights on `gpu_device`.
     - Loop over shards:
-      - Create model shard on `gpu_device`, copying relevant weights from
-        `model` (on CPU).
+      - Copy relevant weights from `model` (on CPU) to model shard
       - Copy KV buffers from CPU, using checkpointing logic.
       - Run forward on shard, using a compiled graph based on
         :func:`single_token_forward_for_shard`. Output replaces `embeddings`.
@@ -261,15 +233,19 @@ class ShardedSingleTokenFastInferenceDriver:
         self._check_init_args()
         self._kv_lens = check_and_modify_kv_lens(kv_lens, self.cache_length)
         self._orig_kv_caches = model.get_kv_caches()
-        # `_sdpa`, `_kv_caches`, `_inference_graph` are created with the first
-        # :meth:`initialize` call.
+        # `_sdpa`, `_kv_caches`, `_inference_graph`, `_model_shard` are created
+        # with the first :meth:`initialize` call.
         # `_sdpa`, `_kv_caches` are dictionaries, mapping `kv_len` to variants.
         # `_inference_graph` is a dictionary, mapping `(kv_len, n_blocks)` to
         # variants, where `n_blocks` is the number of blocks of a shard (either
         # 1 or 2 different values).
+        # `_model_shard` is a model shard on the device, whose weights are set
+        # according to the different shards. This single object is used for all
+        # shards in sequence
         self._sdpa = dict()
         self._kv_caches = dict()
         self._inference_graph = dict()
+        self._model_shard = None
         self.num_hits: Dict[Tuple[int, int], int] = dict()
 
     @staticmethod
@@ -390,18 +366,24 @@ class ShardedSingleTokenFastInferenceDriver:
             self._create_sdpa_and_caches(dtype=dtype, device=device)
             torch._dynamo.reset()
             torch.compiler.reset()
-            for n_blocks in n_blocks_lst:
-                self._inference_graph[(kv_len, n_blocks)] = torch.compile(
-                    partial(
-                        single_token_forward_for_shard,
-                        config=self.config,
-                        is_lora=self.is_lora,
-                        kv_caches=self._kv_caches[kv_len][:n_blocks],
-                        mha=self.model.mha,
-                    ),
-                    fullgraph=True,
-                    dynamic=False,
-                )
+            with torch.no_grad():
+                for n_blocks in n_blocks_lst:
+                    # Note: This assignment of caches to `model` is not sufficient,
+                    # since the graph is really only compiled upon first usage. See
+                    # :meth:`forward`.
+                    model_shard = GPTShardCellBlock(
+                        self._model_shard,
+                        num_layers=n_blocks,
+                    )
+                    model_shard.assign_kv_caches(self._kv_caches[kv_len][:n_blocks])
+                    self._inference_graph[(kv_len, n_blocks)] = torch.compile(
+                        partial(
+                            single_token_forward_for_shard,
+                            model_shard=model_shard,
+                        ),
+                        fullgraph=True,
+                        dynamic=False,
+                    )
 
     def _copy_from_caches(self):
         kv_len = self._current_kv_len
@@ -539,6 +521,20 @@ class ShardedSingleTokenFastInferenceDriver:
             )
             assert cache.device is not None
             assert cache.dtype is not None
+
+        # Copy model weights to flat vectors, and create model shard object
+        # on the device. The latter object is kept on the device and re-used
+        # for all update and forward calls over all shards.
+        self._flat_vectors_from_model()
+        with torch.device(self.gpu_device):
+            n_blocks = self._shard_sizes[0]
+            self._model_shard = create_model_shard_from_flat_vectors(
+                config=self.config,
+                is_lora=self.is_lora,
+                flat_vectors=self._flat_vectors[:n_blocks],
+                mha=self.model.mha,
+                whole_model=False,
+            )
         # Compile graph if not yet done before, or if batch size has changed.
         # This is also where `self.batch_size` is updated if it changed, or if
         # it is still `None`.
@@ -547,7 +543,6 @@ class ShardedSingleTokenFastInferenceDriver:
         # Copy buffers/indexes from current caches and set `next_positions`
         self._copy_from_caches()
         self._set_next_positions()
-        self._flat_vectors_from_model()
         self._pos_in_chunk = 0
 
     def _forward_single_shard(
@@ -569,7 +564,7 @@ class ShardedSingleTokenFastInferenceDriver:
           back to CPU
 
         """
-        # Copy buffers and flat vectors from CPU
+        # Copy buffers from CPU
         start = first_layer_idx
         end = first_layer_idx + n_blocks
         keys_buffers = self._keys_buffers[start:end].to(device=self.gpu_device)
@@ -581,6 +576,12 @@ class ShardedSingleTokenFastInferenceDriver:
         assert next_positions.ndim == 4, next_positions.shape
         assert self._input_pos.ndim == 1 and self._input_pos.numel() == 1, self._input_pos.shape
         assert token_idx.ndim == 2, token_idx.shape
+        # Set weights in model shard from flat vectors on CPU
+        set_model_shard_from_flat_vectors(
+            model_shard=self._model_shard,
+            flat_vectors=self._flat_vectors[start:end],
+            idx_offset=first_layer_idx,
+        )
         # Forward on this shard
         kv_len = self._current_kv_len
         with torch.no_grad():
@@ -595,7 +596,6 @@ class ShardedSingleTokenFastInferenceDriver:
                 next_positions=next_positions,
                 input_pos=self._input_pos.to(device=self.gpu_device),
                 max_seq_length=self._max_seq_length.to(device=self.gpu_device),
-                weights_as_flat_vectors=self._flat_vectors[start:end],
             )
         self.num_hits[(kv_len, n_blocks)] = self.num_hits.get((kv_len, n_blocks), 0) + 1
         # Update buffers in-place.
@@ -654,6 +654,13 @@ class ShardedSingleTokenFastInferenceDriver:
             embeddings = model_wte.transformer.wte(token_idx)
             del model_wte
 
+            # Assign KV caches to blocks of model shard
+            model_shard = GPTShardCellBlock(
+                self._model_shard,
+                num_layers=self._shard_sizes[0],
+            )
+            kv_len = self._current_kv_len
+            model_shard.assign_kv_caches(self._kv_caches[kv_len])
             # Loop over shards
             first_layer_idx = 0
             for n_blocks in self._shard_sizes:
@@ -679,6 +686,7 @@ class ShardedSingleTokenFastInferenceDriver:
             logits = model_lm_head.lm_head(embeddings)
             del embeddings
             del model_lm_head
+            model_shard.clear_kv_caches()
 
         self._input_pos[0] += 1
         self._pos_in_chunk += 1
@@ -719,23 +727,27 @@ class ShardedSingleTokenFastInferenceDriver:
         """
         start = first_layer_idx
         end = first_layer_idx + n_blocks
-        model_shard = create_model_shard_from_flat_vectors(
-            config=self.config,
-            is_lora=self.is_lora,
+        # We use the same model shard object as in :meth:`forward`, but we
+        # assign different KV caches, namely clones of `_orig_kv_caches`
+        set_model_shard_from_flat_vectors(
+            model_shard=self._model_shard,
             flat_vectors=self._flat_vectors[start:end],
-            mha=self.model.mha,
-            whole_model=False,
+            idx_offset=first_layer_idx,
         )
-        # Clone relevant KV caches on the device, assign to model shard
+        model_shard = GPTShardCellBlock(
+            self._model_shard,
+            num_layers=n_blocks,
+        )
         kv_caches_on_device = [
             cache.clone(device=self.gpu_device, **clone_kwargs)
             for cache in self._orig_kv_caches[start:end]
         ]
         model_shard.assign_kv_caches(kv_caches_on_device)
-        outputs = GPTShardCellBlock(model_shard).forward(inputs, token_idx)
+        outputs = model_shard.forward(inputs, token_idx)
         # Restore original caches from caches on device
         for cpu_cache, gpu_cache in zip(self._orig_kv_caches, kv_caches_on_device):
             cpu_cache.restore_from(gpu_cache)
+        model_shard.clear_kv_caches()
         return outputs
 
     def update(self, token_idx: torch.Tensor):
@@ -830,6 +842,7 @@ class ShardedSingleTokenFastInferenceDriver:
         self._sdpa = dict()
         self._kv_caches = dict()
         self._inference_graph = dict()
+        self._model_shard = None
 
 
 class ShardedFastSingleTokenInference(SingleTokenLongContextInference):

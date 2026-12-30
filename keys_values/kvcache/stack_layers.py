@@ -57,7 +57,7 @@ class CellBlocks:
         for block_idx, cache in self.get_kv_caches():
             self._check_kv_cache(cache, block_idx, batch_size, chunk_len)
         # Loop over blocks
-        for block_idx, block, block_kwargs in self.blocks_with_kwargs():
+        for _, block, block_kwargs in self.blocks_with_kwargs():
             x = block(x, token_idx=idx, **block_kwargs, **forward_kwargs)
 
         return x

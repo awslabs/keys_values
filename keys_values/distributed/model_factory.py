@@ -317,11 +317,11 @@ class GPTLoRAWrapper(GPTLoRA):
 
 class GPTShardOfBlocks(GPTFull):
     """
-        Represents a shard of a model of type :class:`keys_values.model.GPT` or
-        :class:`keys_values.lora.GPT`. Different to :class:`GPTFullWrapper` or
-        :class:`GPTLoRAWrapper`, not all model components are present. Objects of
-        this class cannot be used in the normal way, but only with methods of
-        :class:`keys_values.kvcache.gradient.accumulate.GradientAccumulator`.
+    Represents a shard of a model of type :class:`keys_values.model.GPT` or
+    :class:`keys_values.lora.GPT`. Different to :class:`GPTFullWrapper` or
+    :class:`GPTLoRAWrapper`, not all model components are present. Objects of
+    this class cannot be used in the normal way, but only with methods of
+    :class:`keys_values.kvcache.gradient.accumulate.GradientAccumulator`.
     `
     """
 
@@ -447,13 +447,30 @@ class GPTShardCellBlock(CellBlocks):
     :class:`keys_values.kvcache.stack_layers.CellBlocks`, to be used with
     :class:`keys_values.kvcache.gradient.accumulate.GradientAccumulator`.
 
+    If `num_layers` is given, it can be less than
+    `len(self._shard.transformer.h)`, in which case only the first `num_layers`
+    blocks are used here.
+
     """
 
-    def __init__(self, shard: GPTShardOfBlocks):
+    def __init__(
+        self,
+        shard: GPTShardOfBlocks,
+        num_layers: Optional[int] = None,
+    ):
         super().__init__(shard.config)
         if shard.first_layer_idx is None:
             raise ValueError("shard must be stack of layers")
         self._shard = shard
+        _num_layers = len(shard.transformer.h)
+        if num_layers is not None:
+            if not(1 <= num_layers <= _num_layers):
+                raise ValueError(
+                    f"num_layers = {num_layers}, must be between 1 and {_num_layers}"
+                )
+        else:
+            num_layers = _num_layers
+        self._num_layers = num_layers
 
     @property
     def max_seq_length(self) -> torch.Tensor:
@@ -467,7 +484,7 @@ class GPTShardCellBlock(CellBlocks):
         fli = self.first_layer_idx
         return zip(
             range(fli, fli + self.num_layers),
-            self._shard.transformer.h,
+            self._shard.transformer.h[:self.num_layers],
             [block_kwargs] * self.num_layers,
         )
 
@@ -477,7 +494,7 @@ class GPTShardCellBlock(CellBlocks):
 
     @property
     def num_layers(self) -> int:
-        return len(self._shard.transformer.h)
+        return self._num_layers
 
     @property
     def mha(self) -> MultiHeadSelfAttention:
