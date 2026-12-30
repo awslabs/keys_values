@@ -454,6 +454,8 @@ class SingleTokenFastInferenceDriver:
         self.batch_size = None
         self._next_positions = None
         self._pos_in_chunk = None
+        # Number of tokens of the current chunk, see `_set_next_positions`
+        self._num_in_chunk = None
         self._keys_buffers = None
         self._values_buffers = None
         self._token_positions = None
@@ -675,7 +677,8 @@ class SingleTokenFastInferenceDriver:
         """
         kv_len = self._current_kv_len
         assert kv_len is not None  # Sanity check
-        # Must not extend beyond buffer length:
+        # Must not extend beyond buffer length: If the buffer is not full,
+        # the chunk ends once it is
         num = self.chunk_size
         if self._current_length < kv_len:
             num = min(num, kv_len - self._current_length)
@@ -689,6 +692,10 @@ class SingleTokenFastInferenceDriver:
                 f"next_positions: Shapes must be the same for all layers, but: {shapes}"
             )
         self._next_positions = torch.cat(parts, dim=0)
+        # `next_positions_ext` can return more than `num` positions (H2O with
+        # a grace period appends the grace positions), or fewer. Only the
+        # first `num` are write positions for the tokens of the chunk.
+        self._num_in_chunk = min(num, self._next_positions.shape[-1])
 
     def initialize(self, recreate_graph: bool = False):
         """
@@ -792,12 +799,13 @@ class SingleTokenFastInferenceDriver:
         assert self._token_positions is not None
         kv_len = self._current_kv_len
         assert kv_len is not None  # Sanity check
-        result = self.chunk_size - self._pos_in_chunk
-        if self._current_length < kv_len:
-            result = min(result, kv_len - self._current_length)
-        # Cap by number of pre-computed positions remaining
-        result = min(result, self._next_positions.shape[-1] - self._pos_in_chunk)
-        return result
+        # The length of the chunk is fixed when it starts. It must not be
+        # recomputed from `_current_length` here: once the buffer is full,
+        # the cap `kv_len - _current_length` would no longer apply, and the
+        # chunk would run on beyond the buffer becoming full. The update
+        # after the chunk would then pass more tokens to the KV caches than
+        # they have free slots.
+        return self._num_in_chunk - self._pos_in_chunk
 
     def update(self, token_idx: torch.Tensor):
         """
