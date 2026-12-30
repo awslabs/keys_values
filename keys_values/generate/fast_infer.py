@@ -271,6 +271,9 @@ class SingleTokenInferenceKVCache(KVCache):
     ) -> None:
         pass
 
+    def max_forward_length(self) -> int:
+        return self._cache_length
+
 
 def single_token_forward(
     token_idx: torch.Tensor,
