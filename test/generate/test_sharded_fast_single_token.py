@@ -96,7 +96,7 @@ def test_fast_matches_sharded_fast(cache_name):
         *[
             _run_generation(
                 inference,
-                prompt,
+                prompt.to(device=inference.device),
                 batch_size,
                 num_tokens,
                 sample_kwargs,

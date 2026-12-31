@@ -692,7 +692,7 @@ class ShardedSingleTokenFastInferenceDriver:
         self._pos_in_chunk += 1
         if self._current_length < self.cache_length:
             self._current_length += 1
-        return logits.to(device=token_idx.device)
+        return logits
 
     @property
     def num_tokens_left_in_chunk(self) -> int:
@@ -892,6 +892,10 @@ class ShardedFastSingleTokenInference(SingleTokenLongContextInference):
     @property
     def model(self) -> LongContextInferenceModel:
         return self._model
+
+    @property
+    def device(self) -> torch.device:
+        return self._driver.gpu_device
 
     @property
     def num_hits(self) -> Dict[Tuple[int, int], int]:

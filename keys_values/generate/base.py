@@ -400,12 +400,12 @@ def _batched_generate_impl(
     stopped_mask = torch.tensor(
         has_stopped,
         dtype=torch.bool,
-        device=logits_final_position.device,
+        device=inference.device,
     )
     ignore_ind_vec = torch.tensor(
         ignore_index,
         dtype=torch.int64 if is_logits else prompts.dtype,
-        device=logits_final_position.device,
+        device=inference.device,
     )
 
     # Generation loop: One token per iteration
