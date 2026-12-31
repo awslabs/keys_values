@@ -57,6 +57,7 @@ def batched_sample(
     kwargs: Union[dict, list[dict]],
 ) -> torch.Tensor:
     # Unbind the logits stack into a list of logits.
+    print(f"logits_stack {logits_stack.device}")  # DEBUG
     logits = [logits_stack] if logits_stack.ndim == 1 else logits_stack.unbind(0)
     logits = [l.unsqueeze(0) for l in logits]
     _kwargs = kwargs if isinstance(kwargs, list) else [kwargs] * len(logits)
@@ -419,6 +420,7 @@ def _batched_generate_impl(
         else:
             logits_stack = inference.inference_for_token(tokens)
         tokens = batched_sample(logits_stack, kwargs=sample_args)
+        print(f"tokens {tokens.device}")  # DEBUG
         int_tokens = [token.item() for token in tokens]
 
         if return_logprobs:
