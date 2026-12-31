@@ -14,8 +14,6 @@
 import pytest
 import torch
 
-from litgpt.utils import _RunIf
-
 from keys_values.generate.fast_infer import FastSingleTokenInference
 from keys_values.generate.fast_infer_sharded import ShardedFastSingleTokenInference
 from keys_values.generate.test_utils import (
@@ -24,19 +22,21 @@ from keys_values.generate.test_utils import (
     _prompt,
     _run_generation,
 )
+from keys_values.kvcache.test_utils import product_with_devices
 
 
-@_RunIf(min_cuda_gpus=1)
 @pytest.mark.parametrize(
-    "cache_name",
-    [
-        "lastrec-default",
-        "h2o-default",
-        "lastrec-torch-quantized8",
-        "h2o-torch-quantized8",
-    ][:1],  # DEBUG
+    *product_with_devices(
+        [
+            ("lastrec-default",),
+            ("h2o-default",),
+            ("lastrec-torch-quantized8",),
+            ("h2o-torch-quantized8",),
+        ],
+        "cache_name",
+    )
 )
-def test_fast_matches_sharded_fast(cache_name):
+def test_fast_matches_sharded_fast(device, cache_name):
     """
     For model with 4 layers: Compare fast single-token inference with sharded
     variants (2, 4 shards).
@@ -52,7 +52,7 @@ def test_fast_matches_sharded_fast(cache_name):
     max_seq_length = prompt_size + num_tokens
     cache_length = 8
     cpu_device = torch.device("cpu")
-    gpu_device = torch.device("cuda:0")
+    shard_device = device
 
     prompt = _prompt(prompt_seed, prompt_size, vocab_size)
     # top_k=1 gives deterministic sampling without depending on the random seed
@@ -63,7 +63,7 @@ def test_fast_matches_sharded_fast(cache_name):
     # - ShardedFastSingleTokenInference (2 shards)
     # - ShardedFastSingleTokenInference (4 shards)
     names = ["single", "sharded-2", "sharded-4"]
-    devices = [gpu_device] + [cpu_device] * 2
+    devices = [shard_device] + [cpu_device] * 2
     gpts = [_gpt(model_seed, vocab_size, device=d, n_layer=4) for d in devices]
     models = [
         _inference_model(
@@ -83,13 +83,13 @@ def test_fast_matches_sharded_fast(cache_name):
             models[1],
             chunk_size=chunk_size,
             num_shards=2,
-            gpu_device=gpu_device,
+            shard_device=shard_device,
         ),
         ShardedFastSingleTokenInference(
             models[1],
             chunk_size=chunk_size,
             num_shards=4,
-            gpu_device=gpu_device,
+            shard_device=shard_device,
         ),
     ]
     recorders, tokens = zip(
@@ -131,17 +131,18 @@ def test_fast_matches_sharded_fast(cache_name):
         )
 
 
-@_RunIf(min_cuda_gpus=1)
 @pytest.mark.parametrize(
-    "cache_name",
-    [
-        "lastrec-default",
-        "h2o-default",
-        "lastrec-torch-quantized8",
-        "h2o-torch-quantized8",
-    ],
+    *product_with_devices(
+        [
+            ("lastrec-default",),
+            ("h2o-default",),
+            ("lastrec-torch-quantized8",),
+            ("h2o-torch-quantized8",),
+        ],
+        "cache_name",
+    )
 )
-def test_fast_matches_sharded_fast_in_cat_mode(cache_name: str):
+def test_fast_matches_sharded_fast_in_cat_mode(device, cache_name):
     """
     Same as :func:`test_fast_matches_sharded_fast`, but
     `prompt_size < cache_length = kv_lens[-1]`, so several of the single token
@@ -161,7 +162,7 @@ def test_fast_matches_sharded_fast_in_cat_mode(cache_name: str):
     cache_length = kv_lens[-1]
     max_seq_length = prompt_size + num_tokens
     cpu_device = torch.device("cpu")
-    gpu_device = torch.device("cuda:0")
+    shard_device = device
 
     prompt = _prompt(prompt_seed, prompt_size, vocab_size)
     # top_k=1 gives deterministic sampling without depending on the random seed
@@ -172,7 +173,7 @@ def test_fast_matches_sharded_fast_in_cat_mode(cache_name: str):
     # - ShardedFastSingleTokenInference (2 shards)
     # - ShardedFastSingleTokenInference (4 shards)
     names = ["single", "sharded-2", "sharded-4"]
-    devices = [gpu_device] + [cpu_device] * 2
+    devices = [shard_device] + [cpu_device] * 2
     gpts = [_gpt(model_seed, vocab_size, device=d, n_layer=4) for d in devices]
     models = [
         _inference_model(
@@ -196,14 +197,14 @@ def test_fast_matches_sharded_fast_in_cat_mode(cache_name: str):
             models[1],
             chunk_size=chunk_size,
             num_shards=2,
-            gpu_device=gpu_device,
+            shard_device=shard_device,
             kv_lens=kv_lens,
         ),
         ShardedFastSingleTokenInference(
             models[1],
             chunk_size=chunk_size,
             num_shards=4,
-            gpu_device=gpu_device,
+            shard_device=shard_device,
             kv_lens=kv_lens,
         ),
     ]

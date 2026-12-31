@@ -319,7 +319,6 @@ def _run_generation(
     ``inference_for_token``), for a total of ``num_tokens`` entries.
     ``all_tokens`` has shape ``(batch_size, num_tokens)``.
     """
-    print(f"_run_generation: {type(inference)}, inference {inference.device}, prompt {prompt.device}")  # DEBUG
     recorder = _LogitsRecorder(inference)
     if batch_size == 1:
         prompts = prompt.unsqueeze(0)

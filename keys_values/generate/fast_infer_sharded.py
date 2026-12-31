@@ -162,7 +162,7 @@ class ShardedSingleTokenFastInferenceDriver:
 
     :meth:`forward` works as follows:
     - Map `token_idx` to input embeddings on GPU -> `embeddings`.
-    - Create model shard with weights on `gpu_device`.
+    - Create model shard with weights on `shard_device`.
     - Loop over shards:
       - Copy relevant weights from `model` (on CPU) to model shard
       - Copy KV buffers from CPU, using checkpointing logic.
@@ -207,20 +207,18 @@ class ShardedSingleTokenFastInferenceDriver:
         model: GPT,
         chunk_size: int,
         num_shards: int,
-        gpu_device: torch.device,
+        shard_device: torch.device,
         kv_lens: Optional[List[int]] = None,
         eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
     ):
         check_model_is_on_device(model, torch.device("cpu"), "model")
         if num_shards < 2:
             raise ValueError(f"num_shards = {num_shards}, must be >= 2")
-        if gpu_device.type != "cuda":
-            raise ValueError(f"gpu_device = {gpu_device}, must be GPU")
         self.model = model
         self.chunk_size = chunk_size
         self._eager_sdpa_tmp_array_limit_gb = eager_sdpa_tmp_array_limit_gb
         self.num_shards = num_shards
-        self.gpu_device = gpu_device
+        self.shard_device = shard_device
         self.config = model.config
         self._shard_sizes = self.shard_sizes(self.config.n_layer, num_shards)
         self.is_lora = isinstance(model, GPTLoRA)
@@ -504,7 +502,7 @@ class ShardedSingleTokenFastInferenceDriver:
 
     def _flat_vectors_and_model_shard(self):
         self._flat_vectors_from_model()
-        with torch.device(self.gpu_device):
+        with torch.device(self.shard_device):
             n_blocks = self._shard_sizes[0]
             self._model_shard = create_model_shard_from_flat_vectors(
                 config=self.config,
@@ -581,9 +579,9 @@ class ShardedSingleTokenFastInferenceDriver:
         # Copy buffers from CPU
         start = first_layer_idx
         end = first_layer_idx + n_blocks
-        keys_buffers = self._keys_buffers[start:end].to(device=self.gpu_device)
-        values_buffers = self._values_buffers[start:end].to(device=self.gpu_device)
-        token_positions = self._token_positions[start:end].to(device=self.gpu_device)
+        keys_buffers = self._keys_buffers[start:end].to(device=self.shard_device)
+        values_buffers = self._values_buffers[start:end].to(device=self.shard_device)
+        token_positions = self._token_positions[start:end].to(device=self.shard_device)
         next_positions = next_positions[start:end]
         assert keys_buffers.ndim == 5, keys_buffers.shape
         assert values_buffers.ndim == 5, values_buffers.shape
@@ -608,8 +606,8 @@ class ShardedSingleTokenFastInferenceDriver:
                 values=values_buffers,
                 token_positions=token_positions,
                 next_positions=next_positions,
-                input_pos=self._input_pos.to(device=self.gpu_device),
-                max_seq_length=self._max_seq_length.to(device=self.gpu_device),
+                input_pos=self._input_pos.to(device=self.shard_device),
+                max_seq_length=self._max_seq_length.to(device=self.shard_device),
             )
         self.num_hits[(kv_len, n_blocks)] = self.num_hits.get((kv_len, n_blocks), 0) + 1
         # Update buffers in-place.
@@ -652,11 +650,11 @@ class ShardedSingleTokenFastInferenceDriver:
         assert kv_len is not None  # Sanity check
         cp = self._pos_in_chunk
         next_positions = self._next_positions[:, :, :, cp : (cp + 1)].to(
-            device=self.gpu_device
+            device=self.shard_device
         )
 
-        token_idx = token_idx.to(device=self.gpu_device)
-        with torch.device(self.gpu_device):
+        token_idx = token_idx.to(device=self.shard_device)
+        with torch.device(self.shard_device):
             # Compute input embeddings
             model_wte = create_model_shard_from_flat_vectors(
                 config=self.config,
@@ -752,7 +750,7 @@ class ShardedSingleTokenFastInferenceDriver:
             num_layers=n_blocks,
         )
         kv_caches_on_device = [
-            cache.clone(device=self.gpu_device, **clone_kwargs)
+            cache.clone(device=self.shard_device, **clone_kwargs)
             for cache in self._orig_kv_caches[start:end]
         ]
         model_shard.assign_kv_caches(kv_caches_on_device)
@@ -784,7 +782,7 @@ class ShardedSingleTokenFastInferenceDriver:
             raise ValueError(
                 f"token_idx.shape = {token_idx.shape}: Must be 2D and first axis {self.batch_size}"
             )
-        with torch.device(self.gpu_device):
+        with torch.device(self.shard_device):
             # Compute input embeddings
             model_wte = create_model_shard_from_flat_vectors(
                 config=self.config,
@@ -814,7 +812,7 @@ class ShardedSingleTokenFastInferenceDriver:
                 ):
                     dequant_buffers.write_back()
                     clone_kwargs = dict(
-                        dequant_buffers=dequant_buffers.clone(device=self.gpu_device),
+                        dequant_buffers=dequant_buffers.clone(device=self.shard_device),
                     )
 
             # Loop over shards
@@ -972,7 +970,7 @@ class ShardedFastSingleTokenInference(SingleTokenLongContextInference):
         model: LongContextInferenceModel,
         chunk_size: int,
         num_shards: int,
-        gpu_device: torch.device,
+        shard_device: torch.device,
         kv_lens: Optional[List[int]] = None,
         recreate_graph: bool = False,
         eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
@@ -982,7 +980,7 @@ class ShardedFastSingleTokenInference(SingleTokenLongContextInference):
             model=model.gpt_model,
             chunk_size=chunk_size,
             num_shards=num_shards,
-            gpu_device=gpu_device,
+            shard_device=shard_device,
             kv_lens=kv_lens,
             eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
         )
@@ -995,7 +993,7 @@ class ShardedFastSingleTokenInference(SingleTokenLongContextInference):
 
     @property
     def device(self) -> torch.device:
-        return self._driver.gpu_device
+        return self._driver.shard_device
 
     @property
     def num_hits(self) -> Dict[Tuple[int, int], int]:
@@ -1039,7 +1037,7 @@ def create_single_token_inference(
     model: LongContextInferenceModel,
     chunk_size: Optional[int] = None,
     num_shards: Optional[int] = None,
-    gpu_device: Optional[torch.device] = None,
+    shard_device: Optional[torch.device] = None,
     kv_lens: Optional[List[int]] = None,
     recreate_graph: bool = False,
     eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
@@ -1059,7 +1057,7 @@ def create_single_token_inference(
         chunk_size: Chunk size to use. Only for fast single token inference
         num_shards: Number of shards to use (must be >= 2). Only for sharded
             fast single token inference
-        gpu_device: GPU device to run inference on. Only for sharded fast
+        shard_device: GPU device to run inference on. Only for sharded fast
             single token inference
         kv_lens: See :class:`FastSingleTokenInference`
         recreate_graph: See :class:`FastSingleTokenInference`
@@ -1079,13 +1077,13 @@ def create_single_token_inference(
                 eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
             )
         else:
-            if gpu_device is None:
-                raise ValueError("gpu_device must be given if num_shards is used")
+            if shard_device is None:
+                raise ValueError("shard_device must be given if num_shards is used")
             return ShardedFastSingleTokenInference(
                 model=model,
                 chunk_size=chunk_size,
                 num_shards=num_shards,
-                gpu_device=gpu_device,
+                shard_device=shard_device,
                 kv_lens=kv_lens,
                 recreate_graph=recreate_graph,
                 eager_sdpa_tmp_array_limit_gb=eager_sdpa_tmp_array_limit_gb,
