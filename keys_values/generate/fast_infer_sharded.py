@@ -513,7 +513,6 @@ class ShardedSingleTokenFastInferenceDriver:
                 mha=self.model.mha,
                 whole_model=False,
             )
-        self.batch_size = self._orig_kv_caches[0].batch_size
 
     def initialize(self, recreate_graph: bool = False):
         """
@@ -915,6 +914,8 @@ class ShardedSingleTokenFastInferenceDriver:
         # Extract model weights as flat vectors and create model shard on
         # the device
         self._flat_vectors_and_model_shard()
+        # ``batch_size`` is only set in :meth:`initialize` otherwise
+        self.batch_size = prompt.shape[0]
         # Need to replicate what is done in `LongContextInferenceModel.forward`,
         # with `mode="both"` and `targets=None`.
         lc_model._init_members_from_tokens(prompt, targets=None)
