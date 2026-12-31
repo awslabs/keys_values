@@ -42,10 +42,17 @@ from keys_values.kvcache.base import DefaultKVCache
 from keys_values.kvcache.basics import KVCacheWithBuffers
 from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
-from keys_values.long_context import LongContextInferenceModel
+from keys_values.long_context import (
+    LongContextInferenceModel,
+    get_chunks_for_cells,
+)
 from keys_values.lora import GPT as GPTLoRA
 from keys_values.model import GPT
-from keys_values.utils import index_to_3d, check_model_is_on_device
+from keys_values.utils import (
+    index_to_3d,
+    check_model_is_on_device,
+    wrap_tqdm_if_verbose,
+)
 
 
 def single_token_forward_for_shard(
@@ -167,14 +174,17 @@ class ShardedSingleTokenFastInferenceDriver:
     Usage (wrapped in :class:`ShardedFastSingleTokenInference`):
     - Pass GPT model (on CPU) and chunk size at construction. Graph compilations
       are delayed until the first :meth:`initialize` call.
-    - Call :meth:`initialize` once the prompt for a new sequence batch has
-      been processed and token generation is to be started.
-    - Call :meth:`forward` up to `chunk_size` times. This method can be
-      called as long as `num_tokens_left_in_chunk > 0`.
-    - Once `num_tokens_left_in_chunk == 0`, call :meth:`update` and pass
-      the tokens generated since the last recent :meth:`update` call. This
-      updates the original KV cache buffers and determines `next_positions`
-      for the next chunk.
+    - For each sequence batch:
+      - Call :meth:`process_prompt` to process the prompt. This must be done
+        here, because it needs to be sharded as well
+      - Call :meth:`initialize` once token generation is to be started. This
+        needs to come after :meth:`process_prompt`
+      - Call :meth:`forward` up to `chunk_size` times. This method can be
+        called as long as `num_tokens_left_in_chunk > 0`.
+      - Once `num_tokens_left_in_chunk == 0`, call :meth:`update` and pass
+        the tokens generated since the last recent :meth:`update` call. This
+        updates the original KV cache buffers and determines `next_positions`
+        for the next chunk.
 
     Restrictions:
     - Currently, all KV caches must have the same length
@@ -492,6 +502,18 @@ class ShardedSingleTokenFastInferenceDriver:
             )[0]
         )
 
+    def _flat_vectors_and_model_shard(self):
+        self._flat_vectors_from_model()
+        with torch.device(self.gpu_device):
+            n_blocks = self._shard_sizes[0]
+            self._model_shard = create_model_shard_from_flat_vectors(
+                config=self.config,
+                is_lora=self.is_lora,
+                flat_vectors=self._flat_vectors[:n_blocks],
+                mha=self.model.mha,
+                whole_model=False,
+            )
+
     def initialize(self, recreate_graph: bool = False):
         """
         This method initializes the object, in that current KV cache buffers
@@ -505,6 +527,11 @@ class ShardedSingleTokenFastInferenceDriver:
                 different lengths.
 
         """
+        if self._flat_vectors is None or self._model_shard is None:
+            raise IndexError(
+                "Flat vectors and model shard must be initialized before. "
+                "Call 'process_prompt' before calling 'initialize'."
+            )
         fst_cache = self._orig_kv_caches[0]
         batch_size = fst_cache.batch_size
         input_pos = fst_cache.input_pos
@@ -522,19 +549,6 @@ class ShardedSingleTokenFastInferenceDriver:
             assert cache.device is not None
             assert cache.dtype is not None
 
-        # Copy model weights to flat vectors, and create model shard object
-        # on the device. The latter object is kept on the device and re-used
-        # for all update and forward calls over all shards.
-        self._flat_vectors_from_model()
-        with torch.device(self.gpu_device):
-            n_blocks = self._shard_sizes[0]
-            self._model_shard = create_model_shard_from_flat_vectors(
-                config=self.config,
-                is_lora=self.is_lora,
-                flat_vectors=self._flat_vectors[:n_blocks],
-                mha=self.model.mha,
-                whole_model=False,
-            )
         # Compile graph if not yet done before, or if batch size has changed.
         # This is also where `self.batch_size` is updated if it changed, or if
         # it is still `None`.
@@ -749,27 +763,21 @@ class ShardedSingleTokenFastInferenceDriver:
         model_shard.clear_kv_caches()
         return outputs
 
-    def update(self, token_idx: torch.Tensor):
+    def _update_internal(
+        self,
+        token_idx: torch.Tensor,
+        do_logits: bool = False,
+    ) -> torch.Tensor:
         """
-        Runs forward pass `model.forward` with tokens `token_idx`. Afterwards,
-        `_next_positions` is updated from the KV caches. These indexes cover
-        the next `chunk_size` tokens. The default use case is to call this
-        method once `num_tokens_left_in_chunk == 0`, passing the `num_chunks`
-        tokens which have been sampled for the chunk. But this method can be
-        called also if `num_tokens_left_in_chunk > 0`, and `token_idx` can
-        have a length different from `chunk_size - num_tokens_left_in_chunk`.
-
-        Note: Importantly, this update of KV cache states is not the same as
-        what is obtained by single token updates done with each :meth:`forward`
-        call, for several reasons:
-        - The KV cache buffers may use quantization, whereas the replicas
-          updated in :meth:`forward` are exact
-        - More important: A sequence of `chunk_size` single token updates is
-          not the same as a single update with `chunk_size` tokens (i.e., what
-          is done here)
+        Does most of the work of :meth:`update`, but also of
+        :meth:`process_prompt` for one cell range.
 
         Args:
             token_idx: New token indices, `(batch_size, num)`
+            do_logits: If `True`, we compute logits after the final layer
+
+        Returns:
+            Output embeddings of final layer, or logits
 
         """
         if token_idx.ndim != 2 or token_idx.shape[0] != self.batch_size:
@@ -821,15 +829,51 @@ class ShardedSingleTokenFastInferenceDriver:
                 )
                 first_layer_idx += n_blocks
             assert first_layer_idx == self.config.n_layer  # Sanity check
-            # Note: The logits are not needed. The purpose of running the forward
-            # pass is to update the KV caches, and they are written back in
-            # :meth:`_update_single_shard` already.
 
-        # Copy new buffer/index contents from caches, set `next_positions`.
-        # If `kv_len` changes, a graph may have to be compiled.
-        prev_kv_len = self._current_kv_len
+            if do_logits:
+                model_lm_head = create_model_shard_from_flat_vectors(
+                    config=self.config,
+                    is_lora=self.is_lora,
+                    flat_vectors=self._flat_vecs_lm_head,
+                    mha=self.model.mha,
+                    whole_model=False,
+                )
+                embeddings = model_lm_head.transformer.ln_f(embeddings)
+                outputs = model_lm_head.lm_head(embeddings)
+            else:
+                outputs = embeddings
+
         input_pos = self._orig_kv_caches[0].input_pos
         self._current_kv_len = self._kv_len_for_input_pos(input_pos)
+        return outputs
+
+    def update(self, token_idx: torch.Tensor):
+        """
+        Runs forward pass `model.forward` with tokens `token_idx`. Afterwards,
+        `_next_positions` is updated from the KV caches. These indexes cover
+        the next `chunk_size` tokens. The default use case is to call this
+        method once `num_tokens_left_in_chunk == 0`, passing the `num_chunks`
+        tokens which have been sampled for the chunk. But this method can be
+        called also if `num_tokens_left_in_chunk > 0`, and `token_idx` can
+        have a length different from `chunk_size - num_tokens_left_in_chunk`.
+
+        Note: Importantly, this update of KV cache states is not the same as
+        what is obtained by single token updates done with each :meth:`forward`
+        call, for several reasons:
+        - The KV cache buffers may use quantization, whereas the replicas
+          updated in :meth:`forward` are exact
+        - More important: A sequence of `chunk_size` single token updates is
+          not the same as a single update with `chunk_size` tokens (i.e., what
+          is done here)
+
+        Args:
+            token_idx: New token indices, `(batch_size, num)`
+
+        """
+        prev_kv_len = self._current_kv_len
+        self._update_internal(token_idx, do_logits=False)
+        # Copy new buffer/index contents from caches, set `next_positions`.
+        # If `kv_len` changes, a graph may have to be compiled.
         if self._current_kv_len != prev_kv_len:
             self._compile_graph()
         self._copy_from_caches()
@@ -842,12 +886,61 @@ class ShardedSingleTokenFastInferenceDriver:
         self._kv_caches = dict()
         self._inference_graph = dict()
         self._model_shard = None
+        self._flat_vectors = None
+        self._flat_vecs_lm_head = None
+        self._flat_vecs_wte = None
+
+    def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
+        """
+        Processes a prompt `token_idx` in the same way as
+        ``self.model(token_idx, targets=None)``, but in the same sharded manner
+        as :meth:`forward`. The prompt is processed in cells, just like
+        ``self.model``.
+
+        Args:
+            prompt: Token indices, `(batch_size, seq_length)`
+
+        Returns:
+            Logits for the final token position, shape
+            `(batch_size, 1, config.padded_vocab_size)`
+
+        """
+        self.reset()
+        # Extract model weights as flat vectors and create model shard on
+        # the device
+        self._flat_vectors_and_model_shard()
+        # Need to replicate what is done in `LongContextInferenceModel.forward`,
+        # with `mode="both"` and `targets=None`.
+        self.model._init_members_from_tokens(prompt, targets=None)
+        self.model.gpt_model.reset()
+        for cache in self._orig_kv_caches:
+            cache.switch_replay_logging(False)
+        logits_final_position = None
+        chunks_for_cells = get_chunks_for_cells(
+            self.model.chunks_per_cell,
+            self.model.chunk_sizes,
+        )
+        # Loop over cells
+        for chunks_for_cell in wrap_tqdm_if_verbose(
+            chunks_for_cells, verbose=self.model.verbose,
+        ):
+            start, end = chunks_for_cell.input_range
+            is_final_cell = end == chunks_for_cells[-1].input_range[1]
+            token_idx = prompt[:, start:end]
+            outputs = self._update_internal(token_idx, do_logits=is_final_cell)
+            if is_final_cell:
+                logits_final_position = outputs[:, -1, :].detach()
+        return logits_final_position
 
 
 class ShardedFastSingleTokenInference(SingleTokenLongContextInference):
     """
     Wraps :class:`ShardedSingleTokenFastInferenceDriver`. The driver object is
-    created here.
+    created here. Both prompt processing and inference for token generation is
+    done by iterating over `num_shards` model shards. At any given time, only
+    the model weights and KV cache buffers for the blocks in the active shard
+    reside in device memory. Different to other cases, prompt processing is
+    done by the driver as well, and not directly by the model.
 
     If `kv_lens` is given, it must be increasing with positive integers
     `<= cache_length`. The final entry must be `cache_length` (if not, this
@@ -909,7 +1002,7 @@ class ShardedFastSingleTokenInference(SingleTokenLongContextInference):
         self._driver.reset()
 
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
-        logits = self._model(prompt, targets=None)
+        logits = self._driver.process_prompt(prompt)
         self._initialize_driver()
         return logits
 

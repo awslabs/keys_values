@@ -1071,7 +1071,7 @@ class LongContextInferenceModel(GPTAndHeadModel):
         with torch.no_grad():
             # Outermost loop over cells (group of chunks)
             for chunks_for_cell in wrap_tqdm_if_verbose(
-                chunks_for_cells, verbose=self.verbose
+                chunks_for_cells, verbose=self.verbose,
             ):
                 start, end = chunks_for_cell.input_range
                 is_final_cell = end == chunks_for_cells[-1].input_range[1]
