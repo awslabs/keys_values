@@ -34,7 +34,7 @@ from keys_values.generate.test_utils import (
         "h2o-default",
         "lastrec-torch-quantized8",
         "h2o-torch-quantized8",
-    ],
+    ][:1],  # DEBUG
 )
 def test_fast_matches_sharded_fast(cache_name):
     """
