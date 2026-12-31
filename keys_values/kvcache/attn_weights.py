@@ -1137,3 +1137,13 @@ class AttnWeightsKVCache(KVCacheWithBuffers, NextPositionsMixin):
             self.token_pos.copy_(cache_state.token_pos)
             self._next_positions = cache_state.next_positions
         self._replay_log = None
+
+    def restore_from(self, other: "KVCache") -> None:
+        _use_initial_rule = other._use_initial_rule
+        super().restore_from(other)
+        self._use_initial_rule = _use_initial_rule
+
+    def _post_process_clone(self, new_cache: "KVCacheWithBuffers", device):
+        _use_initial_rule = self._use_initial_rule
+        super()._post_process_clone(new_cache, device)
+        new_cache._use_initial_rule = _use_initial_rule

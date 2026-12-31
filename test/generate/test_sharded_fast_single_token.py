@@ -109,7 +109,7 @@ def test_fast_matches_sharded_fast(device, cache_name):
     logit_lens = [len(r.logits) for r in recorders]
     assert all(l == logit_lens[0] for l in logit_lens[1:]), logit_lens
 
-    # Logits must match at every generation step
+    # Logits must match at every generation step.
     name0 = names[0]
     for step, logit_tuple in enumerate(zip(*[r.logits for r in recorders])):
         assert len(logit_tuple) == 3
@@ -232,7 +232,7 @@ def test_fast_matches_sharded_fast_in_cat_mode(device, cache_name):
     logit_lens = [len(r.logits) for r in recorders]
     assert all(l == logit_lens[0] for l in logit_lens[1:]), logit_lens
 
-    # Logits must match at every generation step
+    # Logits must match at every generation step.
     name0 = names[0]
     for step, logit_tuple in enumerate(zip(*[r.logits for r in recorders])):
         assert len(logit_tuple) == 3

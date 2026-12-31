@@ -440,6 +440,9 @@ class KVCacheWithBuffers(DefaultKVCache):
         self.kv_buffers.restore_from(other.kv_buffers)
         other_state = other.get_state()
         other_state.device = self.kv_buffers.device
+        # Sync _device before switch_buffers so the compatibility check passes
+        # when restoring into an uninitialized cache (self._device=None).
+        self._device = other_state.device
         self.switch_buffers(self.kv_buffers, other_state)
 
     def _post_process_clone(

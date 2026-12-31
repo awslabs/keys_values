@@ -662,6 +662,7 @@ class DefaultKVCacheBuffers(KVCacheBuffers):
         if self.buffers_are_allocated:
             result.k.copy_(self.k)
             result.v.copy_(self.v)
+        result.batch_size = self.batch_size
         result.current_length = self.current_length
         return result
 
@@ -673,4 +674,5 @@ class DefaultKVCacheBuffers(KVCacheBuffers):
             self._allocate_buffers(device=other.device, dtype=other.dtype)
         self.k.copy_(other.k)
         self.v.copy_(other.v)
+        self.batch_size = other.batch_size
         self.current_length = other.current_length

@@ -361,6 +361,7 @@ class QuantizedKVCacheBuffers(KVCacheBuffers):
             debug_label=self._debug_label,
             block_idx=self.block_idx,
         )
+        result.batch_size = self.batch_size
         result.current_length = self.current_length
         return result
 
@@ -372,6 +373,7 @@ class QuantizedKVCacheBuffers(KVCacheBuffers):
             self._allocate_buffers(device=other.device)
         self.quantizer_k.restore_from(other.quantizer_k)
         self.quantizer_v.restore_from(other.quantizer_v)
+        self.batch_size = other.batch_size
         self.current_length = other.current_length
         # Quantizers were modified outside dequant_buffers; prevent stale
         # dequant data from overwriting them on the next association change,

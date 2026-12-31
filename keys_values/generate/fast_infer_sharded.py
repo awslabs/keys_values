@@ -478,7 +478,7 @@ class ShardedSingleTokenFastInferenceDriver:
 
     def _flat_vectors_from_model(self):
         n_layer = self.config.n_layer
-        shard_type = f"h0:{n_layer - 1}"
+        shard_type = f"h0:{n_layer}"
         self._flat_vectors = list(
             get_flat_vectors_from_model(
                 model=self.model,
@@ -725,6 +725,7 @@ class ShardedSingleTokenFastInferenceDriver:
         inputs: torch.Tensor,
         token_idx: torch.Tensor,
         clone_kwargs: Dict[str, Any],
+        chunk_ranges: Optional[List[Tuple[int, int]]] = None,
     ) -> torch.Tensor:
         """
         Core of :meth:`update` for shard spanning `n_blocks` layers starting
@@ -735,6 +736,12 @@ class ShardedSingleTokenFastInferenceDriver:
         - Compute `outputs` from `inputs` for the shard. This updates the KV
           caches (which is what we are mainly after)
         - Write KV cache states and buffers back to CPU
+
+        If `chunk_ranges` is given (a list of ``(rel_start, rel_end)`` pairs),
+        the shard is called once per chunk and results are concatenated.  This
+        mirrors the innermost chunk loop in
+        ``LongContextInferenceModel._forward_internal_no_check`` and ensures
+        that each chunk has at most ``max_prefill_length`` tokens.
 
         """
         start = first_layer_idx
@@ -754,9 +761,37 @@ class ShardedSingleTokenFastInferenceDriver:
             for cache in self._orig_kv_caches[start:end]
         ]
         model_shard.assign_kv_caches(kv_caches_on_device)
-        outputs = model_shard.forward(inputs, token_idx)
+        if chunk_ranges is None or len(chunk_ranges) <= 1:
+            outputs = model_shard.forward(inputs, token_idx)
+        else:
+            # Process all chunks per layer before moving to the next layer
+            # (breadth-first). This matches _forward_internal_no_check and avoids
+            # INT8 round-trips that happen when DequantizedKVCacheBuffers switches
+            # between layer caches in depth-first order.
+            mha = self._model_shard.mha
+            embeddings = inputs
+            for layer_offset in range(n_blocks):
+                block = self._model_shard.transformer.h[layer_offset]
+                block.attn.kv_cache = kv_caches_on_device[layer_offset]
+                new_embed_parts = []
+                for rel_start, rel_end in chunk_ranges:
+                    new_embed_parts.append(
+                        block(
+                            embeddings[:, rel_start:rel_end, :],
+                            token_idx=token_idx[:, rel_start:rel_end],
+                            mha=mha,
+                        )
+                    )
+                embeddings = torch.cat(new_embed_parts, dim=1)
+            outputs = embeddings
+        # For quantized caches with a shared dequant buffer, the last layer's data
+        # may still be pending in dequant_buffers and not yet written back to its
+        # quantizer. Write back now so restore_from reads up-to-date quantized data.
+        dequant_buffers = clone_kwargs.get("dequant_buffers")
+        if dequant_buffers is not None:
+            dequant_buffers.write_back()
         # Restore original caches from caches on device
-        for cpu_cache, gpu_cache in zip(self._orig_kv_caches, kv_caches_on_device):
+        for cpu_cache, gpu_cache in zip(self._orig_kv_caches[start:end], kv_caches_on_device):
             cpu_cache.restore_from(gpu_cache)
         model_shard.clear_kv_caches()
         return outputs
@@ -765,6 +800,7 @@ class ShardedSingleTokenFastInferenceDriver:
         self,
         token_idx: torch.Tensor,
         do_logits: bool = False,
+        chunk_ranges: Optional[List[Tuple[int, int]]] = None,
     ) -> torch.Tensor:
         """
         Does most of the work of :meth:`update`, but also of
@@ -773,6 +809,10 @@ class ShardedSingleTokenFastInferenceDriver:
         Args:
             token_idx: New token indices, `(batch_size, num)`
             do_logits: If `True`, we compute logits after the final layer
+            chunk_ranges: Optional list of ``(rel_start, rel_end)`` pairs
+                within `token_idx`.  Forwarded to :meth:`_update_single_shard`
+                to process each chunk separately (required when a cell contains
+                more tokens than ``max_prefill_length``).
 
         Returns:
             Output embeddings of final layer, or logits
@@ -824,6 +864,7 @@ class ShardedSingleTokenFastInferenceDriver:
                     inputs=embeddings,
                     token_idx=token_idx,
                     clone_kwargs=clone_kwargs,
+                    chunk_ranges=chunk_ranges,
                 )
                 first_layer_idx += n_blocks
             assert first_layer_idx == self.config.n_layer  # Sanity check
@@ -925,16 +966,22 @@ class ShardedSingleTokenFastInferenceDriver:
             lc_model.chunks_per_cell,
             lc_model.chunk_sizes,
         )
-        # Loop over cells
+        full_length = chunks_for_cells[-1].input_range[1]
+        # Loop over cells. Within each cell the chunk loop is handled inside
+        # _update_single_shard, so _update_internal is called once per cell.
         for chunks_for_cell in wrap_tqdm_if_verbose(
             chunks_for_cells, verbose=lc_model.verbose,
         ):
             start, end = chunks_for_cell.input_range
-            is_final_cell = end == chunks_for_cells[-1].input_range[1]
+            is_final_cell = end == full_length
             token_idx = prompt[:, start:end]
-            outputs = self._update_internal(token_idx, do_logits=is_final_cell)
+            outputs = self._update_internal(
+                token_idx,
+                do_logits=is_final_cell,
+                chunk_ranges=chunks_for_cell.chunk_ranges,
+            )
             if is_final_cell:
-                logits_final_position = outputs[:, -1, :].detach()
+                logits_final_position = outputs[:, -1:, :].detach()
         return logits_final_position
 
 
