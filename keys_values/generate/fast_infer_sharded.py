@@ -513,6 +513,7 @@ class ShardedSingleTokenFastInferenceDriver:
                 mha=self.model.mha,
                 whole_model=False,
             )
+        self.batch_size = self._orig_kv_caches[0].batch_size
 
     def initialize(self, recreate_graph: bool = False):
         """
