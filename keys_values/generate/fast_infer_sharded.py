@@ -890,7 +890,11 @@ class ShardedSingleTokenFastInferenceDriver:
         self._flat_vecs_lm_head = None
         self._flat_vecs_wte = None
 
-    def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
+    def process_prompt(
+        self,
+        prompt: torch.Tensor,
+        lc_model: LongContextInferenceModel,
+    ) -> torch.Tensor:
         """
         Processes a prompt `token_idx` in the same way as
         ``self.model(token_idx, targets=None)``, but in the same sharded manner
@@ -899,6 +903,7 @@ class ShardedSingleTokenFastInferenceDriver:
 
         Args:
             prompt: Token indices, `(batch_size, seq_length)`
+            lc_model: LongContextInferenceModel wrapping ``model``
 
         Returns:
             Logits for the final token position, shape
@@ -911,18 +916,18 @@ class ShardedSingleTokenFastInferenceDriver:
         self._flat_vectors_and_model_shard()
         # Need to replicate what is done in `LongContextInferenceModel.forward`,
         # with `mode="both"` and `targets=None`.
-        self.model._init_members_from_tokens(prompt, targets=None)
-        self.model.gpt_model.reset()
+        lc_model._init_members_from_tokens(prompt, targets=None)
+        self.model.reset()
         for cache in self._orig_kv_caches:
             cache.switch_replay_logging(False)
         logits_final_position = None
         chunks_for_cells = get_chunks_for_cells(
-            self.model.chunks_per_cell,
-            self.model.chunk_sizes,
+            lc_model.chunks_per_cell,
+            lc_model.chunk_sizes,
         )
         # Loop over cells
         for chunks_for_cell in wrap_tqdm_if_verbose(
-            chunks_for_cells, verbose=self.model.verbose,
+            chunks_for_cells, verbose=lc_model.verbose,
         ):
             start, end = chunks_for_cell.input_range
             is_final_cell = end == chunks_for_cells[-1].input_range[1]
@@ -1002,7 +1007,7 @@ class ShardedFastSingleTokenInference(SingleTokenLongContextInference):
         self._driver.reset()
 
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
-        logits = self._driver.process_prompt(prompt)
+        logits = self._driver.process_prompt(prompt, self._model)
         self._initialize_driver()
         return logits
 
