@@ -125,6 +125,10 @@ class _LogitsRecorder(SingleTokenLongContextInference):
     def model(self) -> LongContextInferenceModel:
         return self._inner.model
 
+    @property
+    def device(self) -> torch.device:
+        return self._inner.device
+
     def process_prompt(self, prompt: torch.Tensor) -> torch.Tensor:
         logits = self._inner.process_prompt(prompt)
         self.logits.append(logits.detach().clone())
@@ -232,6 +236,10 @@ class _ChunkJointReference(SingleTokenLongContextInference):
     @property
     def model(self) -> LongContextInferenceModel:
         return self._inner.model
+
+    @property
+    def device(self) -> torch.device:
+        return self._inner.device
 
     def _effective_chunk_size(self) -> int:
         """Chunk size for the current chunk (may be smaller in cat mode)."""

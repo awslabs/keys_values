@@ -905,6 +905,10 @@ class FastSingleTokenInference(SingleTokenLongContextInference):
         return self._model
 
     @property
+    def device(self) -> torch.device:
+        return self._model.gpt_model.transformer.wte.weight.device
+
+    @property
     def num_hits(self) -> Dict[int, int]:
         return self._driver.num_hits
 
