@@ -199,6 +199,10 @@ class _CountingInference(SingleTokenLongContextInference):
     def model(self):
         return self._inner.model
 
+    @property
+    def device(self) -> torch.device:
+        return self.model.gpt_model.transformer.wte.weight.device
+
     def process_prompt(self, prompt):
         self.num_prompts += 1
         return self._inner.process_prompt(prompt)
