@@ -320,12 +320,6 @@ def single_token_forward(
          `logits, new_key, new_value, new_token_positions`
 
     """
-    assert (
-        keys.ndim == 5
-        and values.ndim == 5
-        and token_positions.ndim == 4
-        and next_positions.ndim == 4
-    )
     n_layer = keys.shape[0]
     config = model.config
     assert config.n_layer == n_layer
@@ -976,6 +970,14 @@ class SingleTokenFastInferenceDriver(SingleTokenFastInferenceDriverBase):
         kv_len: int,
         next_positions: torch.Tensor,
     ) -> torch.Tensor:
+        assert self._keys_buffers.ndim == 5, self._keys_buffers.shape
+        assert self._values_buffers.ndim == 5, self._values_buffers.shape
+        assert self._token_positions.ndim == 4, self._token_positions.shape
+        assert next_positions.ndim == 4, next_positions.shape
+        assert (
+            self._input_pos.ndim == 1 and self._input_pos.numel() == 1
+        ), self._input_pos.shape
+        assert token_idx.ndim == 2, token_idx.shape
         # This assignment of caches to `model` here is important. The compilation
         # of `inference_graph` may happen only here (JIT), and we need the right
         # caches to be assigned then.

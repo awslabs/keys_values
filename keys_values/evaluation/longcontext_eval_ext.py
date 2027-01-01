@@ -799,7 +799,7 @@ def eval_for_setup(
             model=model,
             chunk_size=fast_generate_chunk_size,
             num_shards=fast_generate_num_shards,
-            gpu_device=Fabric.device(),
+            shard_device=Fabric.device(),
             kv_lens=kv_lens,
             eager_sdpa_tmp_array_limit_gb=fast_generate_eager_sdpa_tmp_array_limit_gb,
         )

@@ -367,7 +367,7 @@ larger value for the number of shards). In this variant:
   which may have less layers.
 * Model weights and KV cache buffers are kept on CPU.
 * They are loaded to GPU memory for each shard, whenever needed. At any given
-  time, weights and buffers of a single shard reside in GPU memory.
+  time, weights and KV cache buffers of a single shard only reside in GPU memory.
 * We still make use of compiled graphs. Since the same graph is used for
   different shards of the same number of layers, this does not increase the
   number of compiled graphs in general. However, a forward pass calls several

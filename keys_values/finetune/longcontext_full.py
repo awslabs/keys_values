@@ -860,7 +860,7 @@ def main(
             model=model,
             chunk_size=eval.fast_generate_chunk_size,
             num_shards=eval.fast_generate_num_shards,
-            gpu_device=Fabric.device(),
+            shard_device=Fabric.device(),
             kv_lens=kv_lens,
             eager_sdpa_tmp_array_limit_gb=eval.fast_generate_eager_sdpa_tmp_array_limit_gb,
         )
