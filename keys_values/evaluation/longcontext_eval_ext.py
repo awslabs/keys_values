@@ -566,7 +566,7 @@ def main(
         fast_generate_num_shards = _fast_generate_num_shards
         if (
             fast_generate_num_shards is None
-            and eval_args.fast_generate_mnum_shards is not None
+            and eval_args.fast_generate_num_shards is not None
         ):
             fast_generate_num_shards = eval_args.fast_generate_num_shards
         print(
