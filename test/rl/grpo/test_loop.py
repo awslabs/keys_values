@@ -384,6 +384,62 @@ def test_grpo_step_fast_inference_frees_replica_before_gradient(monkeypatch):
     assert any(not torch.equal(b, a.detach()) for b, a in zip(before, after))
 
 
+@pytest.mark.parametrize("fast_generate_chunk_size", [8, 5])
+def test_grpo_step_fast_inference_h2o_cache_fills_during_generation(
+    fast_generate_chunk_size,
+):
+    """
+    H2O cache with a grace period, as the RL drivers configure it. The prompt
+    leaves fewer free slots than a fast-inference chunk has tokens, so the
+    cache becomes full in the middle of a chunk during the rollout. The chunk
+    must end there (it used to run on, and the cache update after it failed
+    with "query.shape[2] = ..., must be in [1, ...]").
+    """
+    torch.manual_seed(0)
+    num_prompts, group_size = 1, 2
+    prompt_len, max_new_tokens, cache_length = 10, 20, 16
+    config = Config(
+        block_size=512,
+        vocab_size=64,
+        padded_vocab_size=64,
+        n_layer=2,
+        n_head=4,
+        n_embd=32,
+        n_query_groups=2,
+        intermediate_size=64,
+        rotary_percentage=1,
+    )
+    torch.set_default_dtype(torch.float32)
+    with torch.device("cpu"):
+        gpt_model = GPT(config)
+        gpt_model.apply(gpt_model._init_weights)
+    gpt_model.assign_kv_caches(
+        KVCacheFactory.create(
+            gpt_model=gpt_model,
+            name="h2o-default",
+            max_batch_size=num_prompts * group_size,
+            cache_length=cache_length,
+            dtype=torch.float32,
+            cache_kwargs=dict(grace_period=4),
+        )
+    )
+    prompt_ids = torch.randint(0, config.vocab_size, (num_prompts, prompt_len))
+    optimizer = torch.optim.SGD(gpt_model.parameters(), lr=0.01)
+    metrics = grpo_step(
+        gpt_model=gpt_model,
+        prompt_ids=prompt_ids,
+        reward_fn=lambda prompts, completions: completions.float().mean(dim=1),
+        optimizer=optimizer,
+        group_size=group_size,
+        max_new_tokens=max_new_tokens,
+        chunk_size=8,
+        fast_generate_chunk_size=fast_generate_chunk_size,
+        temperature=1.0,
+    )
+    assert torch.isfinite(torch.tensor(metrics["loss"]))
+    assert metrics["completion_len"] == max_new_tokens
+
+
 def test_grpo_step_with_backward_tmp_limit():
     """
     `backward_tmp_gb > 0` must actually work end-to-end.

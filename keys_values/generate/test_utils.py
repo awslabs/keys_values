@@ -65,9 +65,12 @@ def _inference_model(
     batch_size: int = 1,
     chunk_size: int = 4,
     device: torch.device = torch.device("cpu"),
+    cache_kwargs: Optional[dict] = None,
 ) -> LongContextInferenceModel:
     if cache_name is None:
         cache_name = "dense-default"
+    if cache_kwargs is None and cache_name.startswith("lastrec"):
+        cache_kwargs = dict(init_grace_tokens=2)
     gpt_model.set_max_seq_length(max_seq_length)
     gpt_model.assign_kv_caches(
         KVCacheFactory.create(
@@ -77,9 +80,7 @@ def _inference_model(
             cache_length=max_seq_length if cache_length is None else cache_length,
             dtype=torch.float64,
             device=device,
-            cache_kwargs=(
-                dict(init_grace_tokens=2) if cache_name.startswith("lastrec") else None
-            ),
+            cache_kwargs=cache_kwargs,
         )
     )
     return LongContextInferenceModel(

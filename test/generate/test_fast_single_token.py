@@ -532,6 +532,136 @@ def test_fast_matches_default_with_frozen_positions_in_cat_mode(
     )
 
 
+class _UpdateSizes(FastSingleTokenInference):
+    """Records the number of tokens of every chunk update."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.update_sizes: List[int] = []
+
+    def update_model_with_remaining_tokens(self):
+        if self._token_idx_since_last_update:
+            self.update_sizes.append(len(self._token_idx_since_last_update))
+        super().update_model_with_remaining_tokens()
+
+
+@pytest.mark.parametrize(
+    "chunk_size, prompt_size, grace_period, batch_size",
+    [
+        (8, 10, 4, 1),  # 6 free slots, 4 extra (grace) positions
+        (8, 10, 4, 2),
+        (8, 13, 2, 1),  # 3 free slots, 2 extra positions
+        (4, 14, 4, 2),  # 2 free slots, 2 extra positions
+        (8, 10, 0, 1),  # no grace period: no extra positions
+    ],
+)
+def test_chunk_ends_when_h2o_cache_with_grace_period_fills(
+    chunk_size, prompt_size, grace_period, batch_size
+):
+    """
+    The prompt leaves `cache_length - prompt_size < chunk_size` free slots, so
+    the first chunk must end when the cache is full: the update that follows
+    may pass at most that many tokens to the caches. With a grace period,
+    `next_positions_ext` returns more positions than the chunk has tokens.
+    They must not be taken for write positions of further tokens.
+
+    Logits and tokens are compared with `_ChunkJointReference`, as in
+    :func:`test_fast_matches_default_with_frozen_positions`.
+    """
+    vocab_size = 32
+    cache_length = 16
+    free = cache_length - prompt_size
+    assert 0 < free < chunk_size
+    # One token comes from the prompt; the last one triggers the third update
+    num_tokens = free + 2 * chunk_size + 2
+    max_seq_length = prompt_size + num_tokens
+    prompt = _prompt(42, prompt_size, vocab_size)
+    sample_kwargs = dict(temperature=1.0, top_k=1)
+    cache_kwargs = dict(grace_period=grace_period)
+
+    def model():
+        return _inference_model(
+            gpt_model=_gpt(7, vocab_size),
+            max_seq_length=max_seq_length,
+            cache_name="h2o-default",
+            batch_size=batch_size,
+            chunk_size=chunk_size,
+            cache_length=cache_length,
+            cache_kwargs=cache_kwargs,
+        )
+
+    fast = _UpdateSizes(model(), chunk_size=chunk_size)
+    fast_recorder, fast_tokens = _run_generation(
+        fast, prompt, batch_size, num_tokens, sample_kwargs
+    )
+    # Chunks: until the cache is full, then of size `chunk_size`
+    assert fast.update_sizes == [free, chunk_size, chunk_size], fast.update_sizes
+    reference = _ChunkJointReference(DefaultSingleTokenInference(model()), chunk_size)
+    default_recorder, default_tokens = _run_generation(
+        reference, prompt, batch_size, num_tokens, sample_kwargs
+    )
+    assert len(fast_recorder.logits) == len(default_recorder.logits)
+    for step, (fl, dl) in enumerate(zip(fast_recorder.logits, default_recorder.logits)):
+        torch.testing.assert_close(fl, dl, msg=f"step={step}")
+    assert fast_tokens.equal(default_tokens)
+
+
+def _storage(x: torch.Tensor) -> int:
+    return x.untyped_storage().data_ptr()
+
+
+def test_replica_is_overwritten_in_place_and_released_when_resized():
+    """
+    The replica of the KV cache buffers is as large as the caches, so a
+    second one must not be allocated while the first is alive:
+
+    - Chunk updates which do not change the buffer length overwrite the
+      replica in place.
+    - When the buffer length changes, nothing refers to the old replica
+      anymore. In particular, the caches of the inference graph for the old
+      length do not (they keep the buffers of their most recent call).
+    """
+    vocab_size, chunk_size, prompt_size, batch_size = 32, 2, 5, 2
+    kv_lens = [8, 12]
+    lc_model = _inference_model(
+        gpt_model=_gpt(7, vocab_size),
+        max_seq_length=64,
+        cache_name="h2o-default",
+        batch_size=batch_size,
+        chunk_size=chunk_size,
+        cache_length=kv_lens[-1],
+        cache_kwargs=dict(grace_period=2),
+    )
+    inference = FastSingleTokenInference(lc_model, chunk_size, kv_lens=kv_lens)
+    driver = inference._driver
+    prompt = _prompt(42, prompt_size, vocab_size)
+    prompts = prompt.unsqueeze(0).expand(batch_size, -1).contiguous()
+    with torch.no_grad():
+        logits = inference.process_prompt(prompts)
+        storages = dict()  # kv_len -> storages of the keys replica seen
+        for _ in range(16):
+            tokens = logits[:, -1].argmax(-1, keepdim=True)
+            logits = inference.inference_for_token(tokens)
+            kv_len = driver._current_kv_len
+            assert driver._keys_buffers.shape[3] == kv_len
+            storages.setdefault(kv_len, set()).add(_storage(driver._keys_buffers))
+            for other_len, caches in driver._kv_caches.items():
+                for cache in caches:
+                    if other_len == kv_len:
+                        assert _storage(cache._orig_keys) == _storage(
+                            driver._keys_buffers
+                        )
+                    else:
+                        assert cache._orig_keys is None
+                        assert cache._orig_values is None
+    # Both buffer lengths were used, each with several chunk updates
+    assert sorted(storages.keys()) == kv_lens
+    assert driver.num_hits[kv_lens[0]] > chunk_size
+    assert driver.num_hits[kv_lens[1]] > 2 * chunk_size
+    # One replica per buffer length: overwritten in place by chunk updates
+    assert all(len(v) == 1 for v in storages.values()), storages
+
+
 def _fast_inference_with_flex_args(
     batch_size: int,
     chunk_size: int,
