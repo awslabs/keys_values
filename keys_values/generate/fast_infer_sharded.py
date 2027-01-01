@@ -1004,6 +1004,7 @@ class ShardedSingleTokenFastInferenceDriver:
         self.batch_size = prompt.shape[0]
         # Need to replicate what is done in `LongContextInferenceModel.forward`,
         # with `mode="both"` and `targets=None`.
+        prompt = prompt.to(device=self.shard_device)
         lc_model._init_members_from_tokens(prompt, targets=None)
         self.model.reset()
         for cache in self._orig_kv_caches:
