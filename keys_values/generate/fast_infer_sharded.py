@@ -16,11 +16,6 @@ from typing import Optional, Tuple, List, Dict, Any
 
 import torch
 
-from keys_values.attention.sdpa_compile import (
-    sdpa_for_flex_attention,
-    sdpa_for_eager_attention,
-)
-from keys_values.attention.flex_attention import transform_len
 from keys_values.distributed.clone_model import (
     create_model_shard_from_flat_vectors,
     get_flat_vectors_from_model,
@@ -30,16 +25,14 @@ from keys_values.distributed.model_factory import GPTShardCellBlock
 from keys_values.generate.fast_infer import (
     SingleTokenInferenceKVCache,
     update_keys_values,
-    check_and_modify_kv_lens,
     FastSingleTokenInference,
+    SingleTokenFastInferenceDriverBase,
 )
 from keys_values.generate.single_token import (
     SingleTokenLongContextInference,
     DefaultSingleTokenInference,
 )
-from keys_values.kvcache.base import DefaultKVCache
 from keys_values.kvcache.basics import KVCacheWithBuffers
-from keys_values.kvcache.next_positions import NextPositionsMixin
 from keys_values.kvcache.quant_buffers import QuantizedKVCacheBuffers
 from keys_values.long_context import (
     LongContextInferenceModel,
@@ -48,7 +41,6 @@ from keys_values.long_context import (
 from keys_values.lora import GPT as GPTLoRA
 from keys_values.model import GPT
 from keys_values.utils import (
-    index_to_3d,
     check_model_is_on_device,
     wrap_tqdm_if_verbose,
 )
@@ -138,7 +130,7 @@ def single_token_forward_for_shard(
     return outputs, new_key, new_value, new_token_positions
 
 
-class ShardedSingleTokenFastInferenceDriver:
+class ShardedSingleTokenFastInferenceDriver(SingleTokenFastInferenceDriverBase):
     """
     Sharded version of :class:`SingleTokenFastInferenceDriver`. Inference for
     a single token is split into pieces, one for each model shard.
@@ -213,47 +205,22 @@ class ShardedSingleTokenFastInferenceDriver:
         check_model_is_on_device(model, torch.device("cpu"), "model")
         if num_shards < 2:
             raise ValueError(f"num_shards = {num_shards}, must be >= 2")
-        self.model = model
-        self.chunk_size = chunk_size
-        self._eager_sdpa_tmp_array_limit_gb = eager_sdpa_tmp_array_limit_gb
+        super().__init__(model, chunk_size, kv_lens, eager_sdpa_tmp_array_limit_gb)
         self.num_shards = num_shards
         self.shard_device = shard_device
-        self.config = model.config
         self._shard_sizes = self.shard_sizes(self.config.n_layer, num_shards)
         self.is_lora = isinstance(model, GPTLoRA)
-        self.cache_length = None
-        self.batch_size = None
-        self._next_positions = None
-        self._pos_in_chunk = None
-        # Number of tokens of the current chunk, see `_set_next_positions`
-        self._num_in_chunk = None
-        # `_keys_buffers, _values_buffers, _token_positions, _flat_vectors`
-        # are stored on CPU
-        self._keys_buffers = None
-        self._values_buffers = None
-        self._token_positions = None
         self._flat_vectors = None
         self._flat_vecs_lm_head = None
         self._flat_vecs_wte = None
-        self._input_pos = None
-        self._max_seq_length = None
-        self._current_length = None
-        self._current_kv_len = None
-        self._check_init_args()
-        self._kv_lens = check_and_modify_kv_lens(kv_lens, self.cache_length)
-        self._orig_kv_caches = model.get_kv_caches()
-        # `_sdpa`, `_kv_caches`, `_inference_graph`, `_model_shard` are created
-        # with the first :meth:`initialize` call.
-        # `_sdpa`, `_kv_caches` are dictionaries, mapping `kv_len` to variants.
-        # `_inference_graph` is a dictionary, mapping `(kv_len, n_blocks)` to
-        # variants, where `n_blocks` is the number of blocks of a shard (either
-        # 1 or 2 different values).
-        # `_model_shard` is a model shard on the device, whose weights are set
-        # according to the different shards. This single object is used for all
-        # shards in sequence
-        self._sdpa = dict()
-        self._kv_caches = dict()
-        self._inference_graph = dict()
+        # Differences to :class:`SingleTokenFastInferenceDriver`
+        # - `_keys_buffers, _values_buffers, _token_positions` are on CPU
+        # - `_inference_graph` is a dictionary, mapping `(kv_len, n_blocks)` to
+        #   variants, where `n_blocks` is the number of blocks of a shard
+        #   (either 1 or 2 different values).
+        # - `_model_shard` is a model shard on the device, whose weights are set
+        #   according to the different shards. This single object is used for
+        #   all shards in sequence
         self._model_shard = None
         self.num_hits: Dict[Tuple[int, int], int] = dict()
 
@@ -267,256 +234,43 @@ class ShardedSingleTokenFastInferenceDriver:
         fin_size = n_layer - max_size * (num_shards - 1)
         return [max_size] * (num_shards - 1) + [fin_size]
 
-    def _check_init_args(self):
-        self.cache_length = None
-        for block_idx, cache in enumerate(self.model.get_kv_caches()):
-            if not isinstance(cache, NextPositionsMixin):
-                raise TypeError(
-                    f"Block {block_idx}: type(cache) = {type(cache)}, must inherit from NextPositionsMixin"
-                )
-            if not isinstance(cache, DefaultKVCache):
-                raise TypeError(
-                    f"Block {block_idx}: type(cache) = {type(cache)}, must inherit from DefaultKVCache"
-                )
-            if self.cache_length is None:
-                self.cache_length = cache.cache_length
-            elif cache.cache_length != self.cache_length:
-                raise ValueError(
-                    f"Block {block_idx}: cache_length = {cache.cache_length}, must all be the same (but also {self.cache_length})"
-                )
+    def _num_kv_caches(self) -> int:
+        return self._shard_sizes[0]
 
-    def _create_sdpa_and_caches(
+    def _compile_graph_internal(
         self,
-        dtype: torch.dtype,
+        batch_size: int,
         device: torch.device,
+        dtype: torch.dtype,
+        kv_len: int,
     ):
-        kv_len = self._current_kv_len
-        q_shape = (
-            self.batch_size,
-            self.config.n_head,
-            1,
-            self.config.head_size,
-        )
-        kv_shape = (
-            self.batch_size,
-            self.config.n_query_groups,
-            kv_len,
-            self.config.head_size,
-        )
-        mha = self._orig_kv_caches[0].mha
-        flexatt_args = mha.flexatt_args
-        if flexatt_args is not None and self._eager_sdpa_tmp_array_limit_gb is None:
-            # SDPA is FlexAttention
-            if flexatt_args.kv_lens is None:
-                raise IndexError("flexatt_args.kv_lens must be set")
-            self._sdpa[kv_len] = sdpa_for_flex_attention(
-                flexatt_args=flexatt_args,
-                q_shape=q_shape,
-                kv_shape=kv_shape,
-                device=device,
-                dtype=dtype,
-                is_prefill=False,
-            )
-        else:
-            # SDPA is eager implementation
-            tmp_array_limit_gb = (
-                2
-                if self._eager_sdpa_tmp_array_limit_gb is None
-                else self._eager_sdpa_tmp_array_limit_gb
-            )
-            self._sdpa[kv_len] = partial(
-                sdpa_for_eager_attention,
-                tmp_array_limit_gb=tmp_array_limit_gb,
-            )
-        # These KV caches are re-used for each shard
-        max_n_blocks = self._shard_sizes[0]
-        max_batch_size = self._orig_kv_caches[0].max_batch_size
-        self._kv_caches[kv_len] = [
-            SingleTokenInferenceKVCache(
-                config=self.config,
-                max_batch_size=max_batch_size,
-                layer_idx=layer_idx,
-                sdpa=self._sdpa[kv_len],
-                dtype=dtype,
-            )
-            for layer_idx in range(max_n_blocks)
-        ]
-
-    def _kv_len_for_input_pos(self, input_pos) -> int:
-        max_elem = self._kv_lens[-1]
-        if input_pos >= max_elem:
-            return max_elem
-        else:
-            return transform_len(input_pos + 1, self._kv_lens, "input_pos")
-
-    def _compile_graph(self, recreate_graph: bool = False):
-        kv_len = self._current_kv_len
-        assert kv_len is not None  # Sanity check
-        fst_cache = self._orig_kv_caches[0]
-        batch_size = fst_cache.batch_size
-        device = fst_cache.device
-        dtype = fst_cache.dtype
-        if (
-            device is not None
-            and dtype is not None
-            and (
-                self._inference_graph.get(kv_len) is None
-                or recreate_graph
-                or self.batch_size is None
-                or self.batch_size != batch_size
-            )
-        ):
-            # Compile the graph(s)
-            # Note: The real compilation takes place when the graph is used for
-            # the first time, since only then the shapes of input arguments are
-            # determined. This is why we don't have to create buffers here.
-            n_blocks_lst = list({self._shard_sizes[0], self._shard_sizes[-1]})
-            self.batch_size = batch_size
-            self._create_sdpa_and_caches(dtype=dtype, device=device)
-            torch._dynamo.reset()
-            torch.compiler.reset()
-            with torch.no_grad():
-                for n_blocks in n_blocks_lst:
-                    # Note: This assignment of caches to `model` is not sufficient,
-                    # since the graph is really only compiled upon first usage. See
-                    # :meth:`forward`.
-                    model_shard = GPTShardCellBlock(
-                        self._model_shard,
-                        num_layers=n_blocks,
-                    )
-                    model_shard.assign_kv_caches(self._kv_caches[kv_len][:n_blocks])
-                    self._inference_graph[(kv_len, n_blocks)] = torch.compile(
-                        partial(
-                            single_token_forward_for_shard,
-                            model_shard=model_shard,
-                        ),
-                        fullgraph=True,
-                        dynamic=False,
-                    )
-
-    def _release_replica(self):
-        """
-        Drops all references to the replica buffers: ours, and those which
-        the caches of the inference graphs keep from their most recent call.
-        """
-        self._keys_buffers = None
-        self._values_buffers = None
-        for caches in self._kv_caches.values():
-            for cache in caches:
-                cache.release_buffers()
-
-    def _copy_from_caches(self):
-        kv_len = self._current_kv_len
-        assert kv_len is not None  # Sanity check
-        kv_caches = self._orig_kv_caches
-        tp_parts = []
-        # `diff > 0`: Needs padding
-        input_pos = kv_caches[0].input_pos
-        self._current_length = min(input_pos, self.cache_length)
-        diff = kv_len - self._current_length
-        assert diff >= 0  # Sanity check
-        i_kwargs = None
-        # The replica is as large as the KV cache buffers of all layers, so
-        # there must not be two of them at any time. If the buffers we have
-        # are of the right size (the normal case: `kv_len` did not change),
-        # they are overwritten in place. Otherwise, they are released before
-        # new ones are allocated.
-        keys_buffers = self._keys_buffers
-        values_buffers = self._values_buffers
-        for layer_idx, cache in enumerate(kv_caches):
-            _tp = cache.token_positions()
-            if i_kwargs is None:
-                i_kwargs = dict(dtype=_tp.dtype, device=_tp.device)
-            if diff > 0:
-                _tp = torch.cat(
-                    (
-                        _tp,
-                        index_to_3d(
-                            torch.arange(
-                                self._current_length,
-                                kv_len,
-                                **i_kwargs,
-                            ),
-                            *_tp.shape[:2],
-                        ),
+        # Compile the graph(s)
+        # Note: The real compilation takes place when the graph is used for
+        # the first time, since only then the shapes of input arguments are
+        # determined. This is why we don't have to create buffers here.
+        n_blocks_lst = list({self._shard_sizes[0], self._shard_sizes[-1]})
+        self.batch_size = batch_size
+        self._create_sdpa_and_caches(dtype=dtype, device=device)
+        torch._dynamo.reset()
+        torch.compiler.reset()
+        with torch.no_grad():
+            for n_blocks in n_blocks_lst:
+                # Note: This assignment of caches to `model` is not sufficient,
+                # since the graph is really only compiled upon first usage. See
+                # :meth:`forward`.
+                model_shard = GPTShardCellBlock(
+                    self._model_shard,
+                    num_layers=n_blocks,
+                )
+                model_shard.assign_kv_caches(self._kv_caches[kv_len][:n_blocks])
+                self._inference_graph[(kv_len, n_blocks)] = torch.compile(
+                    partial(
+                        single_token_forward_for_shard,
+                        model_shard=model_shard,
                     ),
-                    dim=-1,
+                    fullgraph=True,
+                    dynamic=False,
                 )
-            else:
-                _tp = _tp.clone()
-            tp_parts.append(_tp.unsqueeze(0))
-            k_and_v = cache.get_keys_values()
-            _k = k_and_v.keys()
-            _v = k_and_v.values()
-            length = _k.shape[2]
-            assert length + diff == kv_len, (_k.shape, diff, kv_len)
-            assert _v.shape[2] == length, (_v.shape, length)
-            if layer_idx == 0:
-                shape = (len(kv_caches),) + _k.shape[:2] + (kv_len,)
-                k_shape = shape + _k.shape[3:]
-                v_shape = shape + _v.shape[3:]
-                reuse = (
-                    keys_buffers is not None
-                    and keys_buffers.shape == k_shape
-                    and values_buffers.shape == v_shape
-                    and keys_buffers.dtype == _k.dtype
-                    and keys_buffers.device == _k.device
-                )
-                if not reuse:
-                    keys_buffers = None
-                    values_buffers = None
-                    self._release_replica()
-                    keys_buffers = torch.empty(
-                        k_shape, dtype=_k.dtype, device=_k.device
-                    )
-                    values_buffers = torch.empty(
-                        v_shape, dtype=_v.dtype, device=_v.device
-                    )
-            # Copying captures the data of this layer now. This matters,
-            # because `DequantizedKVCacheBuffers.k_buff` is shared across
-            # layers: the next iteration overwrites it.
-            keys_buffers[layer_idx, :, :, :length].copy_(_k)
-            values_buffers[layer_idx, :, :, :length].copy_(_v)
-            if diff > 0:
-                # Padding: NaN for keys, see :class:`SingleTokenInferenceKVCache`
-                keys_buffers[layer_idx, :, :, length:].fill_(torch.nan)
-                values_buffers[layer_idx, :, :, length:].zero_()
-        self._keys_buffers = keys_buffers
-        self._values_buffers = values_buffers
-        self._token_positions = torch.cat(tp_parts, dim=0)
-        if self._input_pos is None:
-            self._input_pos = torch.zeros((1,), **i_kwargs)
-        self._input_pos[0] = input_pos
-        if self._max_seq_length is None:
-            self._max_seq_length = torch.zeros((1,), **i_kwargs)
-        self._max_seq_length[:] = self.model.max_seq_length.item()
-
-    def _set_next_positions(self):
-        """
-        Sets `_next_positions` from current caches.
-
-        """
-        kv_len = self._current_kv_len
-        assert kv_len is not None  # Sanity check
-        # Must not extend beyond buffer length: If the buffer is not full,
-        # the chunk ends once it is
-        num = self.chunk_size
-        if self._current_length < kv_len:
-            num = min(num, kv_len - self._current_length)
-        parts = [
-            cache.next_positions_ext(num).clone().unsqueeze(0)
-            for cache in self._orig_kv_caches
-        ]
-        shapes = {tuple(p.shape) for p in parts}
-        if len(shapes) > 1:
-            raise IndexError(
-                f"next_positions: Shapes must be the same for all layers, but: {shapes}"
-            )
-        self._next_positions = torch.cat(parts, dim=0)
-        # `next_positions_ext` can return more than `num` positions (H2O with
-        # a grace period appends the grace positions), or fewer. Only the
-        # first `num` are write positions for the tokens of the chunk.
-        self._num_in_chunk = min(num, self._next_positions.shape[-1])
 
     def _flat_vectors_from_model(self):
         n_layer = self.config.n_layer
@@ -554,50 +308,12 @@ class ShardedSingleTokenFastInferenceDriver:
                 whole_model=False,
             )
 
-    def initialize(self, recreate_graph: bool = False):
-        """
-        This method initializes the object, in that current KV cache buffers
-        are replicated into tensor nodes, and the single token inference
-        graph is built and compiled.
-
-        Args:
-            recreate_graph: If `True`, the graph is recompiled even if the
-                batch size stays the same. Use this if model weights change.
-                Note: The same graph can be used for sequence batches of
-                different lengths.
-
-        """
+    def _pre_initialize(self):
         if self._flat_vectors is None or self._model_shard is None:
             raise IndexError(
                 "Flat vectors and model shard must be initialized before. "
                 "Call 'process_prompt' before calling 'initialize'."
             )
-        fst_cache = self._orig_kv_caches[0]
-        batch_size = fst_cache.batch_size
-        input_pos = fst_cache.input_pos
-        if input_pos <= 0:
-            raise IndexError("Must have input_pos > 0")
-        for cache in self._orig_kv_caches:
-            assert cache.input_pos == input_pos, (
-                cache.input_pos,
-                input_pos,
-            )
-            assert cache.batch_size == batch_size, (
-                cache.batch_size,
-                batch_size,
-            )
-            assert cache.device is not None
-            assert cache.dtype is not None
-
-        # Compile graph if not yet done before, or if batch size has changed.
-        # This is also where `self.batch_size` is updated if it changed, or if
-        # it is still `None`.
-        self._current_kv_len = self._kv_len_for_input_pos(input_pos)
-        self._compile_graph(recreate_graph)
-        # Copy buffers/indexes from current caches and set `next_positions`
-        self._copy_from_caches()
-        self._set_next_positions()
-        self._pos_in_chunk = 0
 
     def _forward_single_shard(
         self,
@@ -671,32 +387,13 @@ class ShardedSingleTokenFastInferenceDriver:
         self._token_positions[start:end].copy_(token_positions)
         return outputs
 
-    def forward(self, token_idx: torch.Tensor) -> torch.Tensor:
-        """
-        Inference for batch of single tokens, using the compiled graph.
-        Works only if `num_tokens_left_in_chunk > 0`. If the chunk has
-        been processed, call :meth:`update`.
-
-        Args:
-            token_idx: Batch of single tokens, `(batch_size, 1)`
-
-        Returns:
-              Logits for single token batch
-
-        """
-        if self.num_tokens_left_in_chunk <= 0:
-            raise IndexError(f"Call 'update' for another {self.chunk_size} tokens")
-        if token_idx.shape != (self.batch_size, 1):
-            raise ValueError(
-                f"token_idx.shape = {token_idx.shape}, must be {(self.batch_size, 1)}"
-            )
-        kv_len = self._current_kv_len
-        assert kv_len is not None  # Sanity check
-        cp = self._pos_in_chunk
-        next_positions = self._next_positions[:, :, :, cp : (cp + 1)].to(
-            device=self.shard_device
-        )
-
+    def _forward_internal(
+        self,
+        token_idx: torch.Tensor,
+        kv_len: int,
+        next_positions: torch.Tensor,
+    ) -> torch.Tensor:
+        next_positions = next_positions.to(device=self.shard_device)
         token_idx = token_idx.to(device=self.shard_device)
         with torch.device(self.shard_device):
             # Compute input embeddings
@@ -744,24 +441,7 @@ class ShardedSingleTokenFastInferenceDriver:
             del model_lm_head
             model_shard.clear_kv_caches()
 
-        self._input_pos[0] += 1
-        self._pos_in_chunk += 1
-        if self._current_length < self.cache_length:
-            self._current_length += 1
         return logits
-
-    @property
-    def num_tokens_left_in_chunk(self) -> int:
-        assert self._token_positions is not None
-        kv_len = self._current_kv_len
-        assert kv_len is not None  # Sanity check
-        # The length of the chunk is fixed when it starts. It must not be
-        # recomputed from `_current_length` here: once the buffer is full,
-        # the cap `kv_len - _current_length` would no longer apply, and the
-        # chunk would run on beyond the buffer becoming full. The update
-        # after the chunk would then pass more tokens to the KV caches than
-        # they have free slots.
-        return self._num_in_chunk - self._pos_in_chunk
 
     def _update_single_shard(
         self,
@@ -849,26 +529,6 @@ class ShardedSingleTokenFastInferenceDriver:
         do_logits: bool = False,
         chunk_ranges: Optional[List[Tuple[int, int]]] = None,
     ) -> torch.Tensor:
-        """
-        Does most of the work of :meth:`update`, but also of
-        :meth:`process_prompt` for one cell range.
-
-        Args:
-            token_idx: New token indices, `(batch_size, num)`
-            do_logits: If `True`, we compute logits after the final layer
-            chunk_ranges: Optional list of ``(rel_start, rel_end)`` pairs
-                within `token_idx`.  Forwarded to :meth:`_update_single_shard`
-                to process each chunk separately (required when a cell contains
-                more tokens than ``max_prefill_length``).
-
-        Returns:
-            Output embeddings of final layer, or logits
-
-        """
-        if token_idx.ndim != 2 or token_idx.shape[0] != self.batch_size:
-            raise ValueError(
-                f"token_idx.shape = {token_idx.shape}: Must be 2D and first axis {self.batch_size}"
-            )
         with torch.device(self.shard_device):
             # Compute input embeddings
             model_wte = create_model_shard_from_flat_vectors(
@@ -933,44 +593,8 @@ class ShardedSingleTokenFastInferenceDriver:
         self._current_kv_len = self._kv_len_for_input_pos(input_pos)
         return outputs
 
-    def update(self, token_idx: torch.Tensor):
-        """
-        Runs forward pass `model.forward` with tokens `token_idx`. Afterwards,
-        `_next_positions` is updated from the KV caches. These indexes cover
-        the next `chunk_size` tokens. The default use case is to call this
-        method once `num_tokens_left_in_chunk == 0`, passing the `num_chunks`
-        tokens which have been sampled for the chunk. But this method can be
-        called also if `num_tokens_left_in_chunk > 0`, and `token_idx` can
-        have a length different from `chunk_size - num_tokens_left_in_chunk`.
-
-        Note: Importantly, this update of KV cache states is not the same as
-        what is obtained by single token updates done with each :meth:`forward`
-        call, for several reasons:
-        - The KV cache buffers may use quantization, whereas the replicas
-          updated in :meth:`forward` are exact
-        - More important: A sequence of `chunk_size` single token updates is
-          not the same as a single update with `chunk_size` tokens (i.e., what
-          is done here)
-
-        Args:
-            token_idx: New token indices, `(batch_size, num)`
-
-        """
-        prev_kv_len = self._current_kv_len
-        self._update_internal(token_idx, do_logits=False)
-        # Copy new buffer/index contents from caches, set `next_positions`.
-        # If `kv_len` changes, a graph may have to be compiled.
-        if self._current_kv_len != prev_kv_len:
-            self._compile_graph()
-        self._copy_from_caches()
-        self._set_next_positions()
-        self._pos_in_chunk = 0
-
     def reset(self):
-        self._current_kv_len = None
-        self._sdpa = dict()
-        self._kv_caches = dict()
-        self._inference_graph = dict()
+        super().reset()
         self._model_shard = None
         self._flat_vectors = None
         self._flat_vecs_lm_head = None

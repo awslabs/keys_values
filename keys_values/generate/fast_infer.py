@@ -390,89 +390,10 @@ def check_and_modify_kv_lens(
     return result
 
 
-class SingleTokenFastInferenceDriver:
+class SingleTokenFastInferenceDriverBase:
     """
-    Driver for fast inference in a single new token. This is needed during
-    token generation.
-
-    Concepts:
-    - Group single token calls into chunks of size `chunk_size`. All expensive
-      computations are done at chunk boundaries only.
-    - Use compiled graph (`torch.compile`) for the complete single token forward
-      expression
-    - Within a chunk, KV buffers are maintained as tensors on GPU and are not
-      written back. If KV caches use quantization, this is not used.
-    - Both writing back cache buffers and policy decisions (i.e., which slots to
-      overwrite next) are done at chunk boundaries only.
-
-    Choices:
-    - The inference graph only returns the new keys, values. These are then
-      used to update the KV buffers in place. This requires less GPU memory.
-    - Once `chunk_size` tokens are sampled, we need to update the KV caches (not
-      just the buffer nodes replicated here) and make decisions for the next
-      `chunk_size` slots. This is done by running a normal forward pass through
-      the model, updating internal states of caches as needed.
-      An alternative would be to write back the buffer node replicas and change
-      inner states according to the fixed decisions. We'd not have to recompute
-      the updates then. But this would be difficult to support generically, and
-      a chunk update of KV caches is cheap anyways.
-      TODO: If the added time for the extra update is significant, we could
-      explore this in the future.
-
-    Usage (wrapped in :class:`FastSingleTokenInference`):
-    - Pass GPT model and chunk size at construction. The graph is compiled if
-      the KV caches of the model have allocated buffers already. Otherwise,
-      graph compilation is delayed until the first :meth:`initialize` call.
-    - Call :meth:`initialize` once the prompt for a new sequence batch has
-      been processed and token generation is to be started.
-    - Call :meth:`forward` up to `chunk_size` times. This method can be
-      called as long as `num_tokens_left_in_chunk > 0`.
-    - Once `num_tokens_left_in_chunk == 0`, call :meth:`update` and pass
-      the tokens generated since the last recent :meth:`update` call. This
-      updates the original KV cache buffers and determines `next_positions`
-      for the next chunk.
-
-    Restrictions:
-    - Currently, all KV caches must have the same length
-    - Can only be used with KV caches which implement :meth:`next_positions_ext`.
-      Given `num`, this method returns the overwrite positions which are used in
-      subsequent :meth:`forward` call with arguments `query, key, value,
-      token_idx` of this length.
-      This means the cache policy must be such that the decision made in
-      :meth:`forward` does not depend on `query, key, value, token_idx` apart
-      from their length.
-
-    Example: All currently implemented KV cache policies support
-    :meth:`next_positions_ext`, except
-    :class:`SmartInitialLastRecentlyInsertedKVCache` only allows calling this
-    method once all protected ranges have been set. Normally, these ranges are
-    set with the first prefill call during prompt processing, so that the
-    KV cache can be used here. But in odd cases, this may fail.
-
-    The "cat" case (cache buffers not yet full):
-
-    We allow the cache buffers not to be full when :meth:`initialize` is called.
-    In this case, a chunk must end at `cache_length`. This case is tricky to
-    implement, because the input shapes for the compute graph must not change.
-
-    If `kv_lens` is given, we maintain different graphs, one for each value
-    `kv_len`. The final entry must be `cache_length`, If `kv_lens` is not given,
-    we use `kv_lens = [cache_length]`. For :meth:`forward` calls, we use cache
-    buffers of length `kv_len`, the smallest entry in `kv_lens` so that
-    `input_pos < kv_len`. NaN padding is done up to `kv_len` then. The effective
-    chunk size is chosen such that the chunk ends at `kv_len`.
-
-    - `_keys_buffers, _values_buffers, _token_positions`: Length is `kv_len`
-    - We use masking: `keys_buffers` with NaN, `_values_buffers` with zero
-    - We use SDPA kernels where NaN -> -infty before the softmax
-
-    Choice of `kv_lens`: The more entries, the more graphs may be compiled.
-    The different graphs share most of the GPU memory they use, so quite a
-    number of them can be used. More graphs implies some overhead and spikes
-    which could affect inference latency (if that is a problem for you, make
-    sure to compile all graphs during some warm-up period). But more entries
-    also mean less NaN padding, so faster generation when prompts are significantly
-    shorter than the cache length.
+    Abstract base class for fast single-token inference drivers. See
+    :class:`SingleTokenFastInferenceDriver` for details.
     """
 
     def __init__(
@@ -485,6 +406,7 @@ class SingleTokenFastInferenceDriver:
         self.model = model
         self.chunk_size = chunk_size
         self._eager_sdpa_tmp_array_limit_gb = eager_sdpa_tmp_array_limit_gb
+        self.config = model.config
         self.cache_length = None
         self.batch_size = None
         self._next_positions = None
@@ -536,18 +458,17 @@ class SingleTokenFastInferenceDriver:
         device: torch.device,
     ):
         kv_len = self._current_kv_len
-        config = self.model.config
         q_shape = (
             self.batch_size,
-            config.n_head,
+            self.config.n_head,
             1,
-            config.head_size,
+            self.config.head_size,
         )
         kv_shape = (
             self.batch_size,
-            config.n_query_groups,
+            self.config.n_query_groups,
             kv_len,
-            config.head_size,
+            self.config.head_size,
         )
         mha = self._orig_kv_caches[0].mha
         flexatt_args = mha.flexatt_args
@@ -574,16 +495,27 @@ class SingleTokenFastInferenceDriver:
                 sdpa_for_eager_attention,
                 tmp_array_limit_gb=tmp_array_limit_gb,
             )
+        # Number of KV cache objects provided by :meth:`_num_kv_caches`
+        max_batch_size = self._orig_kv_caches[0].max_batch_size
         self._kv_caches[kv_len] = [
             SingleTokenInferenceKVCache(
-                config=self.model.config,
-                max_batch_size=cache.max_batch_size,
+                config=self.config,
+                max_batch_size=max_batch_size,
                 layer_idx=layer_idx,
                 sdpa=self._sdpa[kv_len],
-                dtype=cache.dtype,
+                dtype=dtype,
             )
-            for layer_idx, cache in enumerate(self._orig_kv_caches)
+            for layer_idx in range(self._num_kv_caches())
         ]
+
+    def _num_kv_caches(self) -> int:
+        """
+        Returns:
+            Number of :class:`SingleTokenInferenceKVCache` objects to create
+            and assign to `self._kv_caches[kv_len]` in :meth:`_create_sdpa_and_caches`.
+
+        """
+        raise NotImplementedError
 
     def _kv_len_for_input_pos(self, input_pos) -> int:
         max_elem = self._kv_lens[-1]
@@ -609,24 +541,16 @@ class SingleTokenFastInferenceDriver:
                 or self.batch_size != batch_size
             )
         ):
-            # Compile the graph
-            # Note: The real compilation takes place when the graph is used for
-            # the first time, since only then the shapes of input arguments are
-            # determined. This is why we don't have to create buffers here.
-            self.batch_size = batch_size
-            self._create_sdpa_and_caches(dtype=dtype, device=device)
-            # Note: This assignment of caches to `model` is not sufficient,
-            # since the graph is really only compiled upon first usage. See
-            # :meth:`forward`.
-            self.model.assign_kv_caches(self._kv_caches[kv_len])
-            torch._dynamo.reset()
-            torch.compiler.reset()
-            self._inference_graph[kv_len] = torch.compile(
-                partial(single_token_forward, model=self.model),
-                fullgraph=True,
-                dynamic=False,
-            )
-            self.model.assign_kv_caches(self._orig_kv_caches)  # Restore
+            self._compile_graph_internal(batch_size, device, dtype, kv_len)
+
+    def _compile_graph_internal(
+        self,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        kv_len: int,
+    ):
+        raise NotImplementedError
 
     def _release_replica(self):
         """
@@ -752,6 +676,9 @@ class SingleTokenFastInferenceDriver:
         # first `num` are write positions for the tokens of the chunk.
         self._num_in_chunk = min(num, self._next_positions.shape[-1])
 
+    def _pre_initialize(self):
+        pass
+
     def initialize(self, recreate_graph: bool = False):
         """
         This method initializes the object, in that current KV cache buffers
@@ -765,6 +692,7 @@ class SingleTokenFastInferenceDriver:
                 different lengths.
 
         """
+        self._pre_initialize()
         fst_cache = self._orig_kv_caches[0]
         batch_size = fst_cache.batch_size
         input_pos = fst_cache.input_pos
@@ -781,6 +709,7 @@ class SingleTokenFastInferenceDriver:
             )
             assert cache.device is not None
             assert cache.dtype is not None
+
         # Compile graph if not yet done before, or if batch size has changed.
         # This is also where `self.batch_size` is updated if it changed, or if
         # it is still `None`.
@@ -790,6 +719,14 @@ class SingleTokenFastInferenceDriver:
         self._copy_from_caches()
         self._set_next_positions()
         self._pos_in_chunk = 0
+
+    def _forward_internal(
+        self,
+        token_idx: torch.Tensor,
+        kv_len: int,
+        next_positions: torch.Tensor,
+    ) -> torch.Tensor:
+        raise NotImplementedError
 
     def forward(self, token_idx: torch.Tensor) -> torch.Tensor:
         """
@@ -814,39 +751,12 @@ class SingleTokenFastInferenceDriver:
         assert kv_len is not None  # Sanity check
         cp = self._pos_in_chunk
         next_positions = self._next_positions[:, :, :, cp : (cp + 1)]
-        # This assignment of caches to `model` here is important. The compilation
-        # of `inference_graph` may happen only here (JIT), and we need the right
-        # caches to be assigned then.
-        self.model.assign_kv_caches(self._kv_caches[kv_len])
-        with torch.no_grad():
-            logits, new_key, new_value, self._token_positions = self._inference_graph[
-                kv_len
-            ](
-                token_idx=token_idx,
-                keys=self._keys_buffers,
-                values=self._values_buffers,
-                token_positions=self._token_positions,
-                next_positions=next_positions,
-                input_pos=self._input_pos,
-                max_seq_length=self._max_seq_length,
-            )
-        self.num_hits[kv_len] = self.num_hits.get(kv_len, 0) + 1
-        # Update `_keys_buffers, _values_buffers` in-place.
-        # This could probably be done with a single call for all layers.
-        for block_idx in range(next_positions.shape[0]):
-            update_keys_values(
-                keys=self._keys_buffers[block_idx],
-                values=self._values_buffers[block_idx],
-                next_positions=next_positions[block_idx],
-                new_key=new_key[block_idx],
-                new_value=new_value[block_idx],
-                in_place=True,
-            )
+
+        logits = self._forward_internal(token_idx, kv_len, next_positions)
         self._input_pos[0] += 1
         self._pos_in_chunk += 1
         if self._current_length < self.cache_length:
             self._current_length += 1
-        self.model.assign_kv_caches(self._orig_kv_caches)  # Restore
         return logits
 
     @property
@@ -861,6 +771,31 @@ class SingleTokenFastInferenceDriver:
         # after the chunk would then pass more tokens to the KV caches than
         # they have free slots.
         return self._num_in_chunk - self._pos_in_chunk
+
+    def _update_internal(
+        self,
+        token_idx: torch.Tensor,
+        do_logits: bool = False,
+        chunk_ranges: Optional[List[Tuple[int, int]]] = None,
+    ) -> torch.Tensor:
+        """
+        Does most of the work of :meth:`update`. Some subclasses use this
+        to implement :meth:`process_prompt` as well (see
+        :class:`ShardedSingleTokenFastInferenceDriver` for an example).
+
+        Args:
+            token_idx: New token indices, `(batch_size, num)`
+            do_logits: If `True`, we compute logits after the final layer
+            chunk_ranges: Optional list of ``(rel_start, rel_end)`` pairs
+                within `token_idx`.  Forwarded to :meth:`_update_single_shard`
+                to process each chunk separately (required when a cell contains
+                more tokens than ``max_prefill_length``).
+
+        Returns:
+            Output embeddings of final layer, or logits
+
+        """
+        raise NotImplementedError
 
     def update(self, token_idx: torch.Tensor):
         """
@@ -889,15 +824,10 @@ class SingleTokenFastInferenceDriver:
             raise ValueError(
                 f"token_idx.shape = {token_idx.shape}: Must be 2D and first axis {self.batch_size}"
             )
-        # Forward pass: Update all KV caches
-        # Need to restore assignment to original caches first
-        self.model.assign_kv_caches(self._orig_kv_caches)
-        logits = self.model(token_idx)
+        prev_kv_len = self._current_kv_len
+        self._update_internal(token_idx, do_logits=False)
         # Copy new buffer/index contents from caches, set `next_positions`.
         # If `kv_len` changes, a graph may have to be compiled.
-        prev_kv_len = self._current_kv_len
-        input_pos = self._orig_kv_caches[0].input_pos
-        self._current_kv_len = self._kv_len_for_input_pos(input_pos)
         if self._current_kv_len != prev_kv_len:
             self._compile_graph()
         self._copy_from_caches()
@@ -909,6 +839,186 @@ class SingleTokenFastInferenceDriver:
         self._sdpa = dict()
         self._kv_caches = dict()
         self._inference_graph = dict()
+
+
+class SingleTokenFastInferenceDriver(SingleTokenFastInferenceDriverBase):
+    """
+    Driver for fast inference in a single new token. This is needed during
+    token generation.
+
+    Concepts:
+    - Group single token calls into chunks of size `chunk_size`. All expensive
+      computations are done at chunk boundaries only.
+    - Use compiled graph (`torch.compile`) for the complete single token forward
+      expression
+    - Within a chunk, KV buffers are maintained as tensors on GPU and are not
+      written back. If KV caches use quantization, this is not used.
+    - Both writing back cache buffers and policy decisions (i.e., which slots to
+      overwrite next) are done at chunk boundaries only.
+
+    Choices:
+    - The inference graph only returns the new keys, values. These are then
+      used to update the KV buffers in place. This requires less GPU memory.
+    - Once `chunk_size` tokens are sampled, we need to update the KV caches (not
+      just the buffer nodes replicated here) and make decisions for the next
+      `chunk_size` slots. This is done by running a normal forward pass through
+      the model, updating internal states of caches as needed.
+      An alternative would be to write back the buffer node replicas and change
+      inner states according to the fixed decisions. We'd not have to recompute
+      the updates then. But this would be difficult to support generically, and
+      a chunk update of KV caches is cheap anyways.
+      TODO: If the added time for the extra update is significant, we could
+      explore this in the future.
+
+    Usage (wrapped in :class:`FastSingleTokenInference`):
+    - Pass GPT model and chunk size at construction. The graph is compiled if
+      the KV caches of the model have allocated buffers already. Otherwise,
+      graph compilation is delayed until the first :meth:`initialize` call.
+    - Call :meth:`initialize` once the prompt for a new sequence batch has
+      been processed and token generation is to be started.
+    - Call :meth:`forward` up to `chunk_size` times. This method can be
+      called as long as `num_tokens_left_in_chunk > 0`.
+    - Once `num_tokens_left_in_chunk == 0`, call :meth:`update` and pass
+      the tokens generated since the last recent :meth:`update` call. This
+      updates the original KV cache buffers and determines `next_positions`
+      for the next chunk.
+
+    Restrictions:
+    - Currently, all KV caches must have the same length
+    - Can only be used with KV caches which implement :meth:`next_positions_ext`.
+      Given `num`, this method returns the overwrite positions which are used in
+      subsequent :meth:`forward` call with arguments `query, key, value,
+      token_idx` of this length.
+      This means the cache policy must be such that the decision made in
+      :meth:`forward` does not depend on `query, key, value, token_idx` apart
+      from their length.
+
+    Example: All currently implemented KV cache policies support
+    :meth:`next_positions_ext`, except
+    :class:`SmartInitialLastRecentlyInsertedKVCache` only allows calling this
+    method once all protected ranges have been set. Normally, these ranges are
+    set with the first prefill call during prompt processing, so that the
+    KV cache can be used here. But in odd cases, this may fail.
+
+    The "cat" case (cache buffers not yet full):
+
+    We allow the cache buffers not to be full when :meth:`initialize` is called.
+    In this case, a chunk must end at `cache_length`. This case is tricky to
+    implement, because the input shapes for the compute graph must not change.
+
+    If `kv_lens` is given, we maintain different graphs, one for each value
+    `kv_len`. The final entry must be `cache_length`, If `kv_lens` is not given,
+    we use `kv_lens = [cache_length]`. For :meth:`forward` calls, we use cache
+    buffers of length `kv_len`, the smallest entry in `kv_lens` so that
+    `input_pos < kv_len`. NaN padding is done up to `kv_len` then. The effective
+    chunk size is chosen such that the chunk ends at `kv_len`.
+
+    - `_keys_buffers, _values_buffers, _token_positions`: Length is `kv_len`
+    - We use masking: `keys_buffers` with NaN, `_values_buffers` with zero
+    - We use SDPA kernels where NaN -> -infty before the softmax
+
+    Choice of `kv_lens`: The more entries, the more graphs may be compiled.
+    The different graphs share most of the GPU memory they use, so quite a
+    number of them can be used. More graphs implies some overhead and spikes
+    which could affect inference latency (if that is a problem for you, make
+    sure to compile all graphs during some warm-up period). But more entries
+    also mean less NaN padding, so faster generation when prompts are significantly
+    shorter than the cache length.
+    """
+
+    def __init__(
+        self,
+        model: GPT,
+        chunk_size: int,
+        kv_lens: Optional[List[int]] = None,
+        eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
+    ):
+        super().__init__(model, chunk_size, kv_lens, eager_sdpa_tmp_array_limit_gb)
+
+    def _num_kv_caches(self) -> int:
+        """
+        Returns:
+            Number of :class:`SingleTokenInferenceKVCache` objects to create
+            and assign to `self._kv_caches[kv_len]` in :meth:`_create_sdpa_and_caches`.
+
+        """
+        return len(self._orig_kv_caches)
+
+    def _compile_graph_internal(
+        self,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        kv_len: int,
+    ):
+        # Compile the graph
+        # Note: The real compilation takes place when the graph is used for
+        # the first time, since only then the shapes of input arguments are
+        # determined. This is why we don't have to create buffers here.
+        self.batch_size = batch_size
+        self._create_sdpa_and_caches(dtype=dtype, device=device)
+        # Note: This assignment of caches to `model` is not sufficient,
+        # since the graph is really only compiled upon first usage. See
+        # :meth:`forward`.
+        self.model.assign_kv_caches(self._kv_caches[kv_len])
+        torch._dynamo.reset()
+        torch.compiler.reset()
+        self._inference_graph[kv_len] = torch.compile(
+            partial(single_token_forward, model=self.model),
+            fullgraph=True,
+            dynamic=False,
+        )
+        self.model.assign_kv_caches(self._orig_kv_caches)  # Restore
+
+    def _forward_internal(
+        self,
+        token_idx: torch.Tensor,
+        kv_len: int,
+        next_positions: torch.Tensor,
+    ) -> torch.Tensor:
+        # This assignment of caches to `model` here is important. The compilation
+        # of `inference_graph` may happen only here (JIT), and we need the right
+        # caches to be assigned then.
+        self.model.assign_kv_caches(self._kv_caches[kv_len])
+        with torch.no_grad():
+            logits, new_key, new_value, self._token_positions = self._inference_graph[
+                kv_len
+            ](
+                token_idx=token_idx,
+                keys=self._keys_buffers,
+                values=self._values_buffers,
+                token_positions=self._token_positions,
+                next_positions=next_positions,
+                input_pos=self._input_pos,
+                max_seq_length=self._max_seq_length,
+            )
+        self.num_hits[kv_len] = self.num_hits.get(kv_len, 0) + 1
+        # Update `_keys_buffers, _values_buffers` in-place.
+        # This could probably be done with a single call for all layers.
+        for block_idx in range(next_positions.shape[0]):
+            update_keys_values(
+                keys=self._keys_buffers[block_idx],
+                values=self._values_buffers[block_idx],
+                next_positions=next_positions[block_idx],
+                new_key=new_key[block_idx],
+                new_value=new_value[block_idx],
+                in_place=True,
+            )
+        self.model.assign_kv_caches(self._orig_kv_caches)  # Restore
+        return logits
+
+    def _update_internal(
+        self,
+        token_idx: torch.Tensor,
+        do_logits: bool = False,
+        chunk_ranges: Optional[List[Tuple[int, int]]] = None,
+    ):
+        # Forward pass: Update all KV caches
+        # Need to restore assignment to original caches first
+        self.model.assign_kv_caches(self._orig_kv_caches)
+        logits = self.model(token_idx)
+        input_pos = self._orig_kv_caches[0].input_pos
+        self._current_kv_len = self._kv_len_for_input_pos(input_pos)
 
 
 class FastSingleTokenInference(SingleTokenLongContextInference):
