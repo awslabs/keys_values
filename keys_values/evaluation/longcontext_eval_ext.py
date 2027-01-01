@@ -628,6 +628,11 @@ def main(
             device = Fabric.device()
         else:
             device = torch.device("cpu")
+        if fast_generate_num_shards is None or fast_generate_num_shards == 1:
+            model_device = device
+        else:
+            # With sharded inference, the model resides on CPU
+            model_device = torch.device("cpu")
         try:
             print(f"Loading tokenizer from checkpoint: {checkpoint_dir}")
             tokenizer = Tokenizer(checkpoint_dir)
@@ -660,8 +665,9 @@ def main(
             adjust_cache_kwargs(kv_cache, data, tokenizer)
             dtype = fabric_precision_to_dtype(precision)
             torch.set_default_dtype(dtype)
-            with torch.device(device):
+            with torch.device(model_device):
                 gpt_model = create_gpt_model(model_config.config, **mha_kwargs)
+            with torch.device(device):
                 if isinstance(data, LongBenchV2):
                     extra_kwargs = dict(tokenizer=tokenizer)
                 else:
