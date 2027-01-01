@@ -204,7 +204,7 @@ cd /home/ubuntu
 mkdir git
 mkdir virtenvs
 cd git
-git clone https://github.com/awslabs/keys_values.git
+git clone https://github.com/keys-vals/keys_values.git
 cd ../virtenvs
 python3 -m venv keys_values
 . keys_values/bin/activate

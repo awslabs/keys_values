@@ -312,7 +312,7 @@ def pad_head_size(
 _SUPPORTED_GROUP_SIZES = (1, 2, 3, 4, 6, 8)
 
 
-# https://github.com/awslabs/keys_values/issues/159
+# https://github.com/keys-vals/keys_values/issues/159
 # FlashInfer decode (no attention weights) crashes for GQA group sizes
 # outside {1,2,3,4,6,8}.
 # TODO: Once this is fixed, remove this condition.

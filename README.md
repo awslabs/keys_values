@@ -14,22 +14,22 @@ of a production system will require substantial extra efforts.
 * New scaled dot product attention kernels returning attention weights (major
   speed-up of H2O cache strategies)
   - Add FlashInfer CUDA kernels and Triton score-sum for efficient attention weight computation
-  - Baseline SDPA returning attention weights, calling FlexAttention 2x ([#78](https://github.com/awslabs/keys_values/pull/78))
-  - More tests for FlashInfer SDPA ([#113](https://github.com/awslabs/keys_values/pull/113))
-* CPU offloading of (quantized) KV cache buffers ([#47](https://github.com/awslabs/keys_values/pull/47))
+  - Baseline SDPA returning attention weights, calling FlexAttention 2x ([#78](https://github.com/keys-vals/keys_values/pull/78))
+  - More tests for FlashInfer SDPA ([#113](https://github.com/keys-vals/keys_values/pull/113))
+* CPU offloading of (quantized) KV cache buffers ([#47](https://github.com/keys-vals/keys_values/pull/47))
 * Substantial speed-ups by improvement in CPU--GPU memory transfer
-  ([#63](https://github.com/awslabs/keys_values/pull/63),
-  [#120](https://github.com/awslabs/keys_values/pull/120),
-  [#67](https://github.com/awslabs/keys_values/pull/67),
-  [#118](https://github.com/awslabs/keys_values/pull/118))
+  ([#63](https://github.com/keys-vals/keys_values/pull/63),
+  [#120](https://github.com/keys-vals/keys_values/pull/120),
+  [#67](https://github.com/keys-vals/keys_values/pull/67),
+  [#118](https://github.com/keys-vals/keys_values/pull/118))
 * Improved evaluation scripts
-  - Modernize `longcontext_eval` script (no more Fabric; [#39](https://github.com/awslabs/keys_values/pull/39))
-  - Code for supporting sample-based metrics for evaluation ([#81](https://github.com/awslabs/keys_values/pull/81))
-  - New evaluation script which iterates over several setups ([#106](https://github.com/awslabs/keys_values/pull/106))
-  - Evaluation scripts can also write generated samples to files ([#114](https://github.com/awslabs/keys_values/pull/114))
-  - Refactor evaluation script so it can run with baseline checkpoints ([#123](https://github.com/awslabs/keys_values/pull/123))
-* Store training state and resume training from stored state. Fix bug in `SFTDataset.__getitem__` ([#103](https://github.com/awslabs/keys_values/pull/103))
-* Speed-ups by kernel fusion ([#105](https://github.com/awslabs/keys_values/pull/105))
+  - Modernize `longcontext_eval` script (no more Fabric; [#39](https://github.com/keys-vals/keys_values/pull/39))
+  - Code for supporting sample-based metrics for evaluation ([#81](https://github.com/keys-vals/keys_values/pull/81))
+  - New evaluation script which iterates over several setups ([#106](https://github.com/keys-vals/keys_values/pull/106))
+  - Evaluation scripts can also write generated samples to files ([#114](https://github.com/keys-vals/keys_values/pull/114))
+  - Refactor evaluation script so it can run with baseline checkpoints ([#123](https://github.com/keys-vals/keys_values/pull/123))
+* Store training state and resume training from stored state. Fix bug in `SFTDataset.__getitem__` ([#103](https://github.com/keys-vals/keys_values/pull/103))
+* Speed-ups by kernel fusion ([#105](https://github.com/keys-vals/keys_values/pull/105))
 
 
 ## Table of Contents
@@ -60,7 +60,7 @@ to do, you can:
 It is best to create a virtual environment:
 
 ```bash
-git clone https://github.com/awslabs/keys_values.git
+git clone https://github.com/keys-vals/keys_values.git
 python3 -m venv keyval_venv
 . keyval_venv/bin/activate
 pip install --upgrade pip
@@ -139,7 +139,7 @@ The following installation works if you are bound to use CUDA 12.8. Note that
 this includes the FlashInfer extension.
 
 ```bash
-git clone https://github.com/awslabs/keys_values.git
+git clone https://github.com/keys-vals/keys_values.git
 python3 -m venv keyval_venv
 . keyval_venv/bin/activate
 pip install --upgrade pip
@@ -255,7 +255,7 @@ python3 keys_values/__main__.py finetune_long_lora \
   during forward and backward pass, allowing you to explore options like
   `grad.layers_per_cell` and `grad.chunks_per_cell_multiplier`. Beware that at
   present, CPU offloading does not run as fast as it could, we are working on
-  it (https://github.com/awslabs/keys_values/issues/62). Or try
+  it (https://github.com/keys-vals/keys_values/issues/62). Or try
   `finetune_offload_full` to fine-tune all model parameters.
 * Your KV cache policy is not supported? Why not implement and
   [contribute it back](#implementing-new-kv-cache-policies) to the community?
@@ -833,7 +833,7 @@ weights at small extra cost.
 
 > At present, CPU offloading is implemented in a suboptimal manner, in that
 > memory transfers between CPU and GPU do not run in parallel with GPU computations.
-> We are working on a remedy (see https://github.com/awslabs/keys_values/issues/62).
+> We are working on a remedy (see https://github.com/keys-vals/keys_values/issues/62).
 > However, at present, our recommendation is to avoid CPU offloading if possible.
 
 ### Cache Length and Chunk Size

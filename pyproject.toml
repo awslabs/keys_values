@@ -17,7 +17,7 @@ classifiers = [
 ]
 requires-python = ">=3.8"
 
-urls.homepage = "https://github.com/awslabs/keys_values"
+urls.homepage = "https://github.com/keys-vals/keys_values"
 scripts.keys_values = "keys_values.__main__:main"
 
 dependencies = [
