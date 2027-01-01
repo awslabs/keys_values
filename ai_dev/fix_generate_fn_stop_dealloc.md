@@ -5,7 +5,7 @@ human edited them. Steering was light.
 
 ## Prompts (translated from Chinese, condensed)
 
-1. Start contributing to `awslabs/keys_values`: read the policies and open
+1. Start contributing to `keys-vals/keys_values`: read the policies and open
    issues/PRs, look for real reproducible defects on the inference side, keep
    claimed work untouched, post nothing upstream without approval.
 2. Add this note, then review, lint and test the branch on a GPU.

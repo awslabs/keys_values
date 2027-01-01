@@ -443,7 +443,7 @@ class FlexAttnForChunkManager(FlexAttnManager):
     Using `q_lens` is generally recommended.
 
     `extend_kv` field: Hack used to get around issue with FlexAttention.
-    Details: https://github.com/awslabs/keys_values/issues/34.
+    Details: https://github.com/keys-vals/keys_values/issues/34.
     For unclear reasons, `enable_gqa=True` does not work, except for the first
     graph to be stored in `_entries`. This is why `extend_kv=False` for the
     first entry, `extend_kv=True` for all others. Note that the first entry

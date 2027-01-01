@@ -5,7 +5,7 @@
 >
 > Remember to follow the [CONTRIBUTING GUIDE] for any code you submit.
 >
-> [CONTRIBUTING GUIDE]: https://github.com/awslabs/keys_values/blob/main/CONTRIBUTING.md
+> [CONTRIBUTING GUIDE]: https://github.com/keys-vals/keys_values/blob/main/CONTRIBUTING.md
 
 Closes #<issue number here>.
 

@@ -18,7 +18,7 @@ On a dense (lossless) KV cache, the chunked forward must be exactly
 equivalent to a plain causal `GPT.forward`. In particular, the final
 layer norm `transformer.ln_f` and logit softcapping must be applied
 before the head, see
-https://github.com/awslabs/keys_values/issues/139
+https://github.com/keys-vals/keys_values/issues/139
 """
 
 from typing import Optional
