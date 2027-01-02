@@ -519,8 +519,23 @@ class ModelFromFlatVectorsFactory:
     """
     Collects static methods for creating specific modules, setting their
     weights from flat vectors.
-
     """
+
+    @staticmethod
+    def _set_default_dtype(weights_vecs: FlatVectors):
+        dtypes = [
+            FLOAT_DTYPES_FROM_STR[name]
+            for name in weights_vecs.keys()
+            if name in FLOAT_DTYPES_FROM_STR
+        ]
+        # If `dtypes` is empty, `weights_vecs` has no float entries. This can
+        # happen if the module has no parameters.
+        if len(dtypes) == 1:
+            torch.set_default_dtype(dtypes[0])
+        elif len(dtypes) > 1:
+            raise ValueError(
+                f"weights_vecs.keys() = {list(weights_vecs.keys())}, must have exactly one float dtype"
+            )
 
     @staticmethod
     def create_full_block(
@@ -541,6 +556,7 @@ class ModelFromFlatVectorsFactory:
             :class:`litgpt.model.Block` object with initialized weights
 
         """
+        ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
         block = BlockFull(config, block_idx)
         AccessWeightsGradients(block).set_weights(weights_vecs)
         return block
@@ -564,25 +580,10 @@ class ModelFromFlatVectorsFactory:
             :class:`litgpt.lora.Block` object with initialized weights
 
         """
+        ModelFromFlatVectorsFactory._set_default_dtype(weights_vecs)
         block = BlockLoRA(config, block_idx)
         AccessWeightsGradients(block).set_weights(weights_vecs)
         return block
-
-    @staticmethod
-    def _set_default_dtype(weights_vecs: FlatVectors):
-        dtypes = [
-            FLOAT_DTYPES_FROM_STR[name]
-            for name in weights_vecs.keys()
-            if name in FLOAT_DTYPES_FROM_STR
-        ]
-        # If `dtypes` is empty, `weights_vecs` has no float entries. This can
-        # happen if the module has no parameters.
-        if len(dtypes) == 1:
-            torch.set_default_dtype(dtypes[0])
-        elif len(dtypes) > 1:
-            raise ValueError(
-                f"weights_vecs.keys() = {list(weights_vecs.keys())}, must have exactly one float dtype"
-            )
 
     @staticmethod
     def create_wte(
