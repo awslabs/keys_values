@@ -93,6 +93,7 @@ from keys_values.utils import (
     fabric_precision_to_dtype,
     remove_keys,
     seed_everything,
+    check_for_nan_module_weights,
 )
 
 GENERATED_SAMPLES_FILENAME = "generated_samples_{}.yaml"
@@ -628,11 +629,6 @@ def main(
             device = Fabric.device()
         else:
             device = torch.device("cpu")
-        if fast_generate_num_shards is None or fast_generate_num_shards == 1:
-            model_device = device
-        else:
-            # With sharded inference, the model resides on CPU
-            model_device = torch.device("cpu")
         try:
             print(f"Loading tokenizer from checkpoint: {checkpoint_dir}")
             tokenizer = Tokenizer(checkpoint_dir)
@@ -665,9 +661,8 @@ def main(
             adjust_cache_kwargs(kv_cache, data, tokenizer)
             dtype = fabric_precision_to_dtype(precision)
             torch.set_default_dtype(dtype)
-            with torch.device(model_device):
-                gpt_model = create_gpt_model(model_config.config, **mha_kwargs)
             with torch.device(device):
+                gpt_model = create_gpt_model(model_config.config, **mha_kwargs)
                 if isinstance(data, LongBenchV2):
                     extra_kwargs = dict(tokenizer=tokenizer)
                 else:
@@ -680,6 +675,10 @@ def main(
                     **extra_kwargs,
                 )
             adapt_requires_grad(gpt_model, head_model)
+            if fast_generate_num_shards is not None and fast_generate_num_shards >= 2:
+                # Transport `gpt_model` to CPU
+                print("Transport model to CPU for sharded fast inference")
+                gpt_model = gpt_model.to(torch.device("cpu"))
             model, _ = wrap_gpt_model(
                 gpt_model=gpt_model,
                 head_model=head_model,
@@ -694,6 +693,7 @@ def main(
         # Load base model
         file_path = base_checkpoint_dir / LIT_MODEL_FNAME
         load_checkpoint(model.gpt_model, file_path, strict=False)
+        check_for_nan_module_weights(model.gpt_model)
         # If there are head model weights, load them as well. Otherwise, we use
         # random initialization (or the head model may not have weights)
         file_path = base_checkpoint_dir / HEAD_MODEL_FNAME
