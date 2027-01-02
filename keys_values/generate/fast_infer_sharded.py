@@ -140,8 +140,8 @@ class ShardedSingleTokenFastInferenceDriver(SingleTokenFastInferenceDriverBase):
       as for :class:`SingleTokenFastInferenceDriver`
     - The complete model in `model` is stored on CPU. It is split into
       `num_shards` shards. If `config.n_layer % num_shards == 0`, all shards
-      have the same number of layers. Otherwise, the top shard has less layers
-      than the others.
+      have the same number of layers. Otherwise, shards on top have one less
+      layers than shards at the bottom
     - Both :meth:`forward` and :meth:`update` operate as loops over shards.
     - Group single token calls into chunks of size `chunk_size`. All expensive
       computations are done at chunk boundaries only.
@@ -203,8 +203,10 @@ class ShardedSingleTokenFastInferenceDriver(SingleTokenFastInferenceDriverBase):
         eager_sdpa_tmp_array_limit_gb: Optional[float] = None,
     ):
         check_model_is_on_device(model, torch.device("cpu"), "model")
-        if num_shards < 2:
-            raise ValueError(f"num_shards = {num_shards}, must be >= 2")
+        if num_shards < 2 or num_shards > model.config.n_layer:
+            raise ValueError(
+                f"num_shards = {num_shards}, must be in [2, {model.config.n_layer}]"
+            )
         super().__init__(model, chunk_size, kv_lens, eager_sdpa_tmp_array_limit_gb)
         self.num_shards = num_shards
         self.shard_device = shard_device
@@ -230,9 +232,13 @@ class ShardedSingleTokenFastInferenceDriver(SingleTokenFastInferenceDriverBase):
             raise ValueError(
                 f"num_shards = {num_shards}, must be <= n_layer = {n_layer}"
             )
-        max_size = n_layer // num_shards + int(n_layer % num_shards != 0)
-        fin_size = n_layer - max_size * (num_shards - 1)
-        return [max_size] * (num_shards - 1) + [fin_size]
+        rem = n_layer % num_shards
+        sh_size = n_layer // num_shards
+        if rem == 0:
+            return [sh_size] * num_shards
+        else:
+            num_max = n_layer % sh_size
+            return [sh_size + 1] * num_max + [sh_size] * (num_shards - num_max)
 
     def _num_kv_caches(self) -> int:
         return self._shard_sizes[0]
